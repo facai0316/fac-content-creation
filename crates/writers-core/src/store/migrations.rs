@@ -1,0 +1,48 @@
+//! 版本化迁移：SQL 落在 `migrations/` 下，按 `PRAGMA user_version` 递增执行。
+
+use rusqlite::Connection;
+
+use crate::shared::error::{AppError, AppResult};
+
+pub struct Migration {
+    pub version: i32,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "init",
+        sql: include_str!("../../migrations/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "usage",
+        sql: include_str!("../../migrations/0002_usage.sql"),
+    },
+];
+
+pub fn current_version(conn: &Connection) -> AppResult<i32> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+/// 逐条应用未执行的迁移；每条迁移在独立事务里完成，失败即回滚。
+pub fn migrate(conn: &mut Connection) -> AppResult<i32> {
+    let mut version = current_version(conn)?;
+    let pending: Vec<&Migration> = MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version > version)
+        .collect();
+
+    for migration in pending {
+        let tx = conn.transaction()?;
+        tx.execute_batch(migration.sql).map_err(|error| {
+            AppError::Internal(format!("迁移 {} 执行失败：{error}", migration.name))
+        })?;
+        tx.execute_batch(&format!("PRAGMA user_version = {}", migration.version))?;
+        tx.commit()?;
+        version = migration.version;
+    }
+    Ok(version)
+}

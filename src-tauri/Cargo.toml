@@ -1,0 +1,18 @@
+[package]
+name = "writers-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "写作台桌面端（Tauri 2，仅 macOS）"
+
+[lib]
+name = "writers_studio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+writers-core = { path = "../crates/writers-core" }
+serde.workspace = true
