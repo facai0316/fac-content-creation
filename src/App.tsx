@@ -101,7 +101,7 @@ export default function App() {
 
   return (
     <Stack className="app-shell">
-      <Stack className="app-frame" direction="horizontal" gap={2}>
+      <Stack className="app-frame" direction="horizontal" gap={1.5}>
         <NavRail
           current={view}
           isBookDropOpen={isBookDropOpen}

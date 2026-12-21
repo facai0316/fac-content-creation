@@ -12,27 +12,33 @@ body,
   height: 100%;
 }
 
+/* 无边框透明窗口：页面本身不画底色，只由卡片承载界面。 */
+html,
+body {
+  background: transparent;
+}
+
 body {
   margin: 0;
   overflow: hidden;
 }
 
-/* ---------- 嵌套面板外壳 ---------- */
+/* ---------- 无边框窗口外壳：留出投影空间，窗口内只有一张卡片 ---------- */
 .app-shell {
   height: 100dvh;
-  padding: 14px;
+  padding: 10px;
   box-sizing: border-box;
-  background: var(--color-background-body);
+  background: transparent;
 }
 
 .app-frame {
   flex: 1;
   min-height: 0;
-  padding: 8px;
-  gap: 8px;
-  background: var(--color-background-surface);
+  padding: 6px;
+  background: var(--color-background-body);
   border: 1px solid var(--color-border);
-  border-radius: 20px;
+  border-radius: 16px;
+  box-shadow: 0 8px 24px -8px var(--color-shadow);
   overflow: hidden;
 }
 
@@ -178,7 +184,7 @@ body {
   flex-direction: column;
   background: var(--color-background-surface);
   border: 1px solid var(--color-border);
-  border-radius: 18px;
+  border-radius: 11px;
   overflow: hidden;
 }
 
@@ -188,7 +194,8 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 14px 0 20px;
+  padding: 0 8px 0 20px;
+  user-select: none;
 }
 
 .topbar-actions {
@@ -196,6 +203,16 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* 无边框窗口的自绘窗口按钮 */
+.window-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--color-border);
 }
 
 .stage-body {
@@ -224,7 +241,7 @@ body {
   flex-direction: column;
   background: var(--color-background-surface);
   border: 1px solid var(--color-border);
-  border-radius: 18px;
+  border-radius: 11px;
   overflow: hidden;
 }
 

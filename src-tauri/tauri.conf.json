@@ -10,6 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "title": "写作台",
@@ -17,7 +18,9 @@
         "height": 900,
         "minWidth": 1180,
         "minHeight": 720,
-        "titleBarStyle": "Visible"
+        "transparent": true,
+        "decorations": false,
+        "shadow": false
       }
     ],
     "security": {

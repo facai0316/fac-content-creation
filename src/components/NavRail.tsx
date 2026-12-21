@@ -53,7 +53,7 @@ export function NavRail({
   onToggleBookDrop: () => void;
 }) {
   return (
-    <nav className="rail" aria-label="主导航">
+    <nav className="rail" aria-label="主导航" data-tauri-drag-region>
       <button
         type="button"
         className="rail-logo"
