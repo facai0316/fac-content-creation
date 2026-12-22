@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# 编辑器本地缓存（附件、MCP schema 快照等）
+.trae
+
 # Rust
 /target
 src-tauri/gen
