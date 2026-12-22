@@ -6,11 +6,12 @@ import { Text } from '@astryxdesign/core/Text';
 import { Icon } from '@astryxdesign/core/Icon';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Markdown } from '@astryxdesign/core/Markdown';
-import { Avatar } from '@astryxdesign/core/Avatar';
-import { Token } from '@astryxdesign/core/Token';
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from '@astryxdesign/core/SegmentedControl';
 import {
   ChatComposer,
-  ChatComposerDrawer,
   ChatComposerInput,
   ChatLayout,
   ChatMessage,
@@ -22,7 +23,7 @@ import {
   ChatBubbleLeftRightIcon,
   CpuChipIcon,
 } from '@heroicons/react/24/outline';
-import type { Book, Chapter, Model } from '../api/types';
+import type { Book, Chapter, GenerationAction, Model } from '../api/types';
 import { api } from '../api/client';
 import { useEditorStore } from '../stores/editorStore';
 import {
@@ -31,10 +32,12 @@ import {
   type ChatMessage as ChatMessageModel,
 } from '../hooks/useChat';
 
-const QUICK_ACTIONS: { action: 'continue' | 'consistency' | 'polish'; label: string }[] = [
-  { action: 'continue', label: '续写 300 字' },
-  { action: 'consistency', label: '查一致性' },
-  { action: 'polish', label: '润色这段' },
+/* 对话模式：选择发送时走的生成动作。 */
+const MODES: { value: GenerationAction; label: string }[] = [
+  { value: 'chat', label: '讨论' },
+  { value: 'continue', label: '续写' },
+  { value: 'polish', label: '修订' },
+  { value: 'consistency', label: '审核' },
 ];
 
 /* composer 外壳圆角：对齐项目一般元素（按钮/胶囊）的 --radius-element。 */
@@ -42,7 +45,7 @@ const COMPOSER_RADIUS = { '--_chat-composer-radius': 'var(--radius-element)' } a
 /* 输入框高度：默认单行 22px 的三倍。 */
 const INPUT_MIN_HEIGHT = 66;
 
-/** 助手消息正文：Markdown 内容 / 流式占位 / 错误卡 / 候选卡。 */
+/** 助手消息正文：Markdown 内容 / 流式占位 / 错误卡 / 候选卡。顶格排版，不做气泡缩进。 */
 function AssistantBody({
   message,
   onInsert,
@@ -58,54 +61,46 @@ function AssistantBody({
   return (
     <>
       {message.content ? (
-        <ChatMessageBubble variant="ghost">
-          <Markdown density="compact">{message.content}</Markdown>
-        </ChatMessageBubble>
+        <Markdown density="compact">{message.content}</Markdown>
       ) : message.streaming ? (
-        <ChatMessageBubble variant="ghost">
-          <Text type="supporting" color="secondary">
-            正在生成…
-          </Text>
-        </ChatMessageBubble>
+        <Text type="supporting" color="secondary">
+          正在生成…
+        </Text>
       ) : null}
 
       {message.errorText ? (
-        <ChatMessageBubble variant="ghost">
-          <Stack className="chat-error" direction="vertical" gap={1}>
-            <Text type="label">{message.errorTitle ?? '生成失败'}</Text>
-            <Text type="supporting" color="secondary">
-              {message.errorText}
-            </Text>
-          </Stack>
-        </ChatMessageBubble>
+        <Stack className="chat-error" direction="vertical" gap={1}>
+          <Text type="label">{message.errorTitle ?? '生成失败'}</Text>
+          <Text type="supporting" color="secondary">
+            {message.errorText}
+          </Text>
+        </Stack>
       ) : null}
 
       {showCandidate ? (
-        <ChatMessageBubble variant="ghost" width="100%">
-          <Stack className="candidate" direction="vertical" gap={2}>
-            <Stack direction="horizontal" gap={1.5} vAlign="center">
-              <Badge label="候选" variant="success" />
-              <Text type="supporting" color="secondary">
-                {message.cancelled ? '已中断，保留已生成部分' : '不会自动改稿'}
-              </Text>
-            </Stack>
-            {message.inserted ? (
-              <Text type="supporting" color="secondary">
-                已插入正文末尾。
-              </Text>
-            ) : (
-              <Stack direction="horizontal" gap={2}>
-                <Button
-                  label="插入正文"
-                  variant="primary"
-                  size="sm"
-                  onClick={onInsert}
-                />
-                <Button label="丢弃" size="sm" onClick={onDiscard} />
-              </Stack>
-            )}
+        <Stack className="candidate" direction="vertical" gap={2}>
+          <Stack direction="horizontal" gap={1.5} vAlign="center">
+            <Badge label="候选" variant="success" />
+            <Text type="supporting" color="secondary">
+              {message.cancelled ? '已中断，保留已生成部分' : '不会自动改稿'}
+            </Text>
           </Stack>
-        </ChatMessageBubble>
+          {message.inserted ? (
+            <Text type="supporting" color="secondary">
+              已插入正文末尾。
+            </Text>
+          ) : (
+            <Stack direction="horizontal" gap={2}>
+              <Button
+                label="插入正文"
+                variant="primary"
+                size="sm"
+                onClick={onInsert}
+              />
+              <Button label="丢弃" size="sm" onClick={onDiscard} />
+            </Stack>
+          )}
+        </Stack>
       ) : null}
     </>
   );
@@ -129,6 +124,7 @@ export function ChatPanel({
     onInsert,
   });
   const [input, setInput] = useState('');
+  const [mode, setMode] = useState<GenerationAction>('chat');
   const [models, setModels] = useState<Model[]>([]);
   const [modelId, setModelId] = useState<string | null>(null);
 
@@ -183,44 +179,42 @@ export function ChatPanel({
           onStop={stop}
           onSubmit={(value) => {
             const prompt = value.trim();
-            if (!prompt) return;
+            if (!prompt && mode === 'chat') return;
             setInput('');
-            void send('chat', prompt, modelId);
+            void send(mode, prompt, modelId);
           }}
-          drawer={
-            chapter ? (
-              <ChatComposerDrawer
-                count={QUICK_ACTIONS.length}
-                label="快捷动作"
-                defaultIsCollapsed>
-                {QUICK_ACTIONS.map((item) => (
-                  <Token
-                    key={item.action}
+          footerActions={
+            <Stack direction="horizontal" gap={1.5} vAlign="center">
+              <SegmentedControl
+                size="sm"
+                value={mode}
+                onChange={(value) => setMode(value as GenerationAction)}
+                label="对话模式">
+                {MODES.map((item) => (
+                  <SegmentedControlItem
+                    key={item.value}
+                    value={item.value}
                     label={item.label}
-                    isDisabled={isStreaming}
-                    onClick={() => void send(item.action, '', modelId)}
                   />
                 ))}
-              </ChatComposerDrawer>
-            ) : undefined
-          }
-          footerActions={
-            models.length > 0 ? (
-              <DropdownMenu
-                button={{
-                  label: activeModel?.displayName ?? '默认模型',
-                  variant: 'ghost',
-                  size: 'sm',
-                  icon: <Icon icon={CpuChipIcon} size="sm" />,
-                  children: activeModel?.displayName ?? '默认模型',
-                }}
-                menuWidth={220}
-                items={models.map((model) => ({
-                  label: model.displayName,
-                  onClick: () => setModelId(model.id),
-                }))}
-              />
-            ) : null
+              </SegmentedControl>
+              {models.length > 0 ? (
+                <DropdownMenu
+                  button={{
+                    label: activeModel?.displayName ?? '默认模型',
+                    variant: 'ghost',
+                    size: 'sm',
+                    icon: <Icon icon={CpuChipIcon} size="sm" />,
+                    children: activeModel?.displayName ?? '默认模型',
+                  }}
+                  menuWidth={220}
+                  items={models.map((model) => ({
+                    label: model.displayName,
+                    onClick: () => setModelId(model.id),
+                  }))}
+                />
+              ) : null}
+            </Stack>
           }
         />
       }>
@@ -237,7 +231,6 @@ export function ChatPanel({
             <ChatMessage
               key={message.id}
               sender="assistant"
-              avatar={<Avatar name="Agent" size="md" />}
               name={
                 message.action && message.action !== 'chat'
                   ? ACTION_LABEL[message.action]

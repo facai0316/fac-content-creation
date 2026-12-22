@@ -434,9 +434,10 @@ export const studioTheme = {
     },
     "badge": {
       "base": {
-        "height": "30px",
+        "height": "var(--spacing-4)",
         "paddingBlock": "0",
-        "paddingInline": "var(--spacing-3)"
+        "paddingInline": "var(--spacing-1-5)",
+        "borderRadius": "var(--radius-element)"
       },
       "variant:info": {
         "backgroundColor": "#4d82ff",

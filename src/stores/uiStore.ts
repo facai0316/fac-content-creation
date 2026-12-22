@@ -21,8 +21,8 @@ export const useUiStore = create<UiState>()((set) => ({
   isBookDropOpen: false,
   isNewBookOpen: false,
   isChapterDialogOpen: false,
-  isListCollapsed: false,
-  isChatOpen: false,
+  isListCollapsed: true,
+  isChatOpen: true,
   toggleBookDrop: () =>
     set((state) => ({ isBookDropOpen: !state.isBookDropOpen })),
   closeBookDrop: () => set({ isBookDropOpen: false }),

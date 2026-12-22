@@ -537,9 +537,10 @@
   }
 
   .astryx-badge {
-    height: 30px;
+    height: var(--spacing-4);
     padding-block: 0;
-    padding-inline: var(--spacing-3);
+    padding-inline: var(--spacing-1-5);
+    border-radius: var(--radius-element);
   }
 
   .astryx-badge[data-variant="info"] {

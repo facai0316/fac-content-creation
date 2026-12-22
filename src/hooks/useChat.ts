@@ -96,10 +96,10 @@ function loadStoredMessages(key: string | null): ChatMessage[] {
 }
 
 export const ACTION_LABEL: Record<GenerationAction, string> = {
-  chat: '对话',
-  continue: '续写 300 字',
-  consistency: '查一致性',
-  polish: '润色这段',
+  chat: '讨论',
+  continue: '续写',
+  consistency: '审核',
+  polish: '修订',
 };
 
 export function useChat({
@@ -162,7 +162,8 @@ export function useChat({
       const trimmed = prompt.trim();
       if (action === 'chat' && !trimmed) return;
 
-      const label = action === 'chat' ? trimmed : ACTION_LABEL[action];
+      // 用户气泡显示输入内容；纯动作发送（无输入）时显示动作标签。
+      const label = trimmed || ACTION_LABEL[action];
       const assistantId = newId();
       const generationId = newId();
       const history: ChatTurn[] = messagesRef.current

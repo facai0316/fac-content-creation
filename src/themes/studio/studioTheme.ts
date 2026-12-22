@@ -27,6 +27,17 @@ export const studioTheme = defineTheme({
     '--color-line': ['#f7f0decc', '#f1e9d64d'],
     '--size-appbar': '40px',
   },
+  components: {
+    /* Badge 收紧到最小并去掉胶囊圆角：与按钮/输入等元素同用 --radius-element，
+       高度和内边距降到 spacing 尺度的最小档（butter 的 30px 胶囊偏大）。 */
+    badge: {
+      base: {
+        height: 'var(--spacing-4)',
+        paddingInline: 'var(--spacing-1-5)',
+        borderRadius: 'var(--radius-element)',
+      },
+    },
+  },
 });
 
 export default studioTheme;

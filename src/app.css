@@ -238,11 +238,11 @@ body {
   white-space: nowrap;
 }
 
-/* 图标按钮选中态（工作台折叠按钮 / 顶栏 bot 按钮）：选中底色，收起回幽灵态。 */
+/* 图标按钮选中态（工作台折叠按钮 / 顶栏 bot 按钮）：跟随 butter 选中态口径，
+   只加 overlay 底色，不改图标颜色（保持 accent：浅色品牌蓝 / 深色奶油黄）。 */
 .wb-toggle.is-active,
 .topbar-chat.is-active {
-  background: var(--color-selected);
-  color: var(--color-text-blue);
+  background: var(--color-overlay-pressed);
 }
 
 /* 内容行：左侧对话栏 + 页面。 */
@@ -741,8 +741,9 @@ body {
   text-align: center;
 }
 
-/* 候选卡：accent 淡底，只有点「插入正文」才落稿。 */
+/* 候选卡：accent 淡底，只有点「插入正文」才落稿。占满消息列宽。 */
 .candidate {
+  width: 100%;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--color-border-candidate);

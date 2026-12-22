@@ -103,17 +103,12 @@ export function RightPanel() {
                     key={item.id}
                     itemKey={item.id}
                     isSelected={item.id === chapter?.id}
-                    startContent={
-                      <Icon icon={BookOpenIcon} size="sm" color="secondary" />
-                    }
+                    startContent={<StatusBadge status={item.status} />}
                     label={item.title}
                     endContent={
-                      <Stack direction="horizontal" gap={1.5} vAlign="center">
-                        <StatusBadge status={item.status} />
-                        <Text type="supporting" color="secondary">
-                          {item.wordCount > 0 ? `${item.wordCount} 字` : '空'}
-                        </Text>
-                      </Stack>
+                      <Text type="supporting" color="secondary">
+                        {item.wordCount > 0 ? `${item.wordCount} 字` : '空'}
+                      </Text>
                     }
                     onClick={() => selectChapter(item.id)}
                   />
