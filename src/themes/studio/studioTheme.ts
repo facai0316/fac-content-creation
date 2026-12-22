@@ -1,46 +1,31 @@
 import { defineTheme } from '@astryxdesign/core/theme';
-import { neutralTheme } from '@astryxdesign/theme-neutral/built';
+import { butterTheme } from './butter/butterTheme';
 
 /**
- * 写作台主题：以 neutral 为底座，只改四类语义色。
- * 蓝=当前、浅蓝=选中、紫=用户、绿=创建；其余保持近白灰阶。
+ * 写作台主题：以 butter（奶油黄 + 品牌蓝）为底座，只保留四类应用语义色
+ * 和外壳 AppBar 颜色。蓝=当前、浅蓝=选中、紫=用户；主按钮跟随 butter accent。
  */
 export const studioTheme = defineTheme({
   name: 'studio',
-  extends: neutralTheme,
+  extends: butterTheme,
+  /* 小号控件（按钮/胶囊）整体收紧：butter 的 32px 偏大，统一降到 28px。
+     同族覆盖必须走 tokens（butter 已在 tokens 声明该 token）。 */
   tokens: {
-    // 蓝：当前（导航、页签、焦点）
-    '--color-accent': ['#2563eb', '#7aa7ff'],
-    '--color-on-accent': ['#ffffff', '#0b1220'],
-    '--color-text-accent': ['#1d4ed8', '#9cc0ff'],
-    '--color-icon-accent': ['#2563eb', '#9cc0ff'],
+    '--size-element-sm': '28px',
   },
   localTokens: {
     '--color-current': ['#2563eb', '#7aa7ff'],
     '--color-selected': ['#e3efff', '#243b57'],
     '--color-user': ['#f3e3ff', '#3d2a49'],
-    '--color-create': ['#15803d', '#4ade80'],
-    '--color-create-hover': ['#166534', '#22c55e'],
-    '--color-on-create': ['#ffffff', '#06210f'],
-    // 外壳：毛玻璃底板 + 黑色 AppBar，两片都浮在底板之上。
-    '--color-glass': ['#ececefd9', '#202023d9'],
-    '--color-glass-border': ['#ffffffcc', '#ffffff1f'],
-    '--color-appbar': ['#171719', '#101012'],
-    '--color-appbar-icon': ['#ffffff', '#ffffff'],
-    '--color-appbar-icon-muted': ['#ffffffa6', '#ffffff8f'],
-    '--color-appbar-selected': ['#ffffff26', '#ffffff1f'],
-    '--blur-glass': '20px',
-    '--size-appbar': '64px',
-  },
-  components: {
-    // 绿=创建：主按钮统一表示“新建 / 添加 / 保存”。
-    button: {
-      'variant:primary': {
-        backgroundColor: 'var(--color-create)',
-        color: 'var(--color-on-create)',
-        ':hover': { backgroundColor: 'var(--color-create-hover)' },
-      },
-    },
+    // 外壳：磨砂底板由原生窗口（tauri.conf.json 的 windowEffects）提供，
+    // AppBar 跟随 butter 风格：奶油暖色而非黑色。
+    '--color-appbar': ['#f7f0de', '#2e2921'],
+    '--color-appbar-icon': ['#4f4638', '#f1e9d6'],
+    '--color-appbar-icon-muted': ['#4f46389f', '#f1e9d68f'],
+    '--color-appbar-selected': ['#4f463817', '#f1e9d621'],
+    /* 发丝线/分隔线：奶油色，深色下降低透明度避免刺眼。 */
+    '--color-line': ['#f7f0decc', '#f1e9d64d'],
+    '--size-appbar': '40px',
   },
 });
 

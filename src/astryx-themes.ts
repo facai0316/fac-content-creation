@@ -8,6 +8,7 @@ import "@astryxdesign/theme-neutral/theme.css";
 import "@astryxdesign/theme-neutral/fonts.css";
 import {studioTheme as _astryxTheme1} from "./themes/studio/studio.js";
 import "./themes/studio/studio.css";
+import "./themes/studio/studio.fonts.css";
 
 export const themes = {
   "neutral": _astryxTheme0,
