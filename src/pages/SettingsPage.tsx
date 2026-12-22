@@ -24,6 +24,7 @@ import {
   ProviderFormDialog,
   RemoteModelsDialog,
 } from '../components/SettingsDialogs';
+import { PageCard } from '../layout/PageCard';
 
 export function SettingsPage() {
   const [groups, setGroups] = useState<ProviderWithModels[]>([]);
@@ -86,7 +87,8 @@ export function SettingsPage() {
 
   return (
     <>
-      <Stack className="page" direction="vertical" gap={4}>
+      <PageCard>
+        <Stack className="page" direction="vertical" gap={4}>
         <Stack direction="vertical" gap={1}>
           <h2 className="page-title">设置</h2>
           <p className="page-sub">
@@ -255,6 +257,7 @@ export function SettingsPage() {
               </Stack>
         </Stack>
       </Stack>
+      </PageCard>
 
       {providerForm ? (
         <ProviderFormDialog

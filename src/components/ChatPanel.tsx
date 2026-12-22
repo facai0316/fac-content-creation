@@ -1,15 +1,34 @@
-import { useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
+import { useLocation } from 'react-router';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Button } from '@astryxdesign/core/Button';
 import { Text } from '@astryxdesign/core/Text';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Icon } from '@astryxdesign/core/Icon';
-import { ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
-import type { Book, Chapter } from '../api/types';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Markdown } from '@astryxdesign/core/Markdown';
+import { Avatar } from '@astryxdesign/core/Avatar';
+import { Token } from '@astryxdesign/core/Token';
+import {
+  ChatComposer,
+  ChatComposerDrawer,
+  ChatComposerInput,
+  ChatLayout,
+  ChatMessage,
+  ChatMessageBubble,
+  ChatMessageList,
+} from '@astryxdesign/core/Chat';
+import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
+import {
+  ChatBubbleLeftRightIcon,
+  CpuChipIcon,
+} from '@heroicons/react/24/outline';
+import type { Book, Chapter, Model } from '../api/types';
+import { api } from '../api/client';
+import { useEditorStore } from '../stores/editorStore';
 import {
   ACTION_LABEL,
   useChat,
-  type ChatMessage,
+  type ChatMessage as ChatMessageModel,
 } from '../hooks/useChat';
 
 const QUICK_ACTIONS: { action: 'continue' | 'consistency' | 'polish'; label: string }[] = [
@@ -18,92 +37,90 @@ const QUICK_ACTIONS: { action: 'continue' | 'consistency' | 'polish'; label: str
   { action: 'polish', label: '润色这段' },
 ];
 
-function AssistantMessage({
+/* composer 外壳圆角：对齐项目一般元素（按钮/胶囊）的 --radius-element。 */
+const COMPOSER_RADIUS = { '--_chat-composer-radius': 'var(--radius-element)' } as CSSProperties;
+/* 输入框高度：默认单行 22px 的三倍。 */
+const INPUT_MIN_HEIGHT = 66;
+
+/** 助手消息正文：Markdown 内容 / 流式占位 / 错误卡 / 候选卡。 */
+function AssistantBody({
   message,
   onInsert,
   onDiscard,
 }: {
-  message: ChatMessage;
+  message: ChatMessageModel;
   onInsert: () => void;
   onDiscard: () => void;
 }) {
-  return (
-    <Stack className="msg msg-assistant" direction="vertical" gap={1.5}>
-      <Stack className="msg-meta" direction="horizontal" gap={1.5} vAlign="center">
-        <Text type="supporting" color="secondary">
-          {message.action && message.action !== 'chat'
-            ? ACTION_LABEL[message.action]
-            : 'Agent'}
-        </Text>
-        {message.model ? (
-          <Text type="supporting" color="secondary">
-            {message.model}
-            {message.completionTokens ? ` · ${message.completionTokens} tokens` : ''}
-          </Text>
-        ) : null}
-        {message.streaming ? <Stack className="stream-caret" /> : null}
-      </Stack>
+  const showCandidate =
+    !message.streaming && !message.errorText && Boolean(message.content);
 
+  return (
+    <>
       {message.content ? (
-        <Stack className="msg-text">
-          <Text type="body">{message.content}</Text>
-        </Stack>
+        <ChatMessageBubble variant="ghost">
+          <Markdown density="compact">{message.content}</Markdown>
+        </ChatMessageBubble>
       ) : message.streaming ? (
-        <Text type="supporting" color="secondary">
-          正在生成…
-        </Text>
+        <ChatMessageBubble variant="ghost">
+          <Text type="supporting" color="secondary">
+            正在生成…
+          </Text>
+        </ChatMessageBubble>
       ) : null}
 
       {message.errorText ? (
-        <Stack className="chat-error" direction="vertical" gap={1}>
-          <Text type="label">{message.errorTitle ?? '生成失败'}</Text>
-          <Text type="supporting" color="secondary">
-            {message.errorText}
-          </Text>
-        </Stack>
-      ) : null}
-
-      {!message.streaming && !message.errorText && message.content ? (
-        <Stack
-          className="candidate"
-          direction="vertical"
-          gap={2}
-          paddingBlock={2}>
-          <Stack direction="horizontal" gap={1.5} vAlign="center">
-            <Badge label="候选" variant="success" />
+        <ChatMessageBubble variant="ghost">
+          <Stack className="chat-error" direction="vertical" gap={1}>
+            <Text type="label">{message.errorTitle ?? '生成失败'}</Text>
             <Text type="supporting" color="secondary">
-              {message.cancelled ? '已中断，保留已生成部分' : '不会自动改稿'}
+              {message.errorText}
             </Text>
           </Stack>
-          {message.inserted ? (
-            <Text type="supporting" color="secondary">
-              已插入正文末尾。
-            </Text>
-          ) : (
-            <Stack direction="horizontal" gap={2}>
-              <Button label="插入正文" variant="primary" size="sm" onClick={onInsert} />
-              <Button label="丢弃" size="sm" onClick={onDiscard} />
-            </Stack>
-          )}
-        </Stack>
+        </ChatMessageBubble>
       ) : null}
-    </Stack>
+
+      {showCandidate ? (
+        <ChatMessageBubble variant="ghost" width="100%">
+          <Stack className="candidate" direction="vertical" gap={2}>
+            <Stack direction="horizontal" gap={1.5} vAlign="center">
+              <Badge label="候选" variant="success" />
+              <Text type="supporting" color="secondary">
+                {message.cancelled ? '已中断，保留已生成部分' : '不会自动改稿'}
+              </Text>
+            </Stack>
+            {message.inserted ? (
+              <Text type="supporting" color="secondary">
+                已插入正文末尾。
+              </Text>
+            ) : (
+              <Stack direction="horizontal" gap={2}>
+                <Button
+                  label="插入正文"
+                  variant="primary"
+                  size="sm"
+                  onClick={onInsert}
+                />
+                <Button label="丢弃" size="sm" onClick={onDiscard} />
+              </Stack>
+            )}
+          </Stack>
+        </ChatMessageBubble>
+      ) : null}
+    </>
   );
 }
 
 export function ChatPanel({
   book,
   chapter,
-  chapterContent,
-  selection,
-  onInsert,
 }: {
   book: Book;
   chapter: Chapter | null;
-  chapterContent: string;
-  selection: string;
-  onInsert: (text: string) => void;
 }) {
+  const chapterContent = useEditorStore((state) => state.content);
+  const selection = useEditorStore((state) => state.selection);
+  const onInsert = useEditorStore((state) => state.insertText);
   const { messages, isStreaming, send, stop, insert, discard } = useChat({
     book,
     chapter,
@@ -112,107 +129,139 @@ export function ChatPanel({
     onInsert,
   });
   const [input, setInput] = useState('');
-  const canSend = Boolean(chapter) && !isStreaming && input.trim().length > 0;
+  const [models, setModels] = useState<Model[]>([]);
+  const [modelId, setModelId] = useState<string | null>(null);
 
-  const submit = () => {
-    if (!canSend) return;
-    const prompt = input;
-    setInput('');
-    void send('chat', prompt);
-  };
+  // 供应商与模型列表来自设置页的配置；面板常驻挂载，靠回到工作台时重拉来跟上配置变化。
+  const location = useLocation();
+  useEffect(() => {
+    if (location.pathname !== '/workbench') return;
+    let alive = true;
+    void api.listProviders().then((groups) => {
+      if (alive) setModels(groups.flatMap((group) => group.models));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [location.pathname]);
+
+  const activeModel = models.find((model) => model.id === modelId) ?? null;
+
+  const emptyState = !chapter ? (
+    <Stack direction="vertical" gap={2} hAlign="center" vAlign="center">
+      <Icon icon={ChatBubbleLeftRightIcon} size="sm" color="secondary" />
+      <Text type="supporting" color="secondary">
+        这本书还没有章节
+        <br />
+        先在正文区新建一章，再让 Agent 接着写。
+      </Text>
+    </Stack>
+  ) : (
+    <Stack direction="vertical" gap={2} hAlign="center" vAlign="center">
+      <Icon icon={ChatBubbleLeftRightIcon} size="sm" color="secondary" />
+      <Text type="supporting" color="secondary">
+        正在写《{book.title}》第 {chapter.orderIndex + 1} 章
+        <br />
+        可以让 Agent 续写、查一致性，或直接提问。
+      </Text>
+    </Stack>
+  );
 
   return (
-    <Stack className="chat" direction="vertical">
-      <Stack className="chat-scroll" direction="vertical" gap={3}>
-        {!chapter ? (
-          <Stack className="chat-empty" hAlign="center" vAlign="center" gap={2}>
-            <Icon icon={ChatBubbleLeftRightIcon} size="sm" color="secondary" />
-            <Text type="supporting" color="secondary">
-              这本书还没有章节
-              <br />
-              先在正文区新建一章，再让 Agent 接着写。
-            </Text>
-          </Stack>
-        ) : messages.length === 0 ? (
-          <Stack className="chat-empty" hAlign="center" vAlign="center" gap={2}>
-            <Icon icon={ChatBubbleLeftRightIcon} size="sm" color="secondary" />
-            <Text type="supporting" color="secondary">
-              正在写《{book.title}》第 {chapter.orderIndex + 1} 章
-              <br />
-              可以让 Agent 续写、查一致性，或直接提问。
-            </Text>
-            <Stack className="chat-quick" direction="horizontal" gap={1.5}>
-              {QUICK_ACTIONS.map((item) => (
-                <Button
-                  key={item.action}
-                  label={item.label}
-                  size="sm"
-                  onClick={() => void send(item.action, '')}
-                />
-              ))}
-            </Stack>
-          </Stack>
-        ) : (
-          messages.map((message) =>
-            message.role === 'user' ? (
-              <Stack key={message.id} className="msg msg-user">
-                <Text type="body">{message.content}</Text>
-              </Stack>
-            ) : (
-              <AssistantMessage
-                key={message.id}
+    <ChatLayout
+      density="compact"
+      composer={
+        <ChatComposer
+          density="compact"
+          style={COMPOSER_RADIUS}
+          input={<ChatComposerInput style={{ minHeight: INPUT_MIN_HEIGHT }} />}
+          value={input}
+          onChange={setInput}
+          placeholder={chapter ? '问点什么，或直接说你想怎么写…' : '先新建一章'}
+          isDisabled={!chapter}
+          isStopShown={isStreaming}
+          onStop={stop}
+          onSubmit={(value) => {
+            const prompt = value.trim();
+            if (!prompt) return;
+            setInput('');
+            void send('chat', prompt, modelId);
+          }}
+          drawer={
+            chapter ? (
+              <ChatComposerDrawer
+                count={QUICK_ACTIONS.length}
+                label="快捷动作"
+                defaultIsCollapsed>
+                {QUICK_ACTIONS.map((item) => (
+                  <Token
+                    key={item.action}
+                    label={item.label}
+                    isDisabled={isStreaming}
+                    onClick={() => void send(item.action, '', modelId)}
+                  />
+                ))}
+              </ChatComposerDrawer>
+            ) : undefined
+          }
+          footerActions={
+            models.length > 0 ? (
+              <DropdownMenu
+                button={{
+                  label: activeModel?.displayName ?? '默认模型',
+                  variant: 'ghost',
+                  size: 'sm',
+                  icon: <Icon icon={CpuChipIcon} size="sm" />,
+                  children: activeModel?.displayName ?? '默认模型',
+                }}
+                menuWidth={220}
+                items={models.map((model) => ({
+                  label: model.displayName,
+                  onClick: () => setModelId(model.id),
+                }))}
+              />
+            ) : null
+          }
+        />
+      }>
+      <ChatMessageList
+        density="compact"
+        isStreaming={isStreaming}
+        emptyState={emptyState}>
+        {messages.map((message) =>
+          message.role === 'user' ? (
+            <ChatMessage key={message.id} sender="user">
+              <ChatMessageBubble>{message.content}</ChatMessageBubble>
+            </ChatMessage>
+          ) : (
+            <ChatMessage
+              key={message.id}
+              sender="assistant"
+              avatar={<Avatar name="Agent" size="md" />}
+              name={
+                message.action && message.action !== 'chat'
+                  ? ACTION_LABEL[message.action]
+                  : 'Agent'
+              }
+              metadata={
+                message.model ? (
+                  <Text type="supporting" color="secondary">
+                    {message.model}
+                    {message.completionTokens
+                      ? ` · ${message.completionTokens} tokens`
+                      : ''}
+                  </Text>
+                ) : undefined
+              }>
+              <AssistantBody
                 message={message}
                 onInsert={() => insert(message.id)}
                 onDiscard={() => discard(message.id)}
               />
-            ),
-          )
+            </ChatMessage>
+          ),
         )}
-      </Stack>
-
-      <Stack className="chat-composer" direction="vertical" gap={1.5}>
-        <Stack className="chat-quick" direction="horizontal" gap={1.5}>
-          {QUICK_ACTIONS.map((item) => (
-            <Button
-              key={item.action}
-              label={item.label}
-              size="sm"
-              variant="secondary"
-              isDisabled={!chapter || isStreaming}
-              onClick={() => void send(item.action, '')}
-            />
-          ))}
-        </Stack>
-        <Stack direction="horizontal" gap={2} vAlign="end">
-          <textarea
-            className="chat-input"
-            aria-label="给 Agent 的消息"
-            placeholder={chapter ? '问点什么，或直接说你想怎么写…' : '先新建一章'}
-            value={input}
-            disabled={!chapter}
-            onChange={(event) => setInput(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault();
-                submit();
-              }
-            }}
-          />
-          {isStreaming ? (
-            <Button label="停止" onClick={stop} />
-          ) : (
-            <Button
-              label="发送"
-              variant="primary"
-              isDisabled={!canSend}
-              onClick={submit}
-            />
-          )}
-        </Stack>
-        <Text type="supporting" color="secondary">
-          Enter 发送 · Shift+Enter 换行 · 生成结果需手动插入
-        </Text>
-      </Stack>
-    </Stack>
+      </ChatMessageList>
+    </ChatLayout>
   );
 }

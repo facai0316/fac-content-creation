@@ -1,11 +1,24 @@
+import type { ReactNode } from 'react';
 import { Stack } from '@astryxdesign/core/Layout';
+import { Card } from '@astryxdesign/core/Card';
 import { Button } from '@astryxdesign/core/Button';
 import { Text } from '@astryxdesign/core/Text';
 import { Icon } from '@astryxdesign/core/Icon';
-import { Badge } from '@astryxdesign/core/Badge';
-import { BookOpenIcon } from '@heroicons/react/24/outline';
-import type { Book, Chapter } from '../api/types';
-import type { SaveState } from '../hooks/useChapterEditor';
+import { PanelRight } from 'lucide-react';
+import {
+  BookOpenIcon,
+  PencilSquareIcon,
+  PlusIcon,
+} from '@heroicons/react/24/outline';
+import {
+  selectSelectedBook,
+  selectSelectedChapter,
+  useWorkspaceStore,
+} from '../stores/workspaceStore';
+import { countWords, useEditorStore } from '../stores/editorStore';
+import { useUiStore } from '../stores/uiStore';
+import { ListPane } from '../layout/ListPane';
+import { StatusBadge } from '../components/StatusBadge';
 
 function formatSavedAt(iso: string | null): string {
   if (!iso) return '已保存';
@@ -16,125 +29,187 @@ function formatSavedAt(iso: string | null): string {
   ).padStart(2, '0')}`;
 }
 
-function statusBadge(status: string) {
-  if (status === 'final') return <Badge label="定稿" variant="success" />;
-  if (status === 'revise') return <Badge label="修订" variant="warning" />;
-  return <Badge label="草稿" variant="neutral" />;
-}
-
-export function WorkbenchPage({
-  book,
-  chapter,
-  editor,
-  onPickBook,
-  onNewBook,
-  onCreateChapter,
+/** 空态卡片：图标 + 标题 + 说明 + 操作按钮（+ 可选提示）。 */
+function EmptyCard({
+  title,
+  description,
+  actions,
+  hint,
 }: {
-  book: Book | null;
-  chapter: Chapter | null;
-  editor: {
-    content: string;
-    wordCount: number;
-    saveState: SaveState;
-    savedAt: string | null;
-    update: (next: string) => void;
-    updateSelection: (text: string) => void;
-    flush: () => Promise<void>;
-  };
-  onPickBook: () => void;
-  onNewBook: () => void;
-  onCreateChapter: () => void;
+  title: string;
+  description: string;
+  actions: ReactNode;
+  hint?: string;
 }) {
-  if (!book) {
-    return (
-      <Stack className="empty-frame" hAlign="center" vAlign="center">
-        <Stack className="empty-card" direction="vertical" gap={0}>
-          <Stack className="empty-icon" hAlign="center" vAlign="center">
-            <Icon icon={BookOpenIcon} size="md" color="secondary" />
-          </Stack>
-          <h3>还没有选中的书</h3>
-          <p>从左侧「选书」里挑一本接着写，或者直接新建一本。</p>
-          <Stack className="empty-actions" direction="horizontal" gap={2} hAlign="center">
-            <Button label="选一本书" onClick={onPickBook} />
-            <Button label="新建一本书" variant="primary" onClick={onNewBook} />
-          </Stack>
+  return (
+    <Stack className="empty-frame" hAlign="center" vAlign="center">
+      <Stack className="empty-card" direction="vertical" gap={0}>
+        <Stack className="empty-icon" hAlign="center" vAlign="center">
+          <Icon icon={BookOpenIcon} size="md" color="secondary" />
+        </Stack>
+        <h3>{title}</h3>
+        <p>{description}</p>
+        <Stack className="empty-actions" direction="horizontal" gap={2} hAlign="center">
+          {actions}
+        </Stack>
+        {hint ? (
           <Stack className="empty-hint">
             <Text type="supporting" color="secondary">
-              选中后，这里会变成正文编辑器；右侧是对话、大纲、设定、版本。
+              {hint}
             </Text>
           </Stack>
-        </Stack>
+        ) : null}
       </Stack>
-    );
-  }
+    </Stack>
+  );
+}
 
-  if (!chapter) {
-    return (
-      <Stack className="empty-frame" hAlign="center" vAlign="center">
-        <Stack className="empty-card" direction="vertical" gap={0}>
-          <Stack className="empty-icon" hAlign="center" vAlign="center">
-            <Icon icon={BookOpenIcon} size="md" color="secondary" />
-          </Stack>
-          <h3>这本书还没有章节</h3>
-          <p>新建第一章，就可以开始写正文了。</p>
-          <Stack
-            className="empty-actions"
-            direction="horizontal"
-            gap={2}
-            hAlign="center">
-            <Button
-              label="新建第一章"
-              variant="primary"
-              onClick={onCreateChapter}
-            />
-          </Stack>
-        </Stack>
-      </Stack>
-    );
-  }
+export function WorkbenchPage() {
+  const book = useWorkspaceStore(selectSelectedBook);
+  const chapter = useWorkspaceStore(selectSelectedChapter);
+  const createChapter = useWorkspaceStore((state) => state.createChapter);
+  const content = useEditorStore((state) => state.content);
+  const saveState = useEditorStore((state) => state.saveState);
+  const savedAt = useEditorStore((state) => state.savedAt);
+  const update = useEditorStore((state) => state.update);
+  const updateSelection = useEditorStore((state) => state.updateSelection);
+  const flush = useEditorStore((state) => state.flush);
+  const wordCount = useEditorStore((state) =>
+    countWords(state.content),
+  );
+  const openBookDrop = useUiStore((state) => state.toggleBookDrop);
+  const openNewBook = useUiStore((state) => state.openNewBook);
+  const isListCollapsed = useUiStore((state) => state.isListCollapsed);
+  const toggleListCollapse = useUiStore((state) => state.toggleListCollapse);
+  const openChapterDialog = useUiStore((state) => state.openChapterDialog);
+
+  const listLabel = isListCollapsed ? '展开列表' : '收起列表';
 
   const saveLabel =
-    editor.saveState === 'saving'
+    saveState === 'saving'
       ? '保存中…'
-      : editor.saveState === 'error'
+      : saveState === 'error'
         ? '保存失败'
-        : editor.savedAt
-          ? `已保存 ${editor.savedAt}`
-          : formatSavedAt(chapter.updatedAt);
+        : savedAt
+          ? `已保存 ${savedAt}`
+          : formatSavedAt(chapter?.updatedAt ?? null);
 
-  const syncSelection = (element: HTMLTextAreaElement) => {
-    editor.updateSelection(
-      element.value.slice(element.selectionStart, element.selectionEnd),
+  /* 卡片顶部统一 header：面包屑 · 保存状态 · 字数 | 新建章节 / 本章设置 / 收起列表。 */
+  const header = (
+    <Stack className="ws-header" direction="horizontal" gap={1.5} vAlign="center">
+      {book && chapter ? (
+        <>
+          <Text type="supporting" color="secondary">
+            {book.title}
+          </Text>
+          <Text type="supporting" color="secondary">
+            ·
+          </Text>
+          <Text type="supporting" color="secondary">
+            第 {chapter.orderIndex + 1} 章
+          </Text>
+          <Text type="supporting" color="secondary">
+            ·
+          </Text>
+          <Text type="supporting" color="secondary">
+            {chapter.title}
+          </Text>
+        </>
+      ) : null}
+      <Stack className="spacer" />
+      {book && chapter ? (
+        <>
+          <Text type="supporting" color="secondary">
+            {saveLabel}
+          </Text>
+          <Text type="supporting" color="secondary">
+            ·
+          </Text>
+          <Text type="supporting" color="secondary">
+            {wordCount} 字
+          </Text>
+        </>
+      ) : null}
+      {book && chapter ? <span className="ws-sep" aria-hidden /> : null}
+      {book ? (
+        <Button
+          label="新建章节"
+          isIconOnly
+          size="sm"
+          variant="ghost"
+          tooltip="新建章节"
+          icon={<Icon icon={PlusIcon} size="xsm" color="inherit" />}
+          onClick={() => void createChapter()}
+        />
+      ) : null}
+      {book && chapter ? (
+        <Button
+          label="本章设置"
+          isIconOnly
+          size="sm"
+          variant="ghost"
+          tooltip="编辑本章名称和状态"
+          icon={<Icon icon={PencilSquareIcon} size="xsm" color="inherit" />}
+          onClick={openChapterDialog}
+        />
+      ) : null}
+      <Button
+        className={`wb-toggle${isListCollapsed ? '' : ' is-active'}`}
+        label={listLabel}
+        isIconOnly
+        size="sm"
+        variant="ghost"
+        tooltip={listLabel}
+        icon={<Icon icon={PanelRight} size="xsm" color="inherit" />}
+        onClick={toggleListCollapse}
+      />
+    </Stack>
+  );
+
+  let body: ReactNode;
+  if (!book) {
+    body = (
+      <EmptyCard
+        title="还没有选中的书"
+        description="从左侧「选书」里挑一本接着写，或者直接新建一本。"
+        hint="选中后，这里会变成正文编辑器；右侧是对话、大纲、设定、版本。"
+        actions={
+          <>
+            <Button label="选一本书" onClick={openBookDrop} />
+            <Button label="新建一本书" variant="primary" onClick={openNewBook} />
+          </>
+        }
+      />
     );
-  };
+  } else if (!chapter) {
+    body = (
+      <EmptyCard
+        title="这本书还没有章节"
+        description="新建第一章，就可以开始写正文了。"
+        actions={
+          <Button
+            label="新建第一章"
+            variant="primary"
+            onClick={() => void createChapter()}
+          />
+        }
+      />
+    );
+  } else {
+    const syncSelection = (element: HTMLTextAreaElement) => {
+      updateSelection(
+        element.value.slice(element.selectionStart, element.selectionEnd),
+      );
+    };
 
-  return (
-    <Stack className="ws" direction="vertical">
+    body = (
+      <Stack className="ws" direction="vertical">
       <Stack className="ws-scroll">
         <Stack className="ws-inner" direction="vertical">
-          <Stack className="ws-meta" direction="horizontal" gap={1.5}>
-            <Text type="supporting" color="secondary">
-              {book.title}
-            </Text>
-            <Text type="supporting" color="secondary">
-              /
-            </Text>
-            <Text type="supporting" color="secondary">
-              第 {chapter.orderIndex + 1} 章 {chapter.title}
-            </Text>
-            <Stack className="spacer" />
-            <Text type="supporting" color="secondary">
-              {saveLabel}
-            </Text>
-            <Text type="supporting" color="secondary">
-              {editor.wordCount} 字
-            </Text>
-          </Stack>
-
           <h2 className="ws-title">第 {chapter.orderIndex + 1} 章</h2>
 
           <Stack className="ws-sub" direction="horizontal" gap={2} vAlign="center">
-            {statusBadge(chapter.status)}
+            <StatusBadge status={chapter.status} />
             <Text type="supporting" color="secondary">
               自动保存已开启 · 输入后 0.8 秒落库
             </Text>
@@ -143,16 +218,31 @@ export function WorkbenchPage({
           <textarea
             className="prose-input"
             aria-label="章节正文"
-            value={editor.content}
+            value={content}
             placeholder="从第一句开始写。也可以先跟右边说你想写什么。"
-            onChange={(event) => editor.update(event.target.value)}
+            onChange={(event) => update(event.target.value)}
             onSelect={(event) => syncSelection(event.currentTarget)}
             onKeyUp={(event) => syncSelection(event.currentTarget)}
             onMouseUp={(event) => syncSelection(event.currentTarget)}
-            onBlur={() => void editor.flush()}
+            onBlur={() => void flush()}
           />
         </Stack>
       </Stack>
+    </Stack>
+    );
+  }
+
+  return (
+    <Stack className="wb" direction="horizontal">
+      <Stack className="wb-main" direction="vertical">
+        <Card className="stage-card" padding={0} elevation="low">
+          <Stack className="stage-body" direction="vertical">
+            {header}
+            {body}
+          </Stack>
+        </Card>
+      </Stack>
+      <ListPane isCollapsed={isListCollapsed} />
     </Stack>
   );
 }

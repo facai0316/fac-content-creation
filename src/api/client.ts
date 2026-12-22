@@ -116,10 +116,14 @@ const mockStreams = new Map<string, { cancelled: boolean }>();
 const USAGE_KEY = 'writers-studio.usage.v1';
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function pickMockModel(db: MockDb) {
+function pickMockModel(db: MockDb, modelId?: string | null) {
   const pairs = db.providers.flatMap((group) =>
     group.models.map((model) => ({ group, model })),
   );
+  if (modelId) {
+    const picked = pairs.find((item) => item.model.id === modelId);
+    if (picked) return picked;
+  }
   return pairs.find((item) => item.model.isDefault) ?? pairs[0] ?? null;
 }
 
@@ -312,7 +316,7 @@ const mockApi: typeof tauriApi = {
   },
   generateStream: async (generationId, request, onDelta) => {
     const db = loadMock();
-    const picked = pickMockModel(db);
+    const picked = pickMockModel(db, request.modelId);
     if (!picked) {
       throw { code: 'missing_model', message: '还没有配置模型，请先到设置页添加' };
     }

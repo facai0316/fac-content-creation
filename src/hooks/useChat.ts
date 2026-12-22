@@ -80,6 +80,21 @@ const newId = () =>
     ? crypto.randomUUID()
     : `msg-${Math.random().toString(16).slice(2)}`;
 
+/** 每本书的每一章各自一份对话记录，互不串上下文。 */
+const chatStorageKey = (bookId: string | null, chapterId: string | null) =>
+  bookId && chapterId ? `chat:${bookId}:${chapterId}` : null;
+
+function loadStoredMessages(key: string | null): ChatMessage[] {
+  if (!key) return [];
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed) ? (parsed as ChatMessage[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 export const ACTION_LABEL: Record<GenerationAction, string> = {
   chat: '对话',
   continue: '续写 300 字',
@@ -100,27 +115,49 @@ export function useChat({
   selection: string;
   onInsert: (text: string) => void;
 }) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>(() =>
+    loadStoredMessages(chatStorageKey(book?.id ?? null, chapter?.id ?? null)),
+  );
+  // 记录当前 messages 归属的存储键，避免换章瞬间把旧对话写进新章节的记录里。
+  const [messagesKey, setMessagesKey] = useState<string | null>(() =>
+    chatStorageKey(book?.id ?? null, chapter?.id ?? null),
+  );
   const [isStreaming, setIsStreaming] = useState(false);
   const generationRef = useRef<string | null>(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
-  const chapterRef = useRef<string | null>(chapter?.id ?? null);
+  const chatKeyRef = useRef<string | null>(
+    chatStorageKey(book?.id ?? null, chapter?.id ?? null),
+  );
 
-  // 换章就换一段对话，避免把上一章的上下文带进来。
+  // 换章就换一段对话（各自持久化），避免把上一章的上下文带进来。
   useEffect(() => {
-    if (chapterRef.current === (chapter?.id ?? null)) return;
-    chapterRef.current = chapter?.id ?? null;
+    const key = chatStorageKey(book?.id ?? null, chapter?.id ?? null);
+    if (chatKeyRef.current === key) return;
+    chatKeyRef.current = key;
     if (generationRef.current) {
       void api.cancelGeneration(generationRef.current);
       generationRef.current = null;
     }
     setIsStreaming(false);
-    setMessages([]);
-  }, [chapter?.id]);
+    setMessages(loadStoredMessages(key));
+    setMessagesKey(key);
+  }, [book?.id, chapter?.id]);
+
+  // 聊天记录持久化到 localStorage，刷新后恢复；流式生成中不落盘，结束后再写。
+  useEffect(() => {
+    const key = chatStorageKey(book?.id ?? null, chapter?.id ?? null);
+    if (!key || messagesKey !== key) return;
+    if (messages.some((message) => message.streaming)) return;
+    try {
+      localStorage.setItem(key, JSON.stringify(messages));
+    } catch {
+      // 存储失败（如空间不足）不阻断对话
+    }
+  }, [messagesKey, messages, book?.id, chapter?.id]);
 
   const send = useCallback(
-    async (action: GenerationAction, prompt: string) => {
+    async (action: GenerationAction, prompt: string, modelId?: string | null) => {
       if (!book || !chapter || isStreaming) return;
       const trimmed = prompt.trim();
       if (action === 'chat' && !trimmed) return;
@@ -154,6 +191,7 @@ export function useChat({
             bookId: book.id,
             chapterId: chapter.id,
             action,
+            modelId: modelId ?? null,
             prompt: action === 'chat' ? trimmed : '',
             selection: action === 'polish' ? selection.trim() || null : null,
             chapterContent,

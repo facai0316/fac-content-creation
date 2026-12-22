@@ -1,9 +1,17 @@
 /*
  * 外壳与编辑器只保留结构样式；颜色全部取 Astryx 主题 token，
- * 语义色映射：蓝=当前、浅蓝=选中、紫=用户、绿=创建。
+ * 语义色映射：蓝=当前、浅蓝=选中、紫=用户；主按钮跟随 butter accent。
  */
 :root {
-  --studio-serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", Georgia, serif;
+  /* 正文编辑器衬线字体：中文用乐米沐和圆体，西文回退 Georgia。 */
+  --studio-serif: "Maoken Round", Georgia, serif;
+  /* macOS 红绿灯配色：系统语义色，主题 token 未覆盖，本地维护。 */
+  --studio-traffic-close: #ff5f57;
+  --studio-traffic-close-hover: #e0443e;
+  --studio-traffic-min: #febc2e;
+  --studio-traffic-min-hover: #e5a722;
+  --studio-traffic-max: #28c840;
+  --studio-traffic-max-hover: #1fab33;
 }
 
 html,
@@ -23,6 +31,18 @@ body {
   overflow: hidden;
 }
 
+/* ---------- 滚动条：全局隐藏，滚轮/触控板仍可正常滚动 ---------- */
+/* 标准属性：Chromium 121+/Safari 18.2+ 生效（对任意元素安全，不影响溢出裁剪）。 */
+* {
+  scrollbar-width: none;
+}
+
+/* 旧内核回退：WebKit/早期 Chromium 的滚动条伪元素。 */
+::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
 /* ---------- 外壳：毛玻璃底板，AppBar 与内容卡都浮在它上面 ---------- */
 .app-shell {
   height: 100dvh;
@@ -31,28 +51,20 @@ body {
   background: transparent;
 }
 
-/* 底板：中间的列表直接铺在这里，不另套卡片。 */
-.base {
+/* 左侧主列：顶栏 + 内容区纵向排开，占满 AppBar 之外的宽度。 */
+.main-col {
   flex: 1;
+  min-width: 0;
   min-height: 0;
-  padding: var(--spacing-2);
-  border: var(--border-width) solid var(--color-glass-border);
-  border-radius: var(--radius-page);
-  background: var(--color-glass);
-  -webkit-backdrop-filter: blur(var(--blur-glass));
-  backdrop-filter: blur(var(--blur-glass));
-  box-shadow: var(--shadow-high);
-  overflow: hidden;
 }
 
-/* AppBar：叠在底板上的深色图标栏。 */
+/* AppBar：叠在底板上的奶油色图标栏，占满窗口全高。 */
 .appbar {
   flex: 0 0 var(--size-appbar);
   width: var(--size-appbar);
-  padding-block: var(--spacing-2);
   border-radius: var(--radius-container);
   background: var(--color-appbar);
-  box-shadow: var(--shadow-med);
+  box-shadow: var(--shadow-low);
 }
 
 /* 列表区：没有自己的底色，收窄时直接裁掉内容。 */
@@ -62,16 +74,25 @@ body {
   overflow: hidden;
 }
 
-/* 内容卡：叠在底板上的白色圆角卡片。 */
+/* 白色卡片统一口径：无边框 + 最小阴影（阴影由 Card 的 elevation prop 提供）。 */
+.stage-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 内容卡：叠在底板上的白色圆角卡片；顶栏直接铺在底板上，不占卡片。 */
 .stage-card {
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   overflow: hidden;
+  border: 0;
 }
 
 /* ---------- AppBar 图标 ---------- */
+/* 内边距与图标间距统一 4px（--spacing-1）：上下左右各 4px，图标间 4px。 */
 .rail {
   flex: 1;
   min-height: 0;
@@ -79,27 +100,16 @@ body {
   flex-direction: column;
   align-items: center;
   gap: var(--spacing-1);
+  padding: var(--spacing-1);
+  box-sizing: border-box;
   color: var(--color-appbar-icon-muted);
-}
-
-.rail-logo {
-  width: 30px;
-  height: 30px;
-  margin: 2px 0 10px;
-  display: grid;
-  place-items: center;
-  color: var(--color-appbar-icon);
-  border: 0;
-  background: none;
-  cursor: pointer;
-  padding: 0;
 }
 
 .rail-item {
   position: relative;
-  width: var(--spacing-10);
-  height: var(--spacing-10);
-  flex: 0 0 var(--spacing-10);
+  width: var(--spacing-8);
+  height: var(--spacing-8);
+  flex: 0 0 var(--spacing-8);
   border-radius: var(--radius-element);
   border: 0;
   background: transparent;
@@ -108,6 +118,7 @@ body {
   place-items: center;
   cursor: pointer;
   padding: 0;
+  text-decoration: none;
   transition: background var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard);
 }
@@ -125,7 +136,7 @@ body {
 .rail-item[data-label]::after {
   content: attr(data-label);
   position: absolute;
-  left: calc(100% + var(--spacing-2));
+  right: calc(100% + var(--spacing-2));
   top: 50%;
   transform: translateY(-50%);
   padding: var(--spacing-0-5) var(--spacing-2);
@@ -143,7 +154,7 @@ body {
 
 .rail-item[data-label]:hover::after {
   opacity: 1;
-  left: calc(100% + var(--spacing-1-5));
+  right: calc(100% + var(--spacing-1-5));
 }
 
 .rail-sep {
@@ -157,90 +168,185 @@ body {
   flex: 1;
 }
 
-.rail-book {
-  width: var(--spacing-10);
-  height: var(--spacing-10);
-  display: grid;
-  place-items: center;
-  border: 0;
-  background: none;
-  cursor: pointer;
-  padding: 0;
-  position: relative;
-}
-
-.rail-book[data-label]::after {
-  content: attr(data-label);
-  position: absolute;
-  left: calc(100% + var(--spacing-2));
-  top: 50%;
-  transform: translateY(-50%);
-  padding: var(--spacing-0-5) var(--spacing-2);
-  border-radius: var(--radius-inner);
-  background: var(--color-background-surface);
-  color: var(--color-text-primary);
-  box-shadow: var(--shadow-low);
-  font-size: 11px;
-  white-space: nowrap;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--duration-fast) var(--ease-standard);
-  z-index: 30;
-}
-
-.rail-book:hover::after {
-  opacity: 1;
-}
-
-.rail-book .diamond {
-  width: 15px;
-  height: 15px;
-  transform: rotate(45deg);
-  transition: filter var(--duration-fast) var(--ease-standard),
-    box-shadow var(--duration-fast) var(--ease-standard);
-  border-radius: var(--radius-inner);
-}
-
-.rail-book:hover .diamond,
-.rail-book.is-open .diamond {
-  box-shadow: 0 0 0 var(--spacing-1) var(--color-appbar-selected);
-}
-
-/* ---------- 内容卡与顶栏 ---------- */
-.stage {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
+/* ---------- 顶栏（fac-data 同款）：整窗顶部，左红绿灯+Logo，右工具区 ---------- */
 .topbar {
-  flex: 0 0 50px;
-  height: 50px;
+  flex: 0 0 40px;
+  height: 40px;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: var(--spacing-2);
   padding: 0 var(--spacing-2);
   user-select: none;
+  /* 底部分隔线：奶油色（深浅色由主题 token 自适应）。 */
+  border-bottom: 1px solid var(--color-line);
 }
 
-.topbar-actions {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.topbar-sep,
+.ws-sep {
+  width: 1px;
+  height: 16px;
+  /* 奶油色（主题 token，深浅色自适应）。 */
+  background: var(--color-line);
 }
 
-/* 无边框窗口的自绘窗口按钮 */
-.window-controls {
-  display: flex;
+/* 选书触发器：avatar + 书名 + 下拉箭头的奶油色胶囊。 */
+.topbar-book {
+  display: inline-flex;
   align-items: center;
-  gap: 2px;
-  margin-left: 4px;
-  padding-left: 8px;
-  border-left: 1px solid var(--color-border);
+  gap: 7px;
+  height: 28px;
+  min-width: 200px;
+  padding: 0 var(--spacing-3);
+  border: 0;
+  border-radius: var(--radius-element);
+  /* 淡奶油 30% 透明：磨砂底板透出来。 */
+  background: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--color-background-yellow) 45%, var(--color-background-surface)) 30%,
+    transparent
+  );
+  color: var(--color-text-primary);
+  cursor: pointer;
+  user-select: none;
+  transition: filter var(--duration-fast) var(--ease-standard);
+}
+
+.topbar-book:hover {
+  filter: brightness(0.97);
+}
+
+.topbar-book-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-full);
+  display: grid;
+  place-items: center;
+  background: var(--color-background-blue);
+  color: var(--color-text-blue);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.topbar-book-title {
+  flex: 1;
+  text-align: left;
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 图标按钮选中态（工作台折叠按钮 / 顶栏 bot 按钮）：选中底色，收起回幽灵态。 */
+.wb-toggle.is-active,
+.topbar-chat.is-active {
+  background: var(--color-selected);
+  color: var(--color-text-blue);
+}
+
+/* 内容行：左侧对话栏 + 页面。 */
+.content-row {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 左侧对话栏：白色圆角卡片（与 stage-card 同口径），宽度由拖拽把手驱动
+   （内联 flex-basis），拖拽中关闭过渡避免动画跟不上光标。与内容的间距用
+   margin，收起时 margin 归零，边不留残缝。 */
+.chat-side {
+  flex: 0 0 auto;
+  min-width: 0;
+  overflow: hidden;
+  margin-right: var(--spacing-2);
+  border-radius: var(--radius-container);
+  background: var(--color-background-card);
+  box-shadow: var(--shadow-low);
+  opacity: 1;
+  visibility: visible;
+  transition: flex-basis var(--duration-medium) var(--ease-standard),
+    margin var(--duration-medium) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard),
+    /* 展开时立即恢复焦点序列；收起时延迟到淡出结束（见 .is-collapsed）。 */
+    visibility 0s linear;
+}
+
+.chat-side:has(+ [data-resizing]) {
+  transition: none;
+}
+
+.chat-side.is-collapsed {
+  margin-right: 0;
+  opacity: 0;
+  pointer-events: none;
+  /* visibility:hidden 把侧栏移出 Tab 焦点序列；延迟等淡出播完。 */
+  visibility: hidden;
+  transition: flex-basis var(--duration-medium) var(--ease-standard),
+    margin var(--duration-medium) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard),
+    visibility 0s var(--duration-fast);
+}
+
+/* 对话栏拖拽把手：与右侧内容拉开间距；divider 与 pill 用奶油色线 token。 */
+.chat-side-handle {
+  margin-right: var(--spacing-2);
+  background: var(--color-line);
+}
+
+.chat-side-handle:not([data-resizing]) .astryx-resize-handle-pill {
+  background: var(--color-line);
+}
+
+/* macOS 红绿灯：彩色圆点，悬停整组浮现符号；与后续元素拉开 3 倍 topbar gap。 */
+.traffic {
+  padding-left: var(--spacing-1);
+  margin-right: calc(var(--spacing-3) * 3);
+}
+
+.traffic-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  color: color-mix(in srgb, black 60%, transparent);
+}
+
+.traffic-dot svg {
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.traffic:hover .traffic-dot svg {
+  opacity: 1;
+}
+
+.traffic-close {
+  background: var(--studio-traffic-close);
+}
+
+.traffic-close:hover {
+  background: var(--studio-traffic-close-hover);
+}
+
+.traffic-min {
+  background: var(--studio-traffic-min);
+}
+
+.traffic-min:hover {
+  background: var(--studio-traffic-min-hover);
+}
+
+.traffic-max {
+  background: var(--studio-traffic-max);
+}
+
+.traffic-max:hover {
+  background: var(--studio-traffic-max-hover);
 }
 
 .stage-body {
@@ -258,6 +364,55 @@ body {
 .ws-scroll:focus,
 .ws-scroll:focus-visible {
   outline: none;
+}
+
+/* ---------- 工作台页面：编辑区 + 右侧章节列表（列表只属于工作台） ---------- */
+/* 页面根：白色卡片由页面渲染，填满内容区。 */
+.page-root {
+  flex: 1;
+  min-height: 0;
+}
+
+.wb {
+  /* 撑满 content-row 剩余宽度；高度由 content-row 拉伸。 */
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.wb-main {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 右侧列表：宽度由折叠状态驱动，滑合/展开走过渡动画；收起完全让位。
+   与主面板的间距用 margin，收起时归零，不留残缝。 */
+.wb-side {
+  flex: 0 0 300px;
+  width: 300px;
+  min-width: 0;
+  overflow: hidden;
+  margin-left: var(--spacing-2);
+  opacity: 1;
+  visibility: visible;
+  transition: flex-basis var(--duration-medium) var(--ease-standard),
+    margin var(--duration-medium) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard),
+    visibility 0s linear;
+}
+
+.wb-side.is-collapsed {
+  flex-basis: 0;
+  margin-left: 0;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: flex-basis var(--duration-medium) var(--ease-standard),
+    margin var(--duration-medium) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard),
+    visibility 0s var(--duration-fast);
 }
 
 /* ---------- 中间列表（直接铺在毛玻璃底板上） ---------- */
@@ -357,11 +512,11 @@ body {
   line-height: 1.7;
 }
 
-/* ---------- 选书下拉卡 ---------- */
+/* ---------- 选书下拉卡（挂在顶栏左侧选书按钮下方） ---------- */
 .bookdrop {
   position: fixed;
-  left: 62px;
-  bottom: 66px;
+  top: 44px;
+  left: 86px;
   width: 288px;
   z-index: 60;
   padding: 7px;
@@ -459,17 +614,17 @@ body {
   height: 31px;
   margin-top: 6px;
   border-radius: 9px;
-  border: 1px solid var(--color-create);
-  background: var(--color-create);
-  color: var(--color-on-create);
+  border: 1px solid var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
 
 .bd-create:hover {
-  background: var(--color-create-hover);
-  border-color: var(--color-create-hover);
+  background: color-mix(in srgb, var(--color-accent) 88%, var(--color-text-primary));
+  border-color: color-mix(in srgb, var(--color-accent) 88%, var(--color-text-primary));
 }
 
 /* ---------- 正文编辑器 ---------- */
@@ -487,8 +642,7 @@ body {
 }
 
 .ws-inner {
-  width: 100%;
-  max-width: 640px;
+  width: 80%;
   min-height: 100%;
   margin: 0 auto;
   padding: 26px 26px 40px;
@@ -497,16 +651,16 @@ body {
   flex-direction: column;
 }
 
-.ws-meta {
+/* 卡片统一 header：左面包屑；右侧保存状态 · 字数 + 三个图标按钮。 */
+.ws-header {
+  flex: 0 0 36px;
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin-bottom: 20px;
-  font-size: 10.5px;
-  color: var(--color-text-secondary);
+  gap: var(--spacing-1-5);
+  padding: 0 var(--spacing-3);
 }
 
-.ws-meta .spacer {
+.ws-header .spacer {
   flex: 1;
 }
 
@@ -577,112 +731,22 @@ body {
 
 /* ---------- 对话面板 ---------- */
 :root {
-  --color-create-soft: color-mix(in srgb, var(--color-create) 6%, var(--color-background-surface));
-  --color-border-create: color-mix(in srgb, var(--color-create) 34%, transparent);
+  --color-candidate-soft: color-mix(in srgb, var(--color-accent) 6%, var(--color-background-surface));
+  --color-border-candidate: color-mix(in srgb, var(--color-accent) 34%, transparent);
 }
 
-.chat {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.chat-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  outline: none;
-  padding: 6px 14px 12px;
-}
-
-.chat-empty {
+.chat-side-empty {
   min-height: 100%;
-  padding: 26px 4px;
+  padding: var(--spacing-4);
   text-align: center;
 }
 
-.chat-quick {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  justify-content: center;
-}
-
-.chat-composer {
-  flex: 0 0 auto;
-  padding: 10px 14px 12px;
-  border-top: 1px solid var(--color-border);
-}
-
-.chat-composer .chat-quick {
-  justify-content: flex-start;
-}
-
-.chat-input {
-  flex: 1;
-  min-height: 62px;
-  max-height: 140px;
-  resize: none;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--color-border);
-  background: var(--color-background-muted);
-  font-family: inherit;
-  font-size: 12.5px;
-  line-height: 1.7;
-  color: var(--color-text-primary);
-  outline: none;
-}
-
-.chat-input:focus {
-  border-color: var(--color-border-blue);
-  background: var(--color-background-surface);
-}
-
-.chat-input:disabled {
-  opacity: 0.6;
-}
-
-.msg {
-  font-size: 12.5px;
-  line-height: 1.85;
-}
-
-/* 紫 = 用户：靠右的紫色气泡。 */
-.msg-user {
-  margin-left: 32px;
-  padding: 8px 12px;
-  border-radius: 12px 12px 4px 12px;
-  background: var(--color-user);
-  color: var(--color-text-primary);
-  white-space: pre-wrap;
-}
-
-.msg-assistant {
-  padding: 0 2px;
-}
-
-.msg-meta {
-  min-height: 15px;
-  font-size: 10.5px;
-  color: var(--color-text-secondary);
-}
-
-.msg-text {
-  white-space: pre-wrap;
-  font-size: 12.5px;
-  line-height: 1.9;
-  color: var(--color-text-primary);
-}
-
-/* 绿 = 创建：候选卡，只有点「插入正文」才落稿。 */
+/* 候选卡：accent 淡底，只有点「插入正文」才落稿。 */
 .candidate {
-  margin-top: 4px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--color-border-create);
-  background: var(--color-create-soft);
+  border: 1px solid var(--color-border-candidate);
+  background: var(--color-candidate-soft);
 }
 
 .chat-error {
@@ -690,18 +754,4 @@ body {
   border-radius: 9px;
   border: 1px solid var(--color-border);
   background: var(--color-background-muted);
-}
-
-.stream-caret {
-  width: 6px;
-  height: 12px;
-  border-radius: 2px;
-  background: var(--color-current);
-  animation: stream-blink 1s steps(2, start) infinite;
-}
-
-@keyframes stream-blink {
-  50% {
-    opacity: 0;
-  }
 }

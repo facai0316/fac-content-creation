@@ -1,0 +1,59 @@
+import { Stack } from '@astryxdesign/core/Layout';
+import { Text } from '@astryxdesign/core/Text';
+import { ResizeHandle, useResizable } from '@astryxdesign/core/Resizable';
+import {
+  selectSelectedBook,
+  selectSelectedChapter,
+  useWorkspaceStore,
+} from '../stores/workspaceStore';
+import { useUiStore } from '../stores/uiStore';
+import { ChatPanel } from '../components/ChatPanel';
+
+/**
+ * 左侧对话栏：bot 按钮开合（与 wb-side 同款滑合动画），
+ * 右缘拖拽把手可调宽度；宽度偏好持久化。
+ */
+export function ChatPane() {
+  const isOpen = useUiStore((state) => state.isChatOpen);
+  const book = useWorkspaceStore(selectSelectedBook);
+  const chapter = useWorkspaceStore(selectSelectedChapter);
+
+  const chat = useResizable({
+    defaultSize: 480,
+    minSize: 480,
+    // 百分比基准为视口（未传 containerRef），即 60vw；随窗口尺寸重解析。
+    maxSize: '60%',
+    autoSaveId: 'studio.chat',
+    direction: 'horizontal',
+  });
+
+  return (
+    <>
+      <Stack
+        className={`chat-side${isOpen ? '' : ' is-collapsed'}`}
+        direction="vertical"
+        style={{ flexBasis: isOpen ? chat.size : 0 }}
+        aria-hidden={!isOpen}>
+        {book ? (
+          <ChatPanel book={book} chapter={chapter} />
+        ) : (
+          <Stack className="chat-side-empty" hAlign="center" vAlign="center">
+            <Text type="supporting" color="secondary">
+              先选一本书，再和 Agent 对话。
+            </Text>
+          </Stack>
+        )}
+      </Stack>
+      {isOpen ? (
+        <ResizeHandle
+          direction="horizontal"
+          hasDivider
+          resizable={chat}
+          label="调整对话栏宽度"
+          pillPlacement="center"
+          className="chat-side-handle"
+        />
+      ) : null}
+    </>
+  );
+}
