@@ -32,5 +32,10 @@
     "oxlint": "^1.97.0",
     "typescript": "~7.0.2",
     "vite": "^8.4.3"
+  },
+  "allowScripts": {
+    "@astryxdesign/cli@0.7.31": true,
+    "@astryxdesign/core@0.7.31": true,
+    "fsevents@2.3.3": true
   }
 }
