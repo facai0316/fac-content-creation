@@ -23,35 +23,63 @@ body {
   overflow: hidden;
 }
 
-/* ---------- 无边框窗口外壳：留出投影空间，窗口内只有一张卡片 ---------- */
+/* ---------- 外壳：毛玻璃底板，AppBar 与内容卡都浮在它上面 ---------- */
 .app-shell {
   height: 100dvh;
-  padding: 10px;
+  padding: var(--spacing-2);
   box-sizing: border-box;
   background: transparent;
 }
 
-.app-frame {
+/* 底板：中间的列表直接铺在这里，不另套卡片。 */
+.base {
   flex: 1;
   min-height: 0;
-  padding: 6px;
-  background: var(--color-background-body);
-  border: 1px solid var(--color-border);
-  border-radius: 16px;
-  box-shadow: 0 8px 24px -8px var(--color-shadow);
+  padding: var(--spacing-2);
+  border: var(--border-width) solid var(--color-glass-border);
+  border-radius: var(--radius-page);
+  background: var(--color-glass);
+  -webkit-backdrop-filter: blur(var(--blur-glass));
+  backdrop-filter: blur(var(--blur-glass));
+  box-shadow: var(--shadow-high);
   overflow: hidden;
 }
 
-/* ---------- 左轨道（56px） ---------- */
+/* AppBar：叠在底板上的深色图标栏。 */
+.appbar {
+  flex: 0 0 var(--size-appbar);
+  width: var(--size-appbar);
+  padding-block: var(--spacing-2);
+  border-radius: var(--radius-container);
+  background: var(--color-appbar);
+  box-shadow: var(--shadow-med);
+}
+
+/* 列表区：没有自己的底色，收窄时直接裁掉内容。 */
+.list-pane {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 内容卡：叠在底板上的白色圆角卡片。 */
+.stage-card {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* ---------- AppBar 图标 ---------- */
 .rail {
-  flex: 0 0 56px;
-  width: 56px;
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 8px 0 6px;
-  color: var(--color-text-secondary);
+  gap: var(--spacing-1);
+  color: var(--color-appbar-icon-muted);
 }
 
 .rail-logo {
@@ -60,7 +88,7 @@ body {
   margin: 2px 0 10px;
   display: grid;
   place-items: center;
-  color: var(--color-text-primary);
+  color: var(--color-appbar-icon);
   border: 0;
   background: none;
   cursor: pointer;
@@ -69,59 +97,60 @@ body {
 
 .rail-item {
   position: relative;
-  width: 36px;
-  height: 36px;
-  flex: 0 0 36px;
-  border-radius: 50%;
-  border: 1px solid var(--color-border);
+  width: var(--spacing-10);
+  height: var(--spacing-10);
+  flex: 0 0 var(--spacing-10);
+  border-radius: var(--radius-element);
+  border: 0;
   background: transparent;
-  color: var(--color-text-secondary);
+  color: var(--color-appbar-icon-muted);
   display: grid;
   place-items: center;
   cursor: pointer;
   padding: 0;
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
+  transition: background var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
 }
 
 .rail-item:hover {
-  border-color: var(--color-border-emphasized);
-  color: var(--color-text-primary);
+  background: var(--color-appbar-selected);
+  color: var(--color-appbar-icon);
 }
 
 .rail-item.is-current {
-  background: var(--color-current);
-  border-color: var(--color-current);
-  color: var(--color-on-accent);
+  background: var(--color-appbar-selected);
+  color: var(--color-appbar-icon);
 }
 
 .rail-item[data-label]::after {
   content: attr(data-label);
   position: absolute;
-  left: 44px;
+  left: calc(100% + var(--spacing-2));
   top: 50%;
   transform: translateY(-50%);
-  padding: 3px 8px;
-  border-radius: 6px;
-  background: var(--color-background-inverted);
+  padding: var(--spacing-0-5) var(--spacing-2);
+  border-radius: var(--radius-inner);
+  background: var(--color-background-surface);
   color: var(--color-text-primary);
+  box-shadow: var(--shadow-low);
   font-size: 11px;
   white-space: nowrap;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.14s;
+  transition: opacity var(--duration-fast) var(--ease-standard);
   z-index: 30;
 }
 
 .rail-item[data-label]:hover::after {
   opacity: 1;
-  left: 42px;
+  left: calc(100% + var(--spacing-1-5));
 }
 
 .rail-sep {
-  width: 18px;
-  height: 1px;
-  background: var(--color-border);
-  margin: 4px 0;
+  width: var(--spacing-4);
+  height: var(--border-width);
+  background: var(--color-appbar-selected);
+  margin: var(--spacing-1) 0;
 }
 
 .rail-spacer {
@@ -129,8 +158,8 @@ body {
 }
 
 .rail-book {
-  width: 36px;
-  height: 36px;
+  width: var(--spacing-10);
+  height: var(--spacing-10);
   display: grid;
   place-items: center;
   border: 0;
@@ -143,18 +172,19 @@ body {
 .rail-book[data-label]::after {
   content: attr(data-label);
   position: absolute;
-  left: 40px;
+  left: calc(100% + var(--spacing-2));
   top: 50%;
   transform: translateY(-50%);
-  padding: 3px 8px;
-  border-radius: 6px;
-  background: var(--color-background-inverted);
+  padding: var(--spacing-0-5) var(--spacing-2);
+  border-radius: var(--radius-inner);
+  background: var(--color-background-surface);
   color: var(--color-text-primary);
+  box-shadow: var(--shadow-low);
   font-size: 11px;
   white-space: nowrap;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.14s;
+  transition: opacity var(--duration-fast) var(--ease-standard);
   z-index: 30;
 }
 
@@ -166,25 +196,23 @@ body {
   width: 15px;
   height: 15px;
   transform: rotate(45deg);
-  transition: filter 0.16s, box-shadow 0.16s;
-  border-radius: 3px;
+  transition: filter var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+  border-radius: var(--radius-inner);
 }
 
 .rail-book:hover .diamond,
 .rail-book.is-open .diamond {
-  box-shadow: 0 0 0 4px var(--color-selected);
+  box-shadow: 0 0 0 var(--spacing-1) var(--color-appbar-selected);
 }
 
-/* ---------- 中间舞台与顶栏 ---------- */
+/* ---------- 内容卡与顶栏 ---------- */
 .stage {
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--color-background-surface);
-  border: 1px solid var(--color-border);
-  border-radius: 11px;
   overflow: hidden;
 }
 
@@ -193,8 +221,8 @@ body {
   height: 50px;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 0 8px 0 20px;
+  gap: var(--spacing-2);
+  padding: 0 var(--spacing-2);
   user-select: none;
 }
 
@@ -232,45 +260,13 @@ body {
   outline: none;
 }
 
-/* ---------- 右侧栏 ---------- */
+/* ---------- 中间列表（直接铺在毛玻璃底板上） ---------- */
 .side {
-  flex: 0 0 344px;
-  width: 344px;
+  height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--color-background-surface);
-  border: 1px solid var(--color-border);
-  border-radius: 11px;
   overflow: hidden;
-}
-
-.side-tabs {
-  display: flex;
-  gap: 2px;
-  padding: 8px 10px;
-}
-
-.side-tab {
-  padding: 5px 11px;
-  border-radius: 8px;
-  font-size: 12.5px;
-  color: var(--color-text-secondary);
-  background: transparent;
-  border: 0;
-  cursor: pointer;
-  transition: background 0.14s, color 0.14s;
-}
-
-.side-tab:hover {
-  background: var(--color-background-muted);
-  color: var(--color-text-primary);
-}
-
-.side-tab.is-current {
-  background: var(--color-background-muted);
-  color: var(--color-text-primary);
-  font-weight: 500;
 }
 
 .side-body {
@@ -278,7 +274,7 @@ body {
   min-height: 0;
   overflow: auto;
   outline: none;
-  padding: 4px 14px 14px;
+  padding: var(--spacing-1) var(--spacing-3) var(--spacing-3);
 }
 
 .side-empty {
@@ -297,62 +293,15 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 2px 8px;
+  padding: var(--spacing-1) 0 var(--spacing-2);
 }
 
-.chapter-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 0;
-  background: transparent;
-  text-align: left;
-  font-size: 12px;
-  color: var(--color-text-secondary);
-  cursor: pointer;
-}
-
-.chapter-row:hover {
-  background: var(--color-background-muted);
-}
-
-.chapter-row.is-current {
-  background: var(--color-background-muted);
-  color: var(--color-text-primary);
-  font-weight: 500;
-}
-
-.chapter-row .no {
-  width: 22px;
-  flex: 0 0 22px;
-  font-size: 11px;
-  color: var(--color-text-secondary);
-}
-
-.chapter-row .title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.chapter-row .tail {
-  margin-left: auto;
-  flex: 0 0 auto;
-  font-size: 10.5px;
-  color: var(--color-text-secondary);
-}
-
-/* ---------- 空态卡 ---------- */
+/* ---------- 空态 ---------- */
 .empty-frame {
   height: 100%;
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: var(--spacing-6);
 }
 
 .empty-card {
@@ -360,9 +309,6 @@ body {
   max-width: calc(100% - 48px);
   padding: 32px 28px 24px;
   text-align: center;
-  background: var(--color-background-surface);
-  border: 1px solid var(--color-border);
-  border-radius: 16px;
 }
 
 .empty-card h3 {

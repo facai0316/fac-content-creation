@@ -6,6 +6,8 @@ import { Icon } from '@astryxdesign/core/Icon';
 import {
   ArrowsPointingInIcon,
   ArrowsPointingOutIcon,
+  ChevronDoubleLeftIcon,
+  ChevronDoubleRightIcon,
   MinusIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
@@ -77,6 +79,8 @@ export function Topbar({
   bookTitle,
   hasBook,
   hasChapter,
+  isListCollapsed,
+  onToggleList,
   onCreateChapter,
   onOpenChapterMenu,
 }: {
@@ -84,11 +88,30 @@ export function Topbar({
   bookTitle: string | null;
   hasBook: boolean;
   hasChapter: boolean;
+  isListCollapsed: boolean;
+  onToggleList: () => void;
   onCreateChapter: () => void;
   onOpenChapterMenu: () => void;
 }) {
+  const listLabel = isListCollapsed ? '展开列表' : '收起列表';
+
   return (
     <header className="topbar" data-tauri-drag-region>
+      <Button
+        label={listLabel}
+        isIconOnly
+        size="sm"
+        variant="ghost"
+        tooltip={listLabel}
+        icon={
+          <Icon
+            icon={isListCollapsed ? ChevronDoubleRightIcon : ChevronDoubleLeftIcon}
+            size="xsm"
+            color="inherit"
+          />
+        }
+        onClick={onToggleList}
+      />
       <Stack direction="horizontal" gap={2} vAlign="center" data-tauri-drag-region>
         <Text type="label">{pageLabel}</Text>
         <Text type="supporting" color="secondary">

@@ -284,7 +284,15 @@ export const studioTheme = {
     "--color-user": "light-dark(#f3e3ff, #3d2a49)",
     "--color-create": "light-dark(#15803d, #4ade80)",
     "--color-create-hover": "light-dark(#166534, #22c55e)",
-    "--color-on-create": "light-dark(#ffffff, #06210f)"
+    "--color-on-create": "light-dark(#ffffff, #06210f)",
+    "--color-glass": "light-dark(#ececefd9, #202023d9)",
+    "--color-glass-border": "light-dark(#ffffffcc, #ffffff1f)",
+    "--color-appbar": "light-dark(#171719, #101012)",
+    "--color-appbar-icon": "light-dark(#ffffff, #ffffff)",
+    "--color-appbar-icon-muted": "light-dark(#ffffffa6, #ffffff8f)",
+    "--color-appbar-selected": "light-dark(#ffffff26, #ffffff1f)",
+    "--blur-glass": "20px",
+    "--size-appbar": "64px"
   },
   __localTokenOwners: {
     "--astryx-theme-neutral-color-status-fill-accent": "neutral",
@@ -293,7 +301,15 @@ export const studioTheme = {
     "--color-user": "studio",
     "--color-create": "studio",
     "--color-create-hover": "studio",
-    "--color-on-create": "studio"
+    "--color-on-create": "studio",
+    "--color-glass": "studio",
+    "--color-glass-border": "studio",
+    "--color-appbar": "studio",
+    "--color-appbar-icon": "studio",
+    "--color-appbar-icon-muted": "studio",
+    "--color-appbar-selected": "studio",
+    "--blur-glass": "studio",
+    "--size-appbar": "studio"
   },
   __localTokenLineage: ["neutral","studio"],
   components: {

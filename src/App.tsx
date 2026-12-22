@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Stack } from '@astryxdesign/core/Layout';
+import { LayoutPanel, Stack } from '@astryxdesign/core/Layout';
+import { Card } from '@astryxdesign/core/Card';
+import { ResizeHandle, useResizable } from '@astryxdesign/core/Resizable';
 import { NavRail, type ViewKey } from './components/NavRail';
 import { Topbar } from './components/Topbar';
 import { BookDrop } from './components/BookDrop';
@@ -43,6 +45,21 @@ export default function App() {
   const [isBookDropOpen, setIsBookDropOpen] = useState(false);
   const [isNewBookOpen, setIsNewBookOpen] = useState(false);
   const [isChapterDialogOpen, setIsChapterDialogOpen] = useState(false);
+
+  /* 中间列表可拖拽收窄，窄到阈值就弹回，只剩 AppBar。 */
+  const list = useResizable({
+    defaultSize: 300,
+    minSize: 220,
+    maxSize: 420,
+    collapsible: true,
+    collapsedSize: 140,
+    snaps: [260, 300, 360],
+    autoSaveId: 'studio.list',
+    direction: 'horizontal',
+  });
+
+  /* 变窄时列表文字先淡出，让拖动过程中视线跟着内容走。 */
+  const listLabelOpacity = Math.max(0, Math.min(1, (list.size - 160) / 60));
 
   useEffect(() => {
     if (!isBookDropOpen) return;
@@ -96,63 +113,91 @@ export default function App() {
     if (input.status) await editor.setStatus(input.status);
   };
 
+  const handleToggleList = () => {
+    if (list.isCollapsed) list.expand();
+    else list.collapse();
+  };
+
   const placeholder = PLACEHOLDERS[view];
   const chapter = workspace.selectedChapter;
 
   return (
     <Stack className="app-shell">
-      <Stack className="app-frame" direction="horizontal" gap={1.5}>
-        <NavRail
-          current={view}
-          isBookDropOpen={isBookDropOpen}
-          onNavigate={handleNavigate}
-          onToggleBookDrop={() => setIsBookDropOpen((open) => !open)}
-        />
-
-        <Stack className="stage" direction="vertical">
-          <Topbar
-            pageLabel={PAGE_LABEL[view]}
-            bookTitle={workspace.selectedBook?.title ?? null}
-            hasBook={Boolean(workspace.selectedBook)}
-            hasChapter={Boolean(chapter)}
-            onCreateChapter={() => void handleCreateChapter()}
-            onOpenChapterMenu={() => setIsChapterDialogOpen(true)}
+      <Stack className="base" direction="horizontal" gap={2}>
+        <Stack className="appbar" vAlign="center">
+          <NavRail
+            current={view}
+            isBookDropOpen={isBookDropOpen}
+            onNavigate={handleNavigate}
+            onToggleBookDrop={() => setIsBookDropOpen((open) => !open)}
           />
-
-          <Stack className="stage-body" direction="vertical">
-            {view === 'workbench' ? (
-              <WorkbenchPage
-                book={workspace.selectedBook}
-                chapter={chapter}
-                editor={editor}
-                onPickBook={() => setIsBookDropOpen(true)}
-                onNewBook={() => setIsNewBookOpen(true)}
-                onCreateChapter={() => void handleCreateChapter()}
-              />
-            ) : view === 'settings' ? (
-              <SettingsPage />
-            ) : placeholder ? (
-              <PlaceholderPage
-                title={placeholder.title}
-                description={placeholder.description}
-              />
-            ) : null}
-          </Stack>
         </Stack>
 
-        {view === 'workbench' ? (
-          <RightPanel
-            book={workspace.selectedBook}
-            chapters={workspace.chapters}
-            chapter={chapter}
-            chapterContent={editor.content}
-            selection={editor.selection}
-            selectedChapterId={chapter?.id ?? null}
-            onSelectChapter={(id) => void handleSelectChapter(id)}
-            onCreateChapter={() => void handleCreateChapter()}
-            onInsertText={editor.insertText}
-          />
-        ) : null}
+        <LayoutPanel
+          resizable={list}
+          padding={0}
+          isScrollable={false}
+          label="章节与助手">
+          <Stack
+            className="list-pane"
+            direction="vertical"
+            style={{ opacity: listLabelOpacity }}>
+            <RightPanel
+              book={workspace.selectedBook}
+              chapters={workspace.chapters}
+              chapter={chapter}
+              chapterContent={editor.content}
+              selection={editor.selection}
+              selectedChapterId={chapter?.id ?? null}
+              onSelectChapter={(id) => void handleSelectChapter(id)}
+              onCreateChapter={() => void handleCreateChapter()}
+              onInsertText={editor.insertText}
+            />
+          </Stack>
+        </LayoutPanel>
+
+        <ResizeHandle
+          direction="horizontal"
+          hasDivider
+          resizable={list}
+          label="收起章节列表"
+          pillPlacement="center"
+        />
+
+        <Card className="stage-card" padding={0} elevation="low">
+          <Stack className="stage" direction="vertical">
+            <Topbar
+              pageLabel={PAGE_LABEL[view]}
+              bookTitle={workspace.selectedBook?.title ?? null}
+              hasBook={Boolean(workspace.selectedBook)}
+              hasChapter={Boolean(chapter)}
+              isListCollapsed={list.isCollapsed}
+              onToggleList={handleToggleList}
+              onCreateChapter={() => void handleCreateChapter()}
+              onOpenChapterMenu={() => setIsChapterDialogOpen(true)}
+            />
+
+            <Stack className="stage-body" direction="vertical">
+              {view === 'workbench' ? (
+                <WorkbenchPage
+                  book={workspace.selectedBook}
+                  chapter={chapter}
+                  editor={editor}
+                  onPickBook={() => setIsBookDropOpen(true)}
+                  onNewBook={() => setIsNewBookOpen(true)}
+                  onCreateChapter={() => void handleCreateChapter()}
+                />
+              ) : view === 'settings' ? (
+                <SettingsPage />
+              ) : placeholder ? (
+                <PlaceholderPage
+                  title={placeholder.title}
+                  description={placeholder.description}
+                />
+              ) : null}
+            </Stack>
+          </Stack>
+        </Card>
       </Stack>
 
       {isBookDropOpen ? (

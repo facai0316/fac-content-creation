@@ -22,6 +22,15 @@ export const studioTheme = defineTheme({
     '--color-create': ['#15803d', '#4ade80'],
     '--color-create-hover': ['#166534', '#22c55e'],
     '--color-on-create': ['#ffffff', '#06210f'],
+    // 外壳：毛玻璃底板 + 黑色 AppBar，两片都浮在底板之上。
+    '--color-glass': ['#ececefd9', '#202023d9'],
+    '--color-glass-border': ['#ffffffcc', '#ffffff1f'],
+    '--color-appbar': ['#171719', '#101012'],
+    '--color-appbar-icon': ['#ffffff', '#ffffff'],
+    '--color-appbar-icon-muted': ['#ffffffa6', '#ffffff8f'],
+    '--color-appbar-selected': ['#ffffff26', '#ffffff1f'],
+    '--blur-glass': '20px',
+    '--size-appbar': '64px',
   },
   components: {
     // 绿=创建：主按钮统一表示“新建 / 添加 / 保存”。
