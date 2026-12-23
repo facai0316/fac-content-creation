@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
+import { useCodexStore } from '../stores/codexStore';
 import type {
   Book,
   Chapter,
   ChatTurn,
   GenerationAction,
+  GenerationCard,
 } from '../api/types';
 
 export interface GenerationErrorInfo {
@@ -59,6 +61,14 @@ export function generationErrorInfo(error: unknown): GenerationErrorInfo {
   }
 }
 
+/** 过程条步骤：思考（带累计文本，进行中滚动）或工具调用。 */
+export interface ChatStep {
+  kind: 'thinking' | 'tool';
+  label: string;
+  detail?: string;
+  running?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -67,7 +77,12 @@ export interface ChatMessage {
   action?: GenerationAction;
   streaming?: boolean;
   cancelled?: boolean;
-  inserted?: boolean;
+  /** 续写/改写提交卡：模型通过工具（或码字动作）提交的正文，等作者确认。 */
+  cards?: GenerationCard[];
+  /** 提取结果消息：只显示说明文字，不出现候选卡。 */
+  extracted?: boolean;
+  /** react 循环的过程步骤（思考/工具调用），按发生顺序。 */
+  steps?: ChatStep[];
   model?: string;
   completionTokens?: number;
   errorCode?: string;
@@ -84,12 +99,48 @@ const newId = () =>
 const chatStorageKey = (bookId: string | null, chapterId: string | null) =>
   bookId && chapterId ? `chat:${bookId}:${chapterId}` : null;
 
+/** 归档库：每本书每章一份，新会话时把当前对话整体挪进来。
+    暂无翻阅入口，数据先落着，以后做历史会话浏览直接读这个键。 */
+const ARCHIVE_LIMIT = 20;
+const chatArchiveKey = (bookId: string, chapterId: string) =>
+  `chat-archive:${bookId}:${chapterId}`;
+
+interface ArchivedConversation {
+  id: string;
+  archivedAt: number;
+  messages: ChatMessage[];
+}
+
+function archiveConversation(key: string, messages: ChatMessage[]) {
+  if (!messages.length) return;
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    const list: ArchivedConversation[] = Array.isArray(parsed) ? parsed : [];
+    list.unshift({ id: newId(), archivedAt: Date.now(), messages });
+    localStorage.setItem(key, JSON.stringify(list.slice(0, ARCHIVE_LIMIT)));
+  } catch {
+    // 归档失败不阻断新会话
+  }
+}
+
 function loadStoredMessages(key: string | null): ChatMessage[] {
   if (!key) return [];
   try {
     const raw = localStorage.getItem(key);
     const parsed: unknown = raw ? JSON.parse(raw) : null;
-    return Array.isArray(parsed) ? (parsed as ChatMessage[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    // 旧版 steps 是 string[]：归一成结构化 ChatStep；旧坏数据里字面 \n
+    // （模型不守协议时漏出的转义序列）清洗成真实换行，Markdown 才能分段。
+    return (parsed as ChatMessage[]).map((message) => ({
+      ...message,
+      content: message.content?.replace(/\\n/g, '\n'),
+      steps: Array.isArray(message.steps)
+        ? message.steps.map((step) =>
+            typeof step === 'string' ? { kind: 'tool' as const, label: step } : step,
+          )
+        : undefined,
+    }));
   } catch {
     return [];
   }
@@ -100,7 +151,20 @@ export const ACTION_LABEL: Record<GenerationAction, string> = {
   continue: '续写',
   consistency: '审核',
   polish: '修订',
+  setup: '搭设',
+  extract: '取设定',
 };
+
+/** 自动提取兜底开关的 localStorage 键；值 'off' 表示关闭，默认开启。 */
+const AUTO_EXTRACT_KEY = 'writers-studio.autoExtract';
+
+export function autoExtractEnabled(): boolean {
+  try {
+    return localStorage.getItem(AUTO_EXTRACT_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
 
 export function useChat({
   book,
@@ -108,12 +172,14 @@ export function useChat({
   chapterContent,
   selection,
   onInsert,
+  replaceText,
 }: {
   book: Book | null;
   chapter: Chapter | null;
   chapterContent: string;
   selection: string;
   onInsert: (text: string) => void;
+  replaceText: (anchor: string, text: string) => void;
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>(() =>
     loadStoredMessages(chatStorageKey(book?.id ?? null, chapter?.id ?? null)),
@@ -160,12 +226,65 @@ export function useChat({
     async (action: GenerationAction, prompt: string, modelId?: string | null) => {
       if (!book || !chapter || isStreaming) return;
       const trimmed = prompt.trim();
-      if (action === 'chat' && !trimmed) return;
+      if ((action === 'chat' || action === 'setup') && !trimmed) return;
+
+      const assistantId = newId();
+      const generationId = newId();
+
+      // 提取走独立的非流式命令，结果只进提案队列等确认，不产生候选稿。
+      if (action === 'extract') {
+        setMessages((prev) => [
+          ...prev,
+          { id: newId(), role: 'user', content: '扫描本章设定', action },
+          { id: assistantId, role: 'assistant', content: '', action, streaming: true },
+        ]);
+        setIsStreaming(true);
+        try {
+          const proposals = await api.extractCodex(
+            book.id,
+            chapter.id,
+            chapterContent,
+            modelId ?? null,
+          );
+          // 提案已入队，刷新设定集数据（右栏候选与注入预览跟手）。
+          await useCodexStore.getState().loadBook(book.id);
+          setMessages((prev) =>
+            prev.map((message) =>
+              message.id === assistantId
+                ? {
+                    ...message,
+                    content: proposals.length
+                      ? `已提取 ${proposals.length} 条设定提案，到右栏「设定」里确认入库。`
+                      : '本章没有提取到值得记录的新设定。',
+                    streaming: false,
+                    extracted: true,
+                  }
+                : message,
+            ),
+          );
+        } catch (error) {
+          const info = generationErrorInfo(error);
+          setMessages((prev) =>
+            prev.map((message) =>
+              message.id === assistantId
+                ? {
+                    ...message,
+                    streaming: false,
+                    errorCode: info.code,
+                    errorTitle: info.title,
+                    errorText: info.message,
+                  }
+                : message,
+            ),
+          );
+        } finally {
+          setIsStreaming(false);
+        }
+        return;
+      }
 
       // 用户气泡显示输入内容；纯动作发送（无输入）时显示动作标签。
       const label = trimmed || ACTION_LABEL[action];
-      const assistantId = newId();
-      const generationId = newId();
       const history: ChatTurn[] = messagesRef.current
         .filter((message) => !message.errorText && !message.streaming)
         .slice(-6)
@@ -180,11 +299,14 @@ export function useChat({
           content: '',
           action,
           streaming: true,
+          steps: [],
         },
       ]);
       setIsStreaming(true);
       generationRef.current = generationId;
 
+      // 讨论/搭设走流式 react 工具循环，其余保持 direct 单次调用。
+      const isReact = action === 'chat' || action === 'setup';
       try {
         const result = await api.generateStream(
           generationId,
@@ -192,8 +314,10 @@ export function useChat({
             bookId: book.id,
             chapterId: chapter.id,
             action,
+            mode: isReact ? 'react' : 'direct',
             modelId: modelId ?? null,
-            prompt: action === 'chat' ? trimmed : '',
+            // 码字的补充要求与审核的检查重点都走 prompt，后端装配进任务指令。
+            prompt: trimmed,
             selection: action === 'polish' ? selection.trim() || null : null,
             chapterContent,
             history,
@@ -207,21 +331,121 @@ export function useChat({
               ),
             );
           },
-        );
-        setMessages((prev) =>
-          prev.map((message) =>
-            message.id === assistantId
-              ? {
-                  ...message,
-                  content: result.content,
-                  streaming: false,
-                  cancelled: result.cancelled,
-                  model: result.model,
-                  completionTokens: result.completionTokens,
+          (step) => {
+            setMessages((prev) =>
+              prev.map((message) => {
+                if (message.id !== assistantId) return message;
+                // 续写/改写提交卡：工具调用直接变成卡片，作者点确认才进正文。
+                if (step.kind === 'card' && step.card) {
+                  return {
+                    ...message,
+                    cards: [
+                      ...(message.cards ?? []),
+                      { ...step.card, status: 'pending' as const },
+                    ],
+                  };
                 }
-              : message,
-          ),
+                // 工具结果只是给模型的回执，不进过程条。
+                if (step.kind === 'tool_result') {
+                  return message;
+                }
+                const steps = message.steps ?? [];
+                if (step.kind === 'thinking') {
+                  // 同一轮思考原地替换：文本滚动、状态保持进行中。
+                  const last = steps[steps.length - 1];
+                  if (last?.kind === 'thinking') {
+                    return {
+                      ...message,
+                      steps: [
+                        ...steps.slice(0, -1),
+                        { ...last, detail: step.detail ?? last.detail, running: true },
+                      ],
+                    };
+                  }
+                  return {
+                    ...message,
+                    steps: [
+                      ...steps,
+                      { kind: 'thinking', label: step.label, detail: step.detail ?? undefined, running: true },
+                    ],
+                  };
+                }
+                // 工具调用：结束上一段思考，追加调用行。
+                return {
+                  ...message,
+                  steps: [
+                    ...steps.map((item) =>
+                      item.kind === 'thinking' ? { ...item, running: false } : item,
+                    ),
+                    { kind: 'tool', label: step.label },
+                  ],
+                };
+              }),
+            );
+          },
         );
+        // 搭设完成后刷新设定集，右栏候选与注入预览跟手。
+        if (action === 'setup') {
+          await useCodexStore.getState().loadBook(book.id);
+        }
+        setMessages((prev) =>
+          prev.map((message) => {
+            if (message.id !== assistantId) return message;
+            // 搭设没有提出新提案时补一句说明；有提案走底部常驻提案 Banner。
+            let note = '';
+            if (action === 'setup') {
+              const pending = useCodexStore
+                .getState()
+                .proposals.filter((proposal) => proposal.status === 'pending')
+                .length;
+              if (pending === 0) {
+                note = '\n\n这次没有提出新提案。';
+              }
+            }
+            // 码字的续写/改写结果直接映射成提交卡：确认后追加或替换正文。
+            const card: GenerationCard | null =
+              action === 'continue'
+                ? { kind: 'continue', text: result.content, anchor: null, status: 'pending' }
+                : action === 'polish'
+                  ? {
+                      kind: 'rewrite',
+                      text: result.content,
+                      anchor: selection.trim() || null,
+                      status: 'pending',
+                    }
+                  : null;
+            return {
+              ...message,
+              content: result.content + note,
+              // 流结束：思考步骤全部收尾。
+              steps: message.steps?.map((item) =>
+                item.kind === 'thinking' ? { ...item, running: false } : item,
+              ),
+              cards: card ? [...(message.cards ?? []), card] : message.cards,
+              streaming: false,
+              cancelled: result.cancelled,
+              model: result.model,
+              completionTokens: result.completionTokens,
+            };
+          }),
+        );
+        // 回复后自动提取兜底：不阻塞 UI，失败静默；续写不在列（正文未落库）。
+        if (
+          autoExtractEnabled() &&
+          (action === 'chat' || action === 'polish' || action === 'consistency')
+        ) {
+          void api
+            .extractCodex(
+              book.id,
+              chapter.id,
+              `${chapterContent}\n\n${result.content}`,
+              modelId ?? null,
+            )
+            .then(() => useCodexStore.getState().loadBook(book.id))
+            .catch(() => {
+              // 静默：兜底提取失败不打扰对话。
+            });
+        }
       } catch (error) {
         const info = generationErrorInfo(error);
         setMessages((prev) =>
@@ -251,25 +475,68 @@ export function useChat({
     void api.cancelGeneration(generationId);
   }, []);
 
-  const insert = useCallback(
-    (messageId: string) => {
+  /** 新会话：当前对话整体归档后清空上下文，从头开始新一轮。 */
+  const startNewConversation = useCallback(() => {
+    if (isStreaming || !book || !chapter) return;
+    const key = chatStorageKey(book.id, chapter.id);
+    if (messagesKey === key) {
+      archiveConversation(chatArchiveKey(book.id, chapter.id), messagesRef.current);
+    }
+    setMessages([]);
+  }, [book, chapter, isStreaming, messagesKey]);
+
+  /** 确认提交卡：续写追加到正文末尾；改写按锚点替换，找不到锚点退化追加。 */
+  const confirmCard = useCallback(
+    (messageId: string, cardIndex: number) => {
       const target = messagesRef.current.find(
         (message) => message.id === messageId,
       );
-      if (!target || !target.content.trim() || target.errorText) return;
-      onInsert(target.content);
+      const card = target?.cards?.[cardIndex];
+      if (!card || card.status !== 'pending' || !card.text.trim()) return;
+      const anchor = card.kind === 'rewrite' ? card.anchor?.trim() || selection.trim() : '';
+      if (anchor) {
+        replaceText(anchor, card.text);
+      } else {
+        onInsert(card.text);
+      }
       setMessages((prev) =>
         prev.map((message) =>
-          message.id === messageId ? { ...message, inserted: true } : message,
+          message.id !== messageId
+            ? message
+            : {
+                ...message,
+                cards: message.cards?.map((item, index) =>
+                  index === cardIndex ? { ...item, status: 'inserted' as const } : item,
+                ),
+              },
         ),
       );
     },
-    [onInsert],
+    [onInsert, replaceText, selection],
   );
 
-  const discard = useCallback((messageId: string) => {
-    setMessages((prev) => prev.filter((message) => message.id !== messageId));
+  /** 丢弃提交卡；码字消息（正文只在卡里）随之整体移除。 */
+  const discardCard = useCallback((messageId: string, cardIndex: number) => {
+    setMessages((prev) =>
+      prev.flatMap((message) => {
+        if (message.id !== messageId) return [message];
+        const cards = (message.cards ?? []).filter((_, index) => index !== cardIndex);
+        // 码字的续写/改写消息正文与卡片同文，卡片丢完消息就没有可展示的内容了。
+        const cardOnly =
+          message.action === 'continue' || message.action === 'polish';
+        if (cardOnly && cards.length === 0 && !message.errorText) return [];
+        return [{ ...message, cards }];
+      }),
+    );
   }, []);
 
-  return { messages, isStreaming, send, stop, insert, discard };
+  return {
+    messages,
+    isStreaming,
+    send,
+    stop,
+    confirmCard,
+    discardCard,
+    startNewConversation,
+  };
 }

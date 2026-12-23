@@ -7,15 +7,31 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::agent::{
-    build_generation_messages, AgentService, AgentTask, ChapterContext,
+    build_generation_messages, AgentService, AgentStreamEvent, AgentTask, AgentTool, ChapterContext,
 };
-use crate::llm::openai::OpenAiCompatibleGateway;
+use crate::llm::genai::GenaiGateway;
 use crate::llm::secrets::{self, SecretStore};
 use crate::llm::{estimate_tokens, ChatRequest, ModelGateway};
 use crate::shared::dto::*;
 use crate::shared::error::{AppError, AppResult};
+use crate::shared::events::{AgentStep, GenerationCard};
 use crate::shared::now_iso;
 use crate::store::{book, chapter, model, provider, usage, Store};
+
+pub mod codex;
+
+/// 讨论模式的 react 指导：查证设定、变更走提案，正文产出走提交卡等作者确认。
+const REACT_CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨论创作。\
+回答简洁可用。提到设定相关的事实前，先用工具查询设定集核实；\
+讨论中产生新设定或设定变更时，调用 propose_codex 提交提案，不要在回答里直接断言设定。\
+作者想让你直接写正文时：续写调用 continue_writing、改写调用 rewrite_text，\
+正文一律通过工具提交、由作者确认后再进稿件，提交后不要在回答里复述正文。";
+
+/// 搭设模式的 react 指导：把世界观描述拆成提案逐条提交。
+const SETUP_SYSTEM: &str = "你是小说设定搭建助手。作者会给你一段世界观描述，\
+请先用 search_codex 了解已有设定避免重复，再调用 propose_codex 逐条提交提案\
+（实体、关系、历程事件、关键条目），每条提案附一句话依据；\
+一批尽量完整，不要遗漏主要人物与势力。全部提交后，用一两句话总结提案数量与要点。";
 
 pub struct AppContext {
     store: Arc<Store>,
@@ -29,10 +45,10 @@ impl AppContext {
     /// 生产入口：数据库放在 Tauri 的 app_data_dir 下。
     pub fn new(data_dir: impl AsRef<Path>) -> AppResult<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
-        let store = Store::open(data_dir.join("writers.db"))?;
-        let secrets = secrets::default_secret_store(&data_dir);
+        let store = Arc::new(Store::open(data_dir.join("writers.db"))?);
+        let secrets = secrets::default_secret_store(Arc::clone(&store), &data_dir)?;
         Ok(Self {
-            store: Arc::new(store),
+            store,
             secrets,
             data_dir,
             cancellations: Mutex::new(HashMap::new()),
@@ -94,16 +110,38 @@ impl AppContext {
             return Err(AppError::Validation("供应商名称不能为空".to_string()));
         }
         let base_url = input.base_url.trim().trim_end_matches('/').to_string();
-        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        if !base_url.is_empty()
+            && !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+        {
             return Err(AppError::Validation(
                 "Base URL 需以 http:// 或 https:// 开头".to_string(),
             ));
         }
-        let kind = if input.kind.trim().is_empty() {
+        // kind 即 genai 命名空间；标准适配器 + coding plan 命名空间 + 旧别名都放行。
+        let kind = input.kind.trim().to_string();
+        const SPECIAL_NAMESPACES: &[&str] = &[
+            "openai-compatible",
+            "zai_coding",
+            "baidu-coding-openai",
+            "baidu-coding-anthropic",
+        ];
+        let kind = if kind.is_empty() {
             "openai-compatible".to_string()
+        } else if genai::adapter::AdapterKind::from_lower_str(&kind).is_some()
+            || SPECIAL_NAMESPACES.contains(&kind.as_str())
+        {
+            kind
         } else {
-            input.kind.trim().to_string()
+            return Err(AppError::Validation(format!(
+                "未知的供应商类型：{kind}"
+            )));
         };
+        // 旧别名没有默认端点概念（genai openai 默认端点是 OpenAI 官方），必须显式填端点。
+        if kind == "openai-compatible" && base_url.is_empty() {
+            return Err(AppError::Validation(
+                "该供应商类型需要填写 Base URL".to_string(),
+            ));
+        }
 
         let now = now_iso();
         let existing = match &input.id {
@@ -409,13 +447,16 @@ impl AppContext {
             self.resolve_model(request.model_id.as_deref(), request.provider_id.as_deref())?;
         let gateway = self.gateway_for(&provider_record)?;
 
-        let service = AgentService::new(gateway);
+        // react 模式的工具集：设定集读三件套 + 提案写入，direct 模式不使用工具。
+        let service = AgentService::new(gateway)
+            .with_tools(codex::codex_agent_tools(Arc::clone(&self.store)));
         let task = AgentTask {
             model: model_record.name,
             temperature: model_record.temperature,
             context_window: model_record.context_window,
             system: request.system,
             prompt: request.prompt,
+            history: Vec::new(),
             mode: request.mode,
         };
         let outcome = service.run(task)?;
@@ -467,7 +508,8 @@ impl AppContext {
         })
     }
 
-    fn gateway_for(&self, record: &provider::ProviderRecord) -> AppResult<OpenAiCompatibleGateway> {
+    /// 构建 genai gateway：kind 即 genai 命名空间，Key 从加密存储解出（BYOK）。
+    fn gateway_for(&self, record: &provider::ProviderRecord) -> AppResult<GenaiGateway> {
         let api_key = match record.api_key_ref {
             // 本地网关（如 Ollama）允许不带 Key。
             None => String::new(),
@@ -482,22 +524,33 @@ impl AppContext {
                     ))
                 })?,
         };
-        Ok(OpenAiCompatibleGateway::new(
-            record.base_url.clone(),
+        // 旧数据别名：openai-compatible → openai 命名空间（必带显式端点）。
+        let namespace = if record.kind == "openai-compatible" {
+            "openai".to_string()
+        } else {
+            record.kind.clone()
+        };
+        Ok(GenaiGateway::new(
+            namespace,
+            Some(record.base_url.clone()).filter(|url| !url.trim().is_empty()),
             api_key,
         ))
     }
 
     // ---------- 流式生成 ----------
 
-    /// direct 生成：装配上下文 → 流式调用 → 落用量。中断时返回已生成的部分内容。
+    /// 生成入口：direct 单次流式调用；react 走流式工具循环（讨论/搭设）。
+    /// 中断时返回已生成的部分内容。
     pub fn generate_stream(
         &self,
         generation_id: &str,
         request: &GenerationRequest,
         on_delta: &mut dyn FnMut(&str),
+        on_step: &mut dyn FnMut(AgentStep),
     ) -> AppResult<GenerationResult> {
-        if request.action == GenerationAction::Chat && request.prompt.trim().is_empty() {
+        if matches!(request.action, GenerationAction::Chat | GenerationAction::Setup)
+            && request.prompt.trim().is_empty()
+        {
             return Err(AppError::Validation("消息不能为空".to_string()));
         }
 
@@ -521,6 +574,21 @@ impl AppContext {
             .chapter_content
             .clone()
             .unwrap_or_else(|| chapter_record.content.clone());
+
+        // 设定集注入：装配失败降级为空块，不阻断生成。
+        let codex_tail = format!(
+            "{} {}",
+            chapter_record.title,
+            crate::agent::tail_slice(&content, crate::agent::TAIL_CHARS)
+        );
+        let (_, codex_block) = self
+            .build_codex_block(
+                &request.book_id,
+                chapter_record.order_index + 1,
+                &codex_tail,
+            )
+            .unwrap_or_else(|_| (Vec::new(), String::new()));
+
         let context = ChapterContext {
             book_title: book_record.title,
             synopsis: book_record.synopsis,
@@ -528,6 +596,7 @@ impl AppContext {
             chapter_index: chapter_record.order_index + 1,
             word_count: count_words(&content),
             chapter_content: content,
+            codex_block,
         };
         let messages = build_generation_messages(
             &context,
@@ -553,20 +622,35 @@ impl AppContext {
         }
 
         let started = Instant::now();
-        let outcome = gateway.chat_stream(
-            ChatRequest {
-                model: model_record.name.clone(),
-                temperature: model_record.temperature,
+        let streamed = if request.mode == AgentMode::React {
+            self.stream_react(
+                generation_id,
+                request,
+                &model_record,
+                gateway,
                 messages,
-            },
-            &mut |delta| {
-                if token.load(Ordering::Relaxed) {
-                    return false;
-                }
-                on_delta(delta);
-                true
-            },
-        );
+                &token,
+                on_delta,
+                on_step,
+            )
+        } else {
+            gateway.chat_stream(
+                ChatRequest {
+                    model: model_record.name.clone(),
+                    temperature: model_record.temperature,
+                    messages,
+                    tools: Vec::new(),
+                },
+                &mut |delta| {
+                    if token.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    on_delta(delta);
+                    true
+                },
+                &mut |_| {},
+            )
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let cancelled = token.load(Ordering::Relaxed);
 
@@ -579,7 +663,7 @@ impl AppContext {
         }
 
         let prompt_tokens = estimate_tokens(&prompt_text) as u32;
-        match outcome {
+        match streamed {
             Ok(response) => {
                 let prompt_tokens = response.prompt_tokens.unwrap_or(prompt_tokens);
                 let completion_tokens = response
@@ -616,6 +700,124 @@ impl AppContext {
                 Err(error)
             }
         }
+    }
+
+    /// react 流式分支：讨论/搭设动作挂设定集工具，工具调用与结果以 `ai://step` 事件外发。
+    #[allow(clippy::too_many_arguments)]
+    fn stream_react(
+        &self,
+        generation_id: &str,
+        request: &GenerationRequest,
+        model_record: &model::ModelRecord,
+        gateway: GenaiGateway,
+        messages: Vec<crate::llm::ChatMessage>,
+        token: &AtomicBool,
+        on_delta: &mut dyn FnMut(&str),
+        on_step: &mut dyn FnMut(AgentStep),
+    ) -> AppResult<crate::llm::ChatResponse> {
+        // build_generation_messages 的首元素是通用 system，react 循环换成带工具说明的
+        // system；中间的历史轮次保留，末尾的 user 消息作为任务提示。
+        let mut iter = messages.into_iter();
+        let _default_system = iter.next();
+        let user_message = iter.next_back().expect("装配结果必有 user 消息");
+        let history: Vec<crate::llm::ChatMessage> = iter.collect();
+
+        let guidance = match request.action {
+            GenerationAction::Setup => SETUP_SYSTEM,
+            _ => REACT_CHAT_SYSTEM,
+        };
+        let system = format!(
+            "{guidance}\n\n当前书籍 ID：{}。工具入参里的 book_id 一律用这个值。",
+            request.book_id
+        );
+
+        // 搭设一批要产出多条提案，步数放宽；讨论查证几次就该作答。
+        let max_steps = if request.action == GenerationAction::Setup {
+            12
+        } else {
+            4
+        };
+        let service = AgentService::new(gateway)
+            .with_tools(react_tools(Arc::clone(&self.store), request.action))
+            .with_max_steps(max_steps);
+        let task = AgentTask {
+            model: model_record.name.clone(),
+            temperature: model_record.temperature,
+            context_window: model_record.context_window,
+            system: Some(system),
+            prompt: user_message.content,
+            history,
+            mode: AgentMode::React,
+        };
+
+        let generation_id = generation_id.to_string();
+        // 思考文本按轮累计、全量随事件下发（前端原地替换做滚动展示）；
+        // 工具事件标志轮次边界，新一轮重新累计。
+        const THINKING_STEP_CHARS: usize = 4_000;
+        let mut thinking_buf = String::new();
+        let outcome = service.run_stream(
+            task,
+            &|| token.load(Ordering::Relaxed),
+            &mut |event| match event {
+                AgentStreamEvent::Thinking(delta) => {
+                    if thinking_buf.chars().count() < THINKING_STEP_CHARS {
+                        thinking_buf.push_str(delta);
+                    }
+                    on_step(AgentStep {
+                        generation_id: generation_id.clone(),
+                        kind: "thinking".to_string(),
+                        label: "思考".to_string(),
+                        detail: Some(thinking_buf.clone()),
+                        card: None,
+                    });
+                }
+                AgentStreamEvent::Content(delta) => on_delta(delta),
+                AgentStreamEvent::ToolCall { name, input } => {
+                    thinking_buf.clear();
+                    if let Some(card_kind) = card_tool_kind(&name) {
+                        let (text, anchor) = parse_card_input(&name, input);
+                        on_step(AgentStep {
+                            generation_id: generation_id.clone(),
+                            kind: "card".to_string(),
+                            label: if card_kind == "rewrite" { "改写卡" } else { "续写卡" }.to_string(),
+                            detail: None,
+                            card: Some(GenerationCard {
+                                kind: card_kind.to_string(),
+                                text,
+                                anchor,
+                            }),
+                        });
+                    } else {
+                        on_step(AgentStep {
+                            generation_id: generation_id.clone(),
+                            kind: "tool_call".to_string(),
+                            label: tool_step_label(&name, input),
+                            detail: None,
+                            card: None,
+                        });
+                    }
+                }
+                AgentStreamEvent::ToolResult { name, summary, .. } => {
+                    // 提交卡的结果只是给模型的回执，不再外发状态行。
+                    if card_tool_kind(&name).is_none() {
+                        on_step(AgentStep {
+                            generation_id: generation_id.clone(),
+                            kind: "tool_result".to_string(),
+                            label: summary.to_string(),
+                            detail: None,
+                            card: None,
+                        });
+                    }
+                }
+            },
+        )?;
+        Ok(crate::llm::ChatResponse {
+            content: outcome.content,
+            tool_calls: Vec::new(),
+            prompt_tokens: (outcome.prompt_tokens > 0).then_some(outcome.prompt_tokens),
+            completion_tokens: (outcome.completion_tokens > 0)
+                .then_some(outcome.completion_tokens),
+        })
     }
 
     /// 标记中断：流读取循环会在下一个增量处停下，并保留已生成内容。
@@ -681,8 +883,124 @@ impl AppContext {
     }
 }
 
-fn to_provider_dto(record: &provider::ProviderRecord) -> ProviderDto {
-    ProviderDto {
+// ---------- 续写/改写提交卡 ----------
+
+/// 卡片工具名 → 卡片类型（continue / rewrite）。
+const CARD_TOOLS: &[(&str, &str)] = &[("continue_writing", "continue"), ("rewrite_text", "rewrite")];
+
+fn card_tool_kind(name: &str) -> Option<&'static str> {
+    CARD_TOOLS
+        .iter()
+        .find(|(tool, _)| *tool == name)
+        .map(|(_, kind)| *kind)
+}
+
+/// 续写/改写「提交卡」工具：不在服务端落正文，只把正文交给前端卡片，
+/// 由作者确认后再进稿件。回执引导模型不要复述正文。
+struct CardTool {
+    name: &'static str,
+    description: &'static str,
+}
+
+impl AgentTool for CardTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        self.description
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        if self.name == "rewrite_text" {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "anchor": {"type": "string", "description": "正文中被替换的原文片段"},
+                    "text": {"type": "string", "description": "改写后的完整正文"}
+                },
+                "required": ["text"]
+            })
+        } else {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "续写正文"}
+                },
+                "required": ["text"]
+            })
+        }
+    }
+
+    fn call(&self, _input: &str) -> AppResult<String> {
+        Ok("卡片已展示给作者，等待作者确认。不要重复提交，也不要在回答里复述这段正文；\
+            请继续与作者讨论，或按作者反馈调整。"
+            .to_string())
+    }
+}
+
+/// 讨论动作挂设定集工具之外，再挂续写/改写提交卡；搭设等动作不挂。
+fn react_tools(store: Arc<Store>, action: GenerationAction) -> Vec<Box<dyn AgentTool>> {
+    let mut tools = codex::codex_agent_tools(store);
+    if matches!(action, GenerationAction::Chat) {
+        tools.push(Box::new(CardTool {
+            name: "continue_writing",
+            description: "续写正文：作者想让你直接写出接在正文末尾的文字时调用。",
+        }));
+        tools.push(Box::new(CardTool {
+            name: "rewrite_text",
+            description: "改写正文：作者想让你改写某段文字时调用；用 anchor 定位被替换的原文片段。",
+        }));
+    }
+    tools
+}
+fn parse_card_input(tool: &str, input: &str) -> (String, Option<String>) {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(input.trim()) {
+        if let Some(text) = value["text"].as_str() {
+            let anchor = (tool == "rewrite_text")
+                .then(|| value["anchor"].as_str().map(str::to_string))
+                .flatten();
+            return (text.to_string(), anchor);
+        }
+    }
+    (input.trim().to_string(), None)
+}
+
+/// 把工具调用转成前端状态行标签：动词 + 入参里的关键名字。
+fn tool_step_label(name: &str, input: &str) -> String {
+    const VERBS: &[(&str, &str)] = &[
+        ("search_codex", "查询设定集"),
+        ("get_entity", "查看实体"),
+        ("graph_snapshot", "取图谱快照"),
+        ("propose_codex", "提交提案"),
+    ];
+    let verb = VERBS
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, label)| *label)
+        .unwrap_or(name);
+    let detail = serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .and_then(|value| {
+            ["name", "entity_name", "query", "title", "chapter"]
+                .iter()
+                .find_map(|key| value.get(*key))
+                .map(|item| {
+                    if let Some(text) = item.as_str() {
+                        text.to_string()
+                    } else {
+                        item.to_string()
+                    }
+                })
+        })
+        .map(|text| crate::agent::clip_chars(&text, 24));
+    match detail {
+        Some(detail) => format!("{verb}：{detail}"),
+        None => verb.to_string(),
+    }
+}
+
+fn to_provider_dto(record: &provider::ProviderRecord) -> ProviderDto {    ProviderDto {
         id: record.id.clone(),
         name: record.name.clone(),
         kind: record.kind.clone(),

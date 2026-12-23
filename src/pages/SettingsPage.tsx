@@ -92,7 +92,7 @@ export function SettingsPage() {
         <Stack direction="vertical" gap={1}>
           <h2 className="page-title">设置</h2>
           <p className="page-sub">
-            供应商与模型配置。API Key 存在 macOS 钥匙串，数据库只保存引用。
+            供应商与模型配置。API Key 经 AES-GCM 加密存入本地 SQLite，其余表只保存引用。
           </p>
         </Stack>
         <Stack direction="vertical" gap={4} maxWidth={960}>
@@ -171,7 +171,8 @@ export function SettingsPage() {
                       </Stack>
 
                       <Text type="supporting" color="secondary">
-                        {group.provider.baseUrl} · {group.provider.kind}
+                        {group.provider.baseUrl || '默认端点'} ·{' '}
+                        {group.provider.kind}
                       </Text>
 
                       <Divider />

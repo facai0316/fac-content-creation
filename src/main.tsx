@@ -7,6 +7,7 @@ import { LayerProvider } from '@astryxdesign/core/Layer';
 import { themes } from './astryx-themes';
 import App from './App';
 import './app.css';
+import './styles/semi-tokens.css';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

@@ -50,10 +50,12 @@ import {
 
 const iconProps = {
   size: '1em',
-  'aria-hidden': true as const,
-};
+  'aria-hidden': true,
+} as const;
 
-const icon = (C: ComponentType) => createElement(C, iconProps);
+const icon = (
+  C: ComponentType<{ size?: string | number; 'aria-hidden'?: boolean }>,
+) => createElement(C, iconProps);
 
 export const butterIconRegistry: IconRegistry = {
   close: icon(X),

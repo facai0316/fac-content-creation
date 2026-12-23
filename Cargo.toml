@@ -14,4 +14,14 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 rusqlite = { version = "0.37", features = ["bundled", "serde_json"] }
-ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+# AI 调用引擎：协议适配全部下沉 genai（参考 fac-data），不自建协议栈
+genai = { version = "0.7", features = ["system-proxy"] }
+# genai 是 async 库，同步业务层经 block_on 桥接
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+# 密钥加密存储（AES-256-GCM + HKDF 盐派生，参考 fac-data shared/crypto）
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"

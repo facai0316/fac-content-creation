@@ -21,6 +21,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "usage",
         sql: include_str!("../../migrations/0002_usage.sql"),
     },
+    Migration {
+        version: 3,
+        name: "codex",
+        sql: include_str!("../../migrations/0003_codex.sql"),
+    },
+    Migration {
+        version: 4,
+        name: "secret",
+        sql: include_str!("../../migrations/0004_secret.sql"),
+    },
 ];
 
 pub fn current_version(conn: &Connection) -> AppResult<i32> {

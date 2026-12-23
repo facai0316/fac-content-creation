@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { type ReactNode } from 'react';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
 import { Button } from '@astryxdesign/core/Button';
@@ -14,9 +14,9 @@ import {
   selectSelectedChapter,
   useWorkspaceStore,
 } from '../stores/workspaceStore';
+import { useUiStore, type SideTab } from '../stores/uiStore';
 import { StatusBadge } from './StatusBadge';
-
-type SideTab = 'outline' | 'codex' | 'versions';
+import { CodexSidePanel } from './CodexSidePanel';
 
 const TABS: { key: SideTab; label: string }[] = [
   { key: 'outline', label: '章节' },
@@ -43,7 +43,9 @@ function SideEmpty({
 }
 
 export function RightPanel() {
-  const [activeTab, setActiveTab] = useState<SideTab>('outline');
+  // tab 放全局 store：对话里的「去查看」等入口可以跨页面切过来。
+  const activeTab = useUiStore((state) => state.sideTab);
+  const setActiveTab = useUiStore((state) => state.setSideTab);
   const book = useWorkspaceStore(selectSelectedBook);
   const chapters = useWorkspaceStore((state) => state.chapters);
   const chapter = useWorkspaceStore(selectSelectedChapter);
@@ -123,11 +125,7 @@ export function RightPanel() {
             自动保存只更新当前稿，版本快照在下一版接入
           </SideEmpty>
         ) : activeTab === 'codex' ? (
-          <SideEmpty icon={BookOpenIcon}>
-            设定集还没接入
-            <br />
-            人物、地点与伏笔会在这里跟着书走
-          </SideEmpty>
+          <CodexSidePanel />
         ) : null}
       </Stack>
     </aside>

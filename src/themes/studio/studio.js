@@ -462,20 +462,20 @@ export const studioTheme = {
     },
     "banner": {
       "status:info": {
-        "--color-info-muted": "#4d82ff",
-        "--color-on-info-muted": "#1d1c11"
+        "--color-info-muted": "light-dark(#f3edf9, #401b77)",
+        "--color-on-info-muted": "light-dark(#572fb3, #a288df)"
       },
       "status:success": {
-        "--color-success-muted": "#7bbf7a",
-        "--color-on-success-muted": "#1d1c11"
+        "--color-success-muted": "light-dark(#ecf7ec, #123c19)",
+        "--color-on-success-muted": "light-dark(#30953b, #7fd184)"
       },
       "status:warning": {
-        "--color-warning-muted": "#dfcf5b",
-        "--color-on-warning-muted": "#1d1c11"
+        "--color-warning-muted": "light-dark(#fefbeb, #512e09)",
+        "--color-on-warning-muted": "light-dark(#c88a0f, #f7db7a)"
       },
       "status:error": {
-        "--color-error-muted": "#e56241",
-        "--color-on-error-muted": "#1d1c11"
+        "--color-error-muted": "light-dark(#fef2ed, #6c090b)",
+        "--color-on-error-muted": "light-dark(#d52515, #fd9983)"
       }
     },
     "card": {

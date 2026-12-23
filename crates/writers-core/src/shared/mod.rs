@@ -2,6 +2,7 @@
 //!
 //! 依赖规则：shared 不依赖 crate 内任何其他模块，其余模块单向依赖它。
 
+pub mod crypto;
 pub mod dto;
 pub mod error;
 pub mod events;

@@ -1,18 +1,25 @@
-//! API Key 存储：macOS 走系统钥匙串，其他平台（开发/CI）退回本地文件。
+//! API Key 存储：AES-256-GCM 加密后存 SQLite `secret` 表。
 //!
-//! 数据库里只保存 `api_key_ref`（如 `keychain://com.writersstudio.app/<provider-id>`）。
+//! 密钥由应用侧盐文件（`<data_dir>/secret.salt`）经 HKDF 派生，盐与库分离，
+//! 防"数据库文件被单独拷走时 Key 泄露"。数据库的 provider 表只保存
+//! `api_key_ref`（如 `db://secret/<provider-id>`）引用，不出现明文；
+//! 明文全链路不落日志。
 
-use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::shared::crypto;
 use crate::shared::error::{AppError, AppResult};
+use crate::store::Store;
 
-pub const KEYCHAIN_SERVICE: &str = "com.writersstudio.app";
+/// 盐文件名（位于 app_data_dir）。
+const SALT_FILE: &str = "secret.salt";
 
-pub fn key_ref(provider_id: &str) -> String {
-    format!("keychain://{KEYCHAIN_SERVICE}/{provider_id}")
+/// `api_key_ref` 引用前缀。
+pub const SECRET_REF_PREFIX: &str = "db://secret/";
+
+pub fn key_ref(account: &str) -> String {
+    format!("{SECRET_REF_PREFIX}{account}")
 }
 
 pub trait SecretStore: Send + Sync {
@@ -24,7 +31,7 @@ pub trait SecretStore: Send + Sync {
 /// 测试与内存态使用。
 #[derive(Default)]
 pub struct MemorySecretStore {
-    inner: Mutex<HashMap<String, String>>,
+    inner: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl SecretStore for MemorySecretStore {
@@ -32,7 +39,7 @@ impl SecretStore for MemorySecretStore {
         let mut guard = self
             .inner
             .lock()
-            .map_err(|_| AppError::Secret("密钥表锁损坏".to_string()))?;
+            .map_err(|_| AppError::Internal("密钥表锁损坏".to_string()))?;
         guard.insert(account.to_string(), secret.to_string());
         Ok(())
     }
@@ -41,7 +48,7 @@ impl SecretStore for MemorySecretStore {
         let guard = self
             .inner
             .lock()
-            .map_err(|_| AppError::Secret("密钥表锁损坏".to_string()))?;
+            .map_err(|_| AppError::Internal("密钥表锁损坏".to_string()))?;
         Ok(guard.get(account).cloned())
     }
 
@@ -49,108 +56,142 @@ impl SecretStore for MemorySecretStore {
         let mut guard = self
             .inner
             .lock()
-            .map_err(|_| AppError::Secret("密钥表锁损坏".to_string()))?;
+            .map_err(|_| AppError::Internal("密钥表锁损坏".to_string()))?;
         guard.remove(account);
         Ok(())
     }
 }
 
-#[cfg(target_os = "macos")]
-pub struct KeyringSecretStore;
+/// 生产实现：密文落 SQLite `secret` 表，加解密密钥由盐文件派生后驻内存。
+pub struct SqliteSecretStore {
+    store: Arc<Store>,
+    key: Arc<[u8; 32]>,
+}
 
-#[cfg(target_os = "macos")]
-impl SecretStore for KeyringSecretStore {
+impl SqliteSecretStore {
+    /// 初始化：读取（或首次生成）盐文件 → 派生密钥。盐文件不存在则创建。
+    pub fn open(store: Arc<Store>, data_dir: impl AsRef<Path>) -> AppResult<Self> {
+        let salt_path: PathBuf = data_dir.as_ref().join(SALT_FILE);
+        let salt = match std::fs::read_to_string(&salt_path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let salt = crypto::generate_salt();
+                if let Some(parent) = salt_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        AppError::Internal(format!(
+                            "无法创建数据目录 {}: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                std::fs::write(&salt_path, &salt)
+                    .map_err(|e| AppError::Internal(format!("盐文件写入失败: {e}")))?;
+                salt
+            }
+            Err(err) => {
+                return Err(AppError::Internal(format!("盐文件读取失败: {err}")))
+            }
+        };
+        Ok(Self {
+            store,
+            key: Arc::new(crypto::derive_key(salt.trim())?),
+        })
+    }
+}
+
+impl SecretStore for SqliteSecretStore {
     fn set(&self, account: &str, secret: &str) -> AppResult<()> {
-        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account)
-            .map_err(|e| AppError::Secret(e.to_string()))?;
-        entry
-            .set_password(secret)
-            .map_err(|e| AppError::Secret(e.to_string()))
+        let value = crypto::encrypt(&self.key, secret)?;
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO secret (account, value) VALUES (?1, ?2)
+                 ON CONFLICT(account) DO UPDATE SET value = excluded.value",
+                rusqlite::params![account, value],
+            )?;
+            Ok(())
+        })
     }
 
     fn get(&self, account: &str) -> AppResult<Option<String>> {
-        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account)
-            .map_err(|e| AppError::Secret(e.to_string()))?;
-        match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(AppError::Secret(e.to_string())),
-        }
+        self.store.with_conn(|conn| {
+            let value: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM secret WHERE account = ?1",
+                    rusqlite::params![account],
+                    |row| row.get(0),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            value
+                .map(|ct| crypto::decrypt(&self.key, &ct))
+                .transpose()
+        })
     }
 
     fn delete(&self, account: &str) -> AppResult<()> {
-        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account)
-            .map_err(|e| AppError::Secret(e.to_string()))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(AppError::Secret(e.to_string())),
-        }
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM secret WHERE account = ?1",
+                rusqlite::params![account],
+            )?;
+            Ok(())
+        })
     }
 }
 
-/// 仅用于非 macOS 的开发/CI 环境，文件权限 0600。生产 macOS 永不走到这里。
-pub struct FileSecretStore {
-    path: PathBuf,
+/// 生产入口：SQLite 加密存储（盐文件在 data_dir，与库分离）。
+pub fn default_secret_store(
+    store: Arc<Store>,
+    data_dir: impl AsRef<Path>,
+) -> AppResult<Arc<dyn SecretStore>> {
+    Ok(Arc::new(SqliteSecretStore::open(store, data_dir)?))
 }
 
-impl FileSecretStore {
-    pub fn new(path: impl AsRef<Path>) -> Self {
-        Self {
-            path: path.as_ref().to_path_buf(),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_in_memory() -> SqliteSecretStore {
+        let store = Arc::new(Store::open_in_memory().expect("内存库"));
+        let dir = std::env::temp_dir().join(format!("writers-secrets-{}", uuid::Uuid::new_v4()));
+        SqliteSecretStore::open(store, dir).expect("构建密钥库")
     }
 
-    fn load(&self) -> AppResult<HashMap<String, String>> {
-        match fs::read_to_string(&self.path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map_err(|e| AppError::Secret(format!("密钥文件解析失败：{e}"))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
-            Err(err) => Err(AppError::Secret(format!("密钥文件读取失败：{err}"))),
-        }
+    #[test]
+    fn set_get_delete_roundtrip() {
+        let store = store_in_memory();
+        store.set("provider-1", "sk-test-中文").expect("写入");
+        assert_eq!(
+            store.get("provider-1").expect("读取"),
+            Some("sk-test-中文".to_string())
+        );
+        // 表里只能是密文
+        let raw: String = store
+            .store
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT value FROM secret WHERE account = 'provider-1'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("读密文");
+        assert!(!raw.contains("sk-test"), "库内不允许出现明文 Key");
+        store.delete("provider-1").expect("删除");
+        assert_eq!(store.get("provider-1").expect("读取"), None);
     }
 
-    fn save(&self, map: &HashMap<String, String>) -> AppResult<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| AppError::Secret(format!("密钥目录创建失败：{e}")))?;
-        }
-        let raw = serde_json::to_string_pretty(map)
-            .map_err(|e| AppError::Secret(format!("密钥序列化失败：{e}")))?;
-        fs::write(&self.path, raw)
-            .map_err(|e| AppError::Secret(format!("密钥文件写入失败：{e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+    #[test]
+    fn salt_change_makes_ciphertext_undecryptable() {
+        let store = store_in_memory();
+        store.set("provider-1", "sk-a").expect("写入");
+        let dir = std::env::temp_dir().join(format!("writers-secrets-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        std::fs::write(dir.join(SALT_FILE), crypto::generate_salt()).expect("换盐");
+        let rotated = SqliteSecretStore::open(Arc::clone(&store.store), &dir).expect("换盐后重建");
+        assert!(rotated.get("provider-1").is_err(), "盐不匹配 → 解密失败，提示重新录入");
     }
-}
-
-impl SecretStore for FileSecretStore {
-    fn set(&self, account: &str, secret: &str) -> AppResult<()> {
-        let mut map = self.load()?;
-        map.insert(account.to_string(), secret.to_string());
-        self.save(&map)
-    }
-
-    fn get(&self, account: &str) -> AppResult<Option<String>> {
-        Ok(self.load()?.get(account).cloned())
-    }
-
-    fn delete(&self, account: &str) -> AppResult<()> {
-        let mut map = self.load()?;
-        map.remove(account);
-        self.save(&map)
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub fn default_secret_store(_data_dir: &Path) -> Arc<dyn SecretStore> {
-    Arc::new(KeyringSecretStore)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn default_secret_store(data_dir: &Path) -> Arc<dyn SecretStore> {
-    Arc::new(FileSecretStore::new(data_dir.join("secrets.dev.json")))
 }

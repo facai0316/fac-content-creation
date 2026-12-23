@@ -5,11 +5,13 @@ import { Button } from '@astryxdesign/core/Button';
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { NumberInput } from '@astryxdesign/core/NumberInput';
+import { Selector } from '@astryxdesign/core/Selector';
 import { Switch } from '@astryxdesign/core/Switch';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { api, errorMessage } from '../api/client';
 import type { Model, Provider, RemoteModel } from '../api/types';
+import { PROVIDER_PRESETS, getPreset } from '../lib/providerPresets';
 
 export function ProviderFormDialog({
   provider,
@@ -21,13 +23,25 @@ export function ProviderFormDialog({
   onSaved: () => Promise<void>;
 }) {
   const [name, setName] = useState(provider?.name ?? '');
-  const [kind, setKind] = useState(provider?.kind ?? 'openai-compatible');
-  const [baseUrl, setBaseUrl] = useState(
-    provider?.baseUrl ?? 'https://api.deepseek.com/v1',
-  );
+  const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? '');
   const [apiKey, setApiKey] = useState('');
+  // 仅新增时展示预设；选中即预填名称（kind 由预设 namespace 决定）
+  const [presetId, setPresetId] = useState(
+    provider ? null : PROVIDER_PRESETS[0].id,
+  );
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const preset = provider ? null : getPreset(presetId ?? 'custom');
+  // 需要自定义端点的预设（custom）或编辑已有供应商时显示 Base URL 输入
+  const showBaseUrl = !preset || preset.needsBaseUrl || !!baseUrl;
+
+  const pickPreset = (id: string) => {
+    setPresetId(id);
+    const picked = getPreset(id);
+    setName(picked.name);
+    setBaseUrl('');
+  };
 
   const submit = async () => {
     setIsSaving(true);
@@ -35,7 +49,7 @@ export function ProviderFormDialog({
       await api.saveProvider({
         id: provider?.id ?? null,
         name,
-        kind,
+        kind: preset?.namespace ?? provider?.kind ?? 'openai-compatible',
         baseUrl,
         apiKey: apiKey.trim() ? apiKey.trim() : null,
       });
@@ -62,36 +76,51 @@ export function ProviderFormDialog({
           onOpenChange={(open) => !open && onClose()}
           hasDivider
         />
+        {preset ? (
+          <Selector
+            label="供应商预设"
+            value={presetId ?? ''}
+            onChange={(value) => value && pickPreset(value)}
+            options={PROVIDER_PRESETS.map((p) => ({
+              value: p.id,
+              label: p.label,
+              description: p.hint,
+            }))}
+            description="选中后自动填入名称，协议由 genai 适配；多数预设无需填端点。"
+          />
+        ) : null}
         <TextInput
           label="名称"
           value={name}
           onChange={setName}
           isRequired
-          hasAutoFocus
+          hasAutoFocus={!preset}
           placeholder="例如：DeepSeek"
         />
-        <TextInput
-          label="协议类型"
-          value={kind}
-          onChange={setKind}
-          description="暂只实现 openai-compatible，其余取值保留给后续适配器。"
-        />
-        <TextInput
-          label="Base URL"
-          value={baseUrl}
-          onChange={setBaseUrl}
-          isRequired
-          placeholder="https://api.example.com/v1"
-          description="会拼接 /chat/completions 与 /models，不要以斜杠结尾。"
-        />
+        {showBaseUrl ? (
+          <TextInput
+            label="Base URL"
+            value={baseUrl}
+            onChange={setBaseUrl}
+            isRequired={!!preset?.needsBaseUrl || provider?.kind === 'openai-compatible'}
+            placeholder="https://api.example.com/v1"
+            description="会拼接 /chat/completions 与 /models，不要以斜杠结尾。"
+          />
+        ) : null}
         <TextInput
           label="API Key"
           type="password"
           value={apiKey}
           onChange={setApiKey}
           isOptional
-          placeholder={provider?.hasApiKey ? '已保存，留空则不修改' : '本地网关可留空'}
-          description="保存到 macOS 钥匙串，数据库只记录引用。"
+          placeholder={
+            provider?.hasApiKey
+              ? '已保存，留空则不修改'
+              : preset?.apiKeyHint
+                ? `在 ${preset.apiKeyHint} 获取`
+                : '本地网关可留空'
+          }
+          description="AES-256-GCM 加密存入本地 SQLite，其余表只保存引用。"
         />
         {error ? (
           <Text type="supporting" color="primary">

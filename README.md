@@ -14,7 +14,7 @@
 | 样式 | Astryx 组件 + 主题 token，无独立 CSS 框架 |
 | 数据与业务 | Rust（`crates/writers-core`） |
 | 持久化 | SQLite（rusqlite，bundled），WAL |
-| 密钥 | macOS 钥匙串（`keyring`，apple-native） |
+| 密钥 | SQLite `secret` 表（AES-256-GCM 加密，盐文件派生密钥） |
 
 ## 关键选型：rusqlite 而不是 sea-orm
 
@@ -56,14 +56,14 @@ src/                          # React 前端
 
 启动时在 `app_data_dir/writers.db` 执行迁移并开启 WAL（`foreign_keys=ON`、`synchronous=NORMAL`、`busy_timeout=5000`）。
 
-- `provider`：`id`、名称、协议类型、Base URL、`api_key_ref`（钥匙串引用，不存明文）
+- `provider`：`id`、名称、协议类型、Base URL、`api_key_ref`（密文引用，不存明文）
 - `model`：属于 provider（一对多，级联删除），含 `context_window`、`temperature`、`is_default`
 - `book`：书名、副标题、简介、状态、时间戳
 - `chapter`：属于 book（级联删除），含排序、正文、字数、状态（`draft` / `revise` / `final`）
 
 新建书会在同一事务里生成第 1 章（空正文），与原型一致；章节排序取当前最大值 +1。
 
-API Key 通过 `keyring` 写入 macOS 钥匙串（service `com.writersstudio.app`，account 为 provider id），数据库只保存 `keychain://com.writersstudio.app/<id>` 引用。非 macOS 环境（开发/CI）退回 `app_data_dir/secrets.dev.json`，文件权限 0600，仅用于本地调试。
+API Key 经 AES-256-GCM 加密后存 SQLite `secret` 表（`base64(nonce‖ct)`），加解密密钥由 `app_data_dir/secret.salt` 盐文件经 HKDF-SHA256 派生（参考 fac-data shared/crypto）。provider 表只保存 `db://secret/<provider-id>` 引用；明文全链路不落日志。盐与库分离，防数据库文件被单独拷走时 Key 泄露。
 
 ## 运行
 

@@ -169,7 +169,7 @@ pub struct AgentResponse {
     pub steps: usize,
 }
 
-/// 对话页签的动作：自由对话与三个快捷动作。
+/// 对话页签的动作：自由对话与快捷动作，外加搭设（冷启动整理世界观）与提取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationAction {
@@ -181,6 +181,8 @@ pub enum GenerationAction {
     Consistency,
     /// 润色选中片段或正文尾部。
     Polish,
+    /// 搭设：把作者贴入的世界观描述拆成设定集提案。
+    Setup,
 }
 
 impl GenerationAction {
@@ -190,6 +192,7 @@ impl GenerationAction {
             GenerationAction::Continue => "continue",
             GenerationAction::Consistency => "consistency",
             GenerationAction::Polish => "polish",
+            GenerationAction::Setup => "setup",
         }
     }
 }
@@ -213,6 +216,9 @@ pub struct GenerationRequest {
     pub chapter_id: String,
     #[serde(default)]
     pub action: GenerationAction,
+    /// `direct` 单次调用；`react` 走流式工具循环（讨论/搭设）。
+    #[serde(default)]
+    pub mode: AgentMode,
     #[serde(default)]
     pub prompt: String,
     #[serde(default)]
@@ -252,4 +258,245 @@ pub struct UsageDto {
     pub completion_tokens: i64,
     pub total_tokens: i64,
     pub created_at: String,
+}
+
+// ---------- 设定集 ----------
+
+pub const ENTITY_CATEGORIES: &[&str] = &["character", "faction", "location", "item", "creature", "concept"];
+pub const ENTITY_STATUSES: &[&str] = &["active", "dead", "destroyed", "archived"];
+pub const ENTRY_KINDS: &[&str] = &["profile", "rule", "style", "note"];
+pub const RELATION_KINDS: &[&str] = &["kinship", "belonging", "alliance", "hostile", "social"];
+pub const EVENT_KINDS: &[&str] = &["found", "fall", "death", "join", "leave", "breakthrough", "custom"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexEntityDto {
+    pub id: String,
+    pub book_id: String,
+    pub category: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub summary: String,
+    pub status: String,
+    pub is_pinned: bool,
+    pub source: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexEntityInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub category: String,
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub is_pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexEntryDto {
+    pub id: String,
+    pub book_id: String,
+    pub entity_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub content: String,
+    pub is_pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexEntryInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    /// NULL 表示全书级条目（规则/文风）。
+    #[serde(default)]
+    pub entity_id: Option<String>,
+    #[serde(default = "default_entry_kind")]
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub is_pinned: bool,
+}
+
+fn default_entry_kind() -> String {
+    "profile".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexRelationDto {
+    pub id: String,
+    pub book_id: String,
+    pub from_id: String,
+    pub to_id: String,
+    /// 冗余实体名，前端免二次查询。
+    pub from_name: String,
+    pub to_name: String,
+    pub relation: String,
+    pub kind: String,
+    pub note: String,
+    pub from_chapter: i64,
+    pub to_chapter: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexRelationInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub from_id: String,
+    pub to_id: String,
+    pub relation: String,
+    #[serde(default = "default_relation_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub from_chapter: Option<i64>,
+}
+
+fn default_relation_kind() -> String {
+    "social".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexEventDto {
+    pub id: String,
+    pub book_id: String,
+    pub entity_id: String,
+    pub entity_name: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    /// NULL = 开篇前历史。
+    pub chapter_index: Option<i64>,
+    pub story_time: String,
+    pub importance: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexEventInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub entity_id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub chapter_index: Option<i64>,
+    #[serde(default)]
+    pub story_time: Option<String>,
+    #[serde(default)]
+    pub importance: Option<i64>,
+}
+
+/// 注入/预览用的实体整包：summary + 条目 + 当前有效关系 + 近事。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexBundle {
+    pub entity: CodexEntityDto,
+    pub entries: Vec<CodexEntryDto>,
+    pub relations: Vec<CodexRelationDto>,
+    pub events: Vec<CodexEventDto>,
+}
+
+/// 提案载荷：AI 一律用实体名引用，物化时解析为 id。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CodexProposalPayload {
+    Entity {
+        category: String,
+        name: String,
+        #[serde(default)]
+        aliases: Vec<String>,
+        #[serde(default)]
+        summary: String,
+    },
+    Entry {
+        entity_name: String,
+        #[serde(default)]
+        kind: String,
+        title: String,
+        #[serde(default)]
+        content: String,
+    },
+    Relation {
+        from_name: String,
+        to_name: String,
+        relation: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        note: String,
+        #[serde(default = "default_relation_from_chapter")]
+        from_chapter: i64,
+    },
+    Event {
+        entity_name: String,
+        kind: String,
+        title: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        chapter_index: Option<i64>,
+        #[serde(default)]
+        story_time: String,
+    },
+}
+
+fn default_relation_from_chapter() -> i64 {
+    0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexProposalDto {
+    pub id: String,
+    pub book_id: String,
+    pub payload: CodexProposalPayload,
+    pub evidence: String,
+    /// 别名去重命中的已有实体 id。
+    pub duplicate_of: Option<String>,
+    pub status: String,
+    pub source: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 提案确认入参：patch 允许确认前改字段（按 payload 类型给同构 JSON）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexProposalDecision {
+    pub confirmed: bool,
+    #[serde(default)]
+    pub patch: Option<CodexProposalPayload>,
+}
+
+/// 右栏「注入预览」：本章将被注入的实体整包 + 最终拼出的文本块。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexPreviewDto {
+    pub bundles: Vec<CodexBundle>,
+    pub block: String,
 }

@@ -38,6 +38,7 @@ fn request(book_id: &str, chapter_id: &str, prompt: &str) -> GenerationRequest {
         book_id: book_id.to_string(),
         chapter_id: chapter_id.to_string(),
         action: GenerationAction::Chat,
+        mode: writers_core::shared::dto::AgentMode::Direct,
         prompt: prompt.to_string(),
         selection: None,
         chapter_content: None,
@@ -50,8 +51,9 @@ fn missing_model_is_reported_before_network() {
     let (ctx, _) = ctx_in_memory();
     let (book_id, chapter_id) = seed_book(&ctx);
     let mut sink = |_: &str| {};
+    let mut step_sink = |_: writers_core::shared::events::AgentStep| {};
     let error = ctx
-        .generate_stream("gen-1", &request(&book_id, &chapter_id, "你好"), &mut sink)
+        .generate_stream("gen-1", &request(&book_id, &chapter_id, "你好"), &mut sink, &mut step_sink)
         .unwrap_err();
     assert_eq!(error.code(), "missing_model");
     assert!(error.to_string().contains("设置页"));
@@ -84,8 +86,9 @@ fn missing_secret_maps_to_invalid_key() {
     secrets.delete(&provider.id).expect("删除密钥");
 
     let mut sink = |_: &str| {};
+    let mut step_sink = |_: writers_core::shared::events::AgentStep| {};
     let error = ctx
-        .generate_stream("gen-2", &request(&book_id, &chapter_id, "你好"), &mut sink)
+        .generate_stream("gen-2", &request(&book_id, &chapter_id, "你好"), &mut sink, &mut step_sink)
         .unwrap_err();
     assert_eq!(error.code(), "invalid_key");
 }
@@ -95,8 +98,9 @@ fn empty_chat_prompt_is_rejected() {
     let (ctx, _) = ctx_in_memory();
     let (book_id, chapter_id) = seed_book(&ctx);
     let mut sink = |_: &str| {};
+    let mut step_sink = |_: writers_core::shared::events::AgentStep| {};
     let error = ctx
-        .generate_stream("gen-3", &request(&book_id, &chapter_id, "   "), &mut sink)
+        .generate_stream("gen-3", &request(&book_id, &chapter_id, "   "), &mut sink, &mut step_sink)
         .unwrap_err();
     assert_eq!(error.code(), "validation");
 }

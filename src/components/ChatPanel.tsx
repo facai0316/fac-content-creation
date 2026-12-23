@@ -1,11 +1,11 @@
-import { useEffect, useState, type CSSProperties } from 'react';
-import { useLocation } from 'react-router';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useLocation, useNavigate } from 'react-router';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Button } from '@astryxdesign/core/Button';
 import { Text } from '@astryxdesign/core/Text';
 import { Icon } from '@astryxdesign/core/Icon';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Markdown } from '@astryxdesign/core/Markdown';
+import { Banner } from '@astryxdesign/core/Banner';
 import {
   SegmentedControl,
   SegmentedControlItem,
@@ -17,54 +17,150 @@ import {
   ChatMessage,
   ChatMessageBubble,
   ChatMessageList,
+  ChatToolCalls,
 } from '@astryxdesign/core/Chat';
 import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import {
   ChatBubbleLeftRightIcon,
   CpuChipIcon,
+  SparklesIcon,
 } from '@heroicons/react/24/outline';
 import type { Book, Chapter, GenerationAction, Model } from '../api/types';
 import { api } from '../api/client';
 import { useEditorStore } from '../stores/editorStore';
+import { useUiStore } from '../stores/uiStore';
+import { useCodexStore } from '../stores/codexStore';
+import { normalizeMarkdown } from '../lib/markdownText';
 import {
   ACTION_LABEL,
   useChat,
+  autoExtractEnabled,
   type ChatMessage as ChatMessageModel,
+  type ChatStep,
 } from '../hooks/useChat';
+import { GenerationCardView } from './GenerationCardView';
 
-/* 对话模式：选择发送时走的生成动作。 */
-const MODES: { value: GenerationAction; label: string }[] = [
-  { value: 'chat', label: '讨论' },
-  { value: 'continue', label: '续写' },
-  { value: 'polish', label: '修订' },
-  { value: 'consistency', label: '审核' },
+/* composer 模式：讨论走 react 工具循环；码字按有无选区自动路由为修订或续写。
+   搭设/审核是 header 快捷方式（幽灵按钮、最小尺寸），取设定由自动提取兜底。 */
+type ComposerMode = 'discuss' | 'write';
+
+const COMPOSER_MODES: { value: ComposerMode; label: string }[] = [
+  { value: 'discuss', label: '讨论' },
+  { value: 'write', label: '码字' },
 ];
 
-/* composer 外壳圆角：对齐项目一般元素（按钮/胶囊）的 --radius-element。 */
-const COMPOSER_RADIUS = { '--_chat-composer-radius': 'var(--radius-element)' } as CSSProperties;
-/* 输入框高度：默认单行 22px 的三倍。 */
-const INPUT_MIN_HEIGHT = 66;
+/* 自动提取兜底开关的持久化键；与 useChat 的读取保持一致。 */
+const AUTO_EXTRACT_KEY = 'writers-studio.autoExtract';
 
-/** 助手消息正文：Markdown 内容 / 流式占位 / 错误卡 / 候选卡。顶格排版，不做气泡缩进。 */
+/* composer 外壳圆角：对齐项目卡片（Card）的 --radius-container，
+   与正文区其他卡片保持一致。 */
+const COMPOSER_RADIUS = { '--_chat-composer-radius': 'var(--radius-container)' } as CSSProperties;
+/* 输入框高度：默认单行 22px 的六倍。 */
+const INPUT_MIN_HEIGHT = 132;
+/* 「正在生成…」占位气泡的定宽（px）：不铺满整栏，首个内容增量到达后再切回全宽。 */
+const STREAMING_BUBBLE_WIDTH = 280;
+
+/** 过程条：思考与工具调用映射成 ChatToolCalls，多条折叠、点击展开。
+    思考行单行滚动最新片段，展开看全文；工具行「动词：目标」拆开展示。
+    折叠摘要按动作聚合计数：「查询设定集 ×3 · 提交提案 ×5」。 */
+function AgentStepsBar({ steps }: { steps: ChatStep[] }) {
+  const calls = steps.map((step, index) => {
+    if (step.kind === 'thinking') {
+      const detail = step.detail?.trim();
+      return {
+        key: `${index}-thinking`,
+        name: step.label,
+        target: detail ? tailChars(detail, 48) : undefined,
+        status: step.running ? ('running' as const) : ('complete' as const),
+        resultDetail: detail ? <Markdown density="compact">{normalizeMarkdown(detail)}</Markdown> : undefined,
+      };
+    }
+    const [name, ...rest] = step.label.split('：');
+    return {
+      key: `${index}-${step.label}`,
+      name,
+      target: rest.join('：') || undefined,
+      status: 'complete' as const,
+    };
+  });
+  const running = steps.some((step) => step.kind === 'thinking' && step.running);
+  const summary = summarizeSteps(calls, running);
+  return (
+    <ChatToolCalls className="chat-agent-steps" calls={calls} label={summary} />
+  );
+}
+
+/** 折叠摘要：同类动作合并计数；有动作在跑时以最新一条结尾。 */
+function summarizeSteps(
+  calls: { name: string; target?: string; status: string }[],
+  running: boolean,
+): string | undefined {
+  if (calls.length <= 1) {
+    return undefined;
+  }
+  const counts = new Map<string, number>();
+  for (const call of calls) {
+    if (call.status === 'running') {
+      continue;
+    }
+    counts.set(call.name, (counts.get(call.name) ?? 0) + 1);
+  }
+  const parts = [...counts.entries()].map(([name, count]) =>
+    count > 1 ? `${name} ×${count}` : name,
+  );
+  if (running) {
+    const current = calls.findLast((call) => call.status === 'running');
+    if (current) {
+      parts.push(`${current.name}…`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : undefined;
+}
+
+/** 取文本尾部做单行滚动展示。 */
+function tailChars(text: string, max: number): string {
+  const compact = text.replace(/\s+/g, ' ');
+  return compact.length <= max ? compact : `…${compact.slice(-max)}`;
+}
+
+/** 助手消息正文：过程条 + 气泡卡片 + 提交卡。
+    码字动作的正文与卡片同文，气泡隐藏避免重复展示。 */
 function AssistantBody({
   message,
-  onInsert,
-  onDiscard,
+  onConfirmCard,
+  onDiscardCard,
 }: {
   message: ChatMessageModel;
-  onInsert: () => void;
-  onDiscard: () => void;
+  onConfirmCard: (messageId: string, cardIndex: number) => void;
+  onDiscardCard: (messageId: string, cardIndex: number) => void;
 }) {
-  const showCandidate =
-    !message.streaming && !message.errorText && Boolean(message.content);
+  const cards = message.cards ?? [];
+  const duplicatedByCard = cards.some((card) => card.text === message.content);
+  const showBubble =
+    message.streaming ||
+    Boolean(message.content && !duplicatedByCard);
 
   return (
-    <>
-      {message.content ? (
-        <Markdown density="compact">{message.content}</Markdown>
-      ) : message.streaming ? (
+    <Stack direction="vertical" gap={2}>
+      {message.steps?.length ? <AgentStepsBar steps={message.steps} /> : null}
+
+      {showBubble ? (
+        message.content ? (
+          <ChatMessageBubble width="100%">
+            <Markdown density="compact">{normalizeMarkdown(message.content)}</Markdown>
+          </ChatMessageBubble>
+        ) : message.streaming ? (
+          <ChatMessageBubble width={STREAMING_BUBBLE_WIDTH}>
+            <Text type="supporting" color="secondary">
+              正在生成…
+            </Text>
+          </ChatMessageBubble>
+        ) : null
+      ) : null}
+
+      {message.cancelled ? (
         <Text type="supporting" color="secondary">
-          正在生成…
+          已中断，保留已生成内容。
         </Text>
       ) : null}
 
@@ -77,32 +173,15 @@ function AssistantBody({
         </Stack>
       ) : null}
 
-      {showCandidate ? (
-        <Stack className="candidate" direction="vertical" gap={2}>
-          <Stack direction="horizontal" gap={1.5} vAlign="center">
-            <Badge label="候选" variant="success" />
-            <Text type="supporting" color="secondary">
-              {message.cancelled ? '已中断，保留已生成部分' : '不会自动改稿'}
-            </Text>
-          </Stack>
-          {message.inserted ? (
-            <Text type="supporting" color="secondary">
-              已插入正文末尾。
-            </Text>
-          ) : (
-            <Stack direction="horizontal" gap={2}>
-              <Button
-                label="插入正文"
-                variant="primary"
-                size="sm"
-                onClick={onInsert}
-              />
-              <Button label="丢弃" size="sm" onClick={onDiscard} />
-            </Stack>
-          )}
-        </Stack>
-      ) : null}
-    </>
+      {cards.map((card, index) => (
+        <GenerationCardView
+          key={`${index}-${card.kind}`}
+          card={card}
+          onConfirm={() => onConfirmCard(message.id, index)}
+          onDiscard={() => onDiscardCard(message.id, index)}
+        />
+      ))}
+    </Stack>
   );
 }
 
@@ -116,17 +195,57 @@ export function ChatPanel({
   const chapterContent = useEditorStore((state) => state.content);
   const selection = useEditorStore((state) => state.selection);
   const onInsert = useEditorStore((state) => state.insertText);
-  const { messages, isStreaming, send, stop, insert, discard } = useChat({
+  const replaceText = useEditorStore((state) => state.replaceText);
+  const {
+    messages,
+    isStreaming,
+    send,
+    stop,
+    confirmCard,
+    discardCard,
+    startNewConversation,
+  } = useChat({
     book,
     chapter,
     chapterContent,
     selection,
     onInsert,
+    replaceText,
   });
   const [input, setInput] = useState('');
-  const [mode, setMode] = useState<GenerationAction>('chat');
+  const [mode, setMode] = useState<ComposerMode>('discuss');
+  // 提案「去查看」：跳回工作台，右侧副栏自动展开并切到「设定」。
+  const navigate = useNavigate();
+  const viewProposals = () => {
+    const ui = useUiStore.getState();
+    ui.setSideTab('codex');
+    ui.openList();
+    navigate('/workbench');
+  };
+  // 待确认提案数实时来自设定集 store：有提案就在 composer 上方挂常驻 Banner。
+  // 订阅引用稳定的 proposals 数组、过滤放渲染里——selector 里 filter 每次返回
+  // 新数组，会让 useSyncExternalStore 判定快照永远在变，触发无限重渲染。
+  const proposals = useCodexStore((state) => state.proposals);
+  const pendingProposalCount = proposals.filter(
+    (proposal) => proposal.status === 'pending',
+  ).length;
+  // 外部滚动容器：让 ChatLayout 切到 fixed-dock 模式，dock 悬浮在栏底而非贴在
+  // 滚动容器边缘，composer 的阴影才能溢出栏边铺到底板（包含块由 .chat-side 的
+  // transform 提供，见 app.css）。
+  const listScrollRef = useRef<HTMLDivElement>(null);
   const [models, setModels] = useState<Model[]>([]);
   const [modelId, setModelId] = useState<string | null>(null);
+  // 回复后自动提取兜底：默认开，写 localStorage，与 useChat 的读取保持一致。
+  const [autoExtract, setAutoExtract] = useState(() => autoExtractEnabled());
+  const toggleAutoExtract = () => {
+    const next = !autoExtract;
+    setAutoExtract(next);
+    try {
+      localStorage.setItem(AUTO_EXTRACT_KEY, next ? 'on' : 'off');
+    } catch {
+      // 存储失败不阻断交互
+    }
+  };
 
   // 供应商与模型列表来自设置页的配置；面板常驻挂载，靠回到工作台时重拉来跟上配置变化。
   const location = useLocation();
@@ -164,33 +283,102 @@ export function ChatPanel({
   );
 
   return (
-    <ChatLayout
-      density="compact"
-      composer={
-        <ChatComposer
-          density="compact"
-          style={COMPOSER_RADIUS}
-          input={<ChatComposerInput style={{ minHeight: INPUT_MIN_HEIGHT }} />}
-          value={input}
-          onChange={setInput}
-          placeholder={chapter ? '问点什么，或直接说你想怎么写…' : '先新建一章'}
-          isDisabled={!chapter}
-          isStopShown={isStreaming}
-          onStop={stop}
-          onSubmit={(value) => {
-            const prompt = value.trim();
-            if (!prompt && mode === 'chat') return;
-            setInput('');
-            void send(mode, prompt, modelId);
-          }}
-          footerActions={
-            <Stack direction="horizontal" gap={1.5} vAlign="center">
+    <div ref={listScrollRef} className="chat-scroll">
+      <ChatLayout
+        density="compact"
+        scrollRef={listScrollRef}
+        composer={
+          <Stack direction="vertical">
+            {/* 待确认提案常驻入口：浮在 composer 上方，确认完自动消失。 */}
+            {pendingProposalCount > 0 ? (
+              <Stack paddingInline={2} paddingBlockEnd={1}>
+                <Banner
+                  status="info"
+                  collapsible={false}
+                  title={`有 ${pendingProposalCount} 条设定提案待确认`}
+                  endContent={
+                    <Button
+                      label="去查看"
+                      size="sm"
+                      variant="primary"
+                      onClick={viewProposals}
+                    />
+                  }
+                />
+              </Stack>
+            ) : null}
+            <ChatComposer
+            density="compact"
+            style={COMPOSER_RADIUS}
+            input={<ChatComposerInput style={{ minHeight: INPUT_MIN_HEIGHT }} />}
+            value={input}
+            onChange={setInput}
+            placeholder={
+              !chapter
+                ? '先新建一章'
+                : mode === 'write'
+                  ? selection.trim()
+                    ? '要怎么改选中片段？可留空直接润色…'
+                    : '要接着写成什么样？可留空直接续写…'
+                  : '问点什么，或直接说你想怎么写…'
+            }
+            isDisabled={!chapter}
+            isStopShown={isStreaming}
+            onStop={stop}
+            onSubmit={(value) => {
+              const prompt = value.trim();
+              if (!prompt && mode === 'discuss') return;
+              setInput('');
+              // 码字的路由：有选区改选中片段，无选区从正文末尾续写。
+              const action: GenerationAction =
+                mode === 'discuss' ? 'chat' : selection.trim() ? 'polish' : 'continue';
+              void send(action, prompt, modelId);
+            }}
+            /* 快捷方式（搭设/审核/新会话）放输入框上方一行的左上角，outline 描边、最小尺寸；
+               模式选择在同一行的右上角；模型选择留在左下角。 */
+            headerActions={
+              <>
+                <Button
+                  label="搭设"
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={!input.trim()}
+                  tooltip="把输入框里的世界观描述拆成设定提案"
+                  onClick={() => {
+                    const prompt = input.trim();
+                    if (!prompt) return;
+                    setInput('');
+                    void send('setup', prompt, modelId);
+                  }}
+                />
+                <Button
+                  label="审核"
+                  size="sm"
+                  variant="ghost"
+                  tooltip="检查本章与设定集的一致性"
+                  onClick={() => {
+                    const prompt = input.trim();
+                    setInput('');
+                    void send('consistency', prompt, modelId);
+                  }}
+                />
+                <Button
+                  label="新会话"
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={!chapter || isStreaming}
+                  tooltip="归档当前对话并清空上下文，开始新一轮"
+                  onClick={startNewConversation}
+                />
+              </>
+            }
+            headerContext={
               <SegmentedControl
                 size="sm"
                 value={mode}
-                onChange={(value) => setMode(value as GenerationAction)}
+                onChange={(value) => setMode(value as ComposerMode)}
                 label="对话模式">
-                {MODES.map((item) => (
+                {COMPOSER_MODES.map((item) => (
                   <SegmentedControlItem
                     key={item.value}
                     value={item.value}
@@ -198,63 +386,81 @@ export function ChatPanel({
                   />
                 ))}
               </SegmentedControl>
-              {models.length > 0 ? (
-                <DropdownMenu
-                  button={{
-                    label: activeModel?.displayName ?? '默认模型',
-                    variant: 'ghost',
-                    size: 'sm',
-                    icon: <Icon icon={CpuChipIcon} size="sm" />,
-                    children: activeModel?.displayName ?? '默认模型',
-                  }}
-                  menuWidth={220}
-                  items={models.map((model) => ({
-                    label: model.displayName,
-                    onClick: () => setModelId(model.id),
-                  }))}
+            }
+            footerActions={
+              <>
+                <Button
+                  label="自动提取设定"
+                  isIconOnly
+                  size="sm"
+                  variant={autoExtract ? 'primary' : 'ghost'}
+                  tooltip={
+                    autoExtract
+                      ? '回复后自动提取设定：已开启'
+                      : '回复后自动提取设定：已关闭'
+                  }
+                  icon={<Icon icon={SparklesIcon} size="sm" color="inherit" />}
+                  onClick={toggleAutoExtract}
                 />
-              ) : null}
-            </Stack>
-          }
-        />
-      }>
-      <ChatMessageList
-        density="compact"
-        isStreaming={isStreaming}
-        emptyState={emptyState}>
-        {messages.map((message) =>
-          message.role === 'user' ? (
-            <ChatMessage key={message.id} sender="user">
-              <ChatMessageBubble>{message.content}</ChatMessageBubble>
-            </ChatMessage>
-          ) : (
-            <ChatMessage
-              key={message.id}
-              sender="assistant"
-              name={
-                message.action && message.action !== 'chat'
-                  ? ACTION_LABEL[message.action]
-                  : 'Agent'
-              }
-              metadata={
-                message.model ? (
-                  <Text type="supporting" color="secondary">
-                    {message.model}
-                    {message.completionTokens
-                      ? ` · ${message.completionTokens} tokens`
-                      : ''}
-                  </Text>
-                ) : undefined
-              }>
-              <AssistantBody
-                message={message}
-                onInsert={() => insert(message.id)}
-                onDiscard={() => discard(message.id)}
-              />
-            </ChatMessage>
-          ),
-        )}
-      </ChatMessageList>
-    </ChatLayout>
+                {models.length > 0 ? (
+                  <DropdownMenu
+                    button={{
+                      label: activeModel?.displayName ?? '默认模型',
+                      variant: 'ghost',
+                      size: 'sm',
+                      icon: <Icon icon={CpuChipIcon} size="sm" />,
+                      children: activeModel?.displayName ?? '默认模型',
+                    }}
+                    menuWidth={220}
+                    items={models.map((model) => ({
+                      label: model.displayName,
+                      onClick: () => setModelId(model.id),
+                    }))}
+                  />
+                ) : null}
+              </>
+            }
+          />
+          </Stack>
+        }>
+        <ChatMessageList
+          density="compact"
+          isStreaming={isStreaming}
+          emptyState={emptyState}>
+          {messages.map((message) =>
+            message.role === 'user' ? (
+              <ChatMessage key={message.id} sender="user">
+                <ChatMessageBubble>{message.content}</ChatMessageBubble>
+              </ChatMessage>
+            ) : (
+              <ChatMessage
+                key={message.id}
+                sender="assistant"
+                name={
+                  message.action && message.action !== 'chat'
+                    ? ACTION_LABEL[message.action]
+                    : 'Agent'
+                }
+                metadata={
+                  message.model ? (
+                    <Text type="supporting" color="secondary">
+                      {message.model}
+                      {message.completionTokens
+                        ? ` · ${message.completionTokens} tokens`
+                        : ''}
+                    </Text>
+                  ) : undefined
+                }>
+                <AssistantBody
+                  message={message}
+                  onConfirmCard={confirmCard}
+                  onDiscardCard={discardCard}
+                />
+              </ChatMessage>
+            ),
+          )}
+        </ChatMessageList>
+      </ChatLayout>
+    </div>
   );
 }

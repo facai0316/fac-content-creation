@@ -1,0 +1,1265 @@
+//! codex 用例：CRUD、注入装配、提案物化、AI 提取与 Agent 工具。
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use crate::agent::AgentTool;
+use crate::commands::AppContext;
+use crate::llm::ModelGateway;
+use crate::shared::dto::*;
+use crate::shared::error::{AppError, AppResult};
+use crate::shared::now_iso;
+use crate::store::{codex, usage, Store};
+
+/// 注入块总预算：超过即停止追加行，保证不挤占正文上下文。
+pub const CODEX_BLOCK_MAX_CHARS: usize = 1_600;
+/// 单条摘要/条目在注入块里的截断长度。
+const LINE_CLIP: usize = 100;
+/// 单次提取的提案上限，防止候选队列被一次性灌满。
+const EXTRACT_MAX_PROPOSALS: usize = 10;
+
+const CATEGORY_LABELS: &[(&str, &str)] = &[
+    ("character", "角色"),
+    ("faction", "势力"),
+    ("location", "地点"),
+    ("item", "物品"),
+    ("creature", "生灵"),
+    ("concept", "概念"),
+];
+
+fn label_of<'a>(table: &[(&'a str, &'a str)], key: &'a str) -> &'a str {
+    table
+        .iter()
+        .find(|(value, _)| *value == key)
+        .map(|(_, label)| *label)
+        .unwrap_or(key)
+}
+
+fn validate_enum(value: &str, allowed: &[&str], label: &str) -> AppResult<()> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(AppError::Validation(format!(
+            "未知{label}：{value}（可选：{}）",
+            allowed.join("/")
+        )))
+    }
+}
+
+fn normalize_aliases(aliases: &[String]) -> Vec<String> {
+    let mut seen = Vec::new();
+    for alias in aliases {
+        let trimmed = alias.trim().to_string();
+        if !trimmed.is_empty() && !seen.iter().any(|item| item == &trimmed) {
+            seen.push(trimmed);
+        }
+    }
+    seen
+}
+
+fn parse_aliases(raw: &str) -> Vec<String> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+fn clip(text: &str, max_chars: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    text.chars().take(max_chars).collect()
+}
+
+// ---------- DTO 映射 ----------
+
+fn to_entity_dto(record: &codex::EntityRecord) -> CodexEntityDto {
+    CodexEntityDto {
+        id: record.id.clone(),
+        book_id: record.book_id.clone(),
+        category: record.category.clone(),
+        name: record.name.clone(),
+        aliases: parse_aliases(&record.aliases),
+        summary: record.summary.clone(),
+        status: record.status.clone(),
+        is_pinned: record.is_pinned,
+        source: record.source.clone(),
+        created_at: record.created_at.clone(),
+        updated_at: record.updated_at.clone(),
+    }
+}
+
+fn to_entry_dto(record: codex::EntryRecord) -> CodexEntryDto {
+    CodexEntryDto {
+        id: record.id,
+        book_id: record.book_id,
+        entity_id: record.entity_id,
+        kind: record.kind,
+        title: record.title,
+        content: record.content,
+        is_pinned: record.is_pinned,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+    }
+}
+
+/// 关系 DTO 需要实体名，统一在这里解析（量级小，直接两次查询换名）。
+fn to_relation_dto(
+    conn: &rusqlite::Connection,
+    record: codex::RelationRecord,
+) -> AppResult<CodexRelationDto> {
+    let name_of = |id: &str| -> AppResult<String> {
+        Ok(codex::find_entity(conn, id)?
+            .map(|entity| entity.name)
+            .unwrap_or_else(|| id.to_string()))
+    };
+    Ok(CodexRelationDto {
+        from_name: name_of(&record.from_id)?,
+        to_name: name_of(&record.to_id)?,
+        id: record.id,
+        book_id: record.book_id,
+        from_id: record.from_id,
+        to_id: record.to_id,
+        relation: record.relation,
+        kind: record.kind,
+        note: record.note,
+        from_chapter: record.from_chapter,
+        to_chapter: record.to_chapter,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+    })
+}
+
+fn to_event_dto(
+    conn: &rusqlite::Connection,
+    record: codex::EventRecord,
+) -> AppResult<CodexEventDto> {
+    let entity_name = codex::find_entity(conn, &record.entity_id)?
+        .map(|entity| entity.name)
+        .unwrap_or_else(|| record.entity_id.clone());
+    Ok(CodexEventDto {
+        entity_name,
+        id: record.id,
+        book_id: record.book_id,
+        entity_id: record.entity_id,
+        kind: record.kind,
+        title: record.title,
+        detail: record.detail,
+        chapter_index: record.chapter_index,
+        story_time: record.story_time,
+        importance: record.importance,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+    })
+}
+
+fn to_proposal_dto(record: codex::ProposalRecord) -> AppResult<CodexProposalDto> {
+    let payload: CodexProposalPayload = serde_json::from_str(&record.payload)
+        .map_err(|error| AppError::Internal(format!("提案载荷解析失败：{error}")))?;
+    Ok(CodexProposalDto {
+        id: record.id,
+        book_id: record.book_id,
+        payload,
+        evidence: record.evidence,
+        duplicate_of: record.duplicate_of,
+        status: record.status,
+        source: record.source,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+    })
+}
+
+// ---------- 实体整包 ----------
+
+/// 实体整包：条目全量 + 第 N 章时点有效关系 + 截至 N 章的最近 3 条历程。
+fn build_bundle(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+    entity: &codex::EntityRecord,
+    chapter: i64,
+) -> AppResult<CodexBundle> {
+    let entries = codex::list_entries(conn, book_id)?
+        .into_iter()
+        .filter(|record| record.entity_id.as_deref() == Some(entity.id.as_str()))
+        .map(to_entry_dto)
+        .collect();
+    let relations = codex::list_valid_relations(conn, book_id, chapter)?
+        .into_iter()
+        .filter(|record| record.from_id == entity.id || record.to_id == entity.id)
+        .map(|record| to_relation_dto(conn, record))
+        .collect::<AppResult<Vec<_>>>()?;
+    let mut events = codex::list_events(conn, book_id)?
+        .into_iter()
+        .filter(|record| {
+            record.entity_id == entity.id
+                && record.chapter_index.map(|index| index <= chapter).unwrap_or(true)
+        })
+        .collect::<Vec<_>>();
+    events.reverse();
+    events.truncate(3);
+    let events = events
+        .into_iter()
+        .map(|record| to_event_dto(conn, record))
+        .collect::<AppResult<Vec<_>>>()?;
+    Ok(CodexBundle {
+        entity: to_entity_dto(entity),
+        entries,
+        relations,
+        events,
+    })
+}
+
+/// 命中判断：实体名或任一别名出现在召回文本里（大小写不敏感）。
+fn matches_tail(entity: &codex::EntityRecord, tail_lower: &str) -> bool {
+    let mut candidates = vec![entity.name.to_lowercase()];
+    candidates.extend(parse_aliases(&entity.aliases).into_iter().map(|a| a.to_lowercase()));
+    candidates
+        .into_iter()
+        .filter(|candidate| !candidate.is_empty())
+        .any(|candidate| tail_lower.contains(&candidate))
+}
+
+impl AppContext {
+    // ---------- 注入装配 ----------
+
+    /// 常驻层 + 召回层装配。返回整包列表（给右栏预览）与最终文本块。
+    pub fn build_codex_block(
+        &self,
+        book_id: &str,
+        chapter_index: i64,
+        tail_text: &str,
+    ) -> AppResult<(Vec<CodexBundle>, String)> {
+        let tail_lower = tail_text.to_lowercase();
+        self.store.with_conn(|conn| {
+            let entities = codex::list_entities(conn, book_id)?;
+            let entries = codex::list_entries(conn, book_id)?;
+
+            let mut bundles = Vec::new();
+            for entity in &entities {
+                let hit = entity.is_pinned || matches_tail(entity, &tail_lower);
+                if hit {
+                    bundles.push(build_bundle(conn, book_id, entity, chapter_index)?);
+                }
+            }
+
+            // 常驻的全书级条目排在最前（规则/文风），常驻实体紧随，召回实体殿后。
+            let mut lines: Vec<String> = entries
+                .iter()
+                .filter(|record| record.entity_id.is_none() && record.is_pinned)
+                .map(|record| format!("· 【全书】{}：{}", record.title, clip(&record.content, LINE_CLIP)))
+                .collect();
+
+            let mut ordered: Vec<&CodexBundle> = bundles.iter().collect();
+            // 常驻实体排前面，召回实体殿后（稳定排序保持组内顺序）。
+            ordered.sort_by_key(|bundle| !bundle.entity.is_pinned);
+            for bundle in ordered {
+                let entity = &bundle.entity;
+                let mut header = format!(
+                    "· {}（{}）",
+                    entity.name,
+                    label_of(CATEGORY_LABELS, &entity.category)
+                );
+                if !entity.aliases.is_empty() {
+                    header.push_str(&format!("，别名：{}", entity.aliases.join("/")));
+                }
+                if entity.is_pinned {
+                    header.push_str("【常驻】");
+                }
+                let summary = if entity.summary.trim().is_empty() {
+                    bundle
+                        .entries
+                        .iter()
+                        .find(|entry| entry.is_pinned)
+                        .map(|entry| entry.content.clone())
+                        .unwrap_or_default()
+                } else {
+                    entity.summary.clone()
+                };
+                header.push_str(&format!("：{}", clip(&summary, LINE_CLIP)));
+                lines.push(header);
+
+                if !bundle.relations.is_empty() {
+                    let other_of = |relation: &CodexRelationDto, entity_id: &str| {
+                        if relation.from_id == entity_id {
+                            format!("{}={}", relation.to_name, relation.relation)
+                        } else {
+                            format!("{}={}", relation.from_name, relation.relation)
+                        }
+                    };
+                    let text = bundle
+                        .relations
+                        .iter()
+                        .map(|relation| other_of(relation, &entity.id))
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    lines.push(format!("  关系：{text}"));
+                }
+                if !bundle.events.is_empty() {
+                    let text = bundle
+                        .events
+                        .iter()
+                        .map(|event| match event.chapter_index {
+                            Some(chapter) => format!("第{chapter}章 {}", event.title),
+                            None => format!("{}（前史）", event.title),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    lines.push(format!("  近事：{text}"));
+                }
+            }
+
+            // 总预算：按行追加，超限即止。
+            let mut block = String::new();
+            for line in lines {
+                if block.chars().count() + line.chars().count() + 1 > CODEX_BLOCK_MAX_CHARS {
+                    break;
+                }
+                if !block.is_empty() {
+                    block.push('\n');
+                }
+                block.push_str(&line);
+            }
+            Ok((bundles, block))
+        })
+    }
+
+    /// 右栏注入预览：复用装配逻辑，tail 由前端传入（章节标题 + 正文尾部）。
+    pub fn codex_preview(
+        &self,
+        book_id: &str,
+        chapter_id: &str,
+        tail_text: &str,
+    ) -> AppResult<CodexPreviewDto> {
+        let chapter_index = self.store.with_conn(|conn| {
+            crate::store::chapter::find(conn, chapter_id)?
+                .map(|chapter| chapter.order_index + 1)
+                .ok_or_else(|| AppError::NotFound(format!("章节 {chapter_id}")))
+        })?;
+        let (bundles, block) = self.build_codex_block(book_id, chapter_index, tail_text)?;
+        Ok(CodexPreviewDto { bundles, block })
+    }
+
+    // ---------- 实体 / 条目 / 关系 / 历程 CRUD ----------
+
+    pub fn codex_entities(&self, book_id: &str) -> AppResult<Vec<CodexEntityDto>> {
+        Ok(self
+            .store
+            .with_conn(|conn| codex::list_entities(conn, book_id))?
+            .iter()
+            .map(to_entity_dto)
+            .collect())
+    }
+
+    pub fn save_codex_entity(&self, book_id: &str, input: CodexEntityInput) -> AppResult<CodexEntityDto> {
+        validate_enum(&input.category, ENTITY_CATEGORIES, "实体类别")?;
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err(AppError::Validation("实体名称不能为空".to_string()));
+        }
+        let status = input.status.unwrap_or_else(|| "active".to_string());
+        validate_enum(&status, ENTITY_STATUSES, "实体状态")?;
+        let aliases = normalize_aliases(&input.aliases);
+        let summary = input.summary.unwrap_or_default().trim().to_string();
+
+        let now = now_iso();
+        let record = match &input.id {
+            Some(id) => {
+                let mut record = self
+                    .store
+                    .with_conn(|conn| codex::find_entity(conn, id))?
+                    .ok_or_else(|| AppError::NotFound(format!("实体 {id}")))?;
+                record.category = input.category;
+                record.name = name;
+                record.aliases = serde_json::to_string(&aliases).unwrap_or_default();
+                record.summary = summary;
+                record.status = status;
+                record.is_pinned = input.is_pinned;
+                record.updated_at = now;
+                self.store.with_conn(|conn| codex::update_entity(conn, &record))?;
+                record
+            }
+            None => {
+                let record = codex::EntityRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    book_id: book_id.to_string(),
+                    category: input.category,
+                    name,
+                    aliases: serde_json::to_string(&aliases).unwrap_or_default(),
+                    summary,
+                    status,
+                    is_pinned: input.is_pinned,
+                    source: "manual".to_string(),
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                self.store.with_conn(|conn| codex::insert_entity(conn, &record))?;
+                record
+            }
+        };
+        Ok(to_entity_dto(&record))
+    }
+
+    pub fn delete_codex_entity(&self, id: &str) -> AppResult<()> {
+        let affected = self.store.with_conn(|conn| codex::delete_entity(conn, id))?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("实体 {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn codex_entries(&self, book_id: &str) -> AppResult<Vec<CodexEntryDto>> {
+        Ok(self
+            .store
+            .with_conn(|conn| codex::list_entries(conn, book_id))?
+            .into_iter()
+            .map(to_entry_dto)
+            .collect())
+    }
+
+    pub fn save_codex_entry(&self, book_id: &str, input: CodexEntryInput) -> AppResult<CodexEntryDto> {
+        validate_enum(&input.kind, ENTRY_KINDS, "条目类型")?;
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err(AppError::Validation("条目标题不能为空".to_string()));
+        }
+        if let Some(entity_id) = input.entity_id.as_deref() {
+            let entity = self
+                .store
+                .with_conn(|conn| codex::find_entity(conn, entity_id))?
+                .ok_or_else(|| AppError::NotFound(format!("实体 {entity_id}")))?;
+            if entity.book_id != book_id {
+                return Err(AppError::Validation("实体不属于这本书".to_string()));
+            }
+        }
+        let content = input.content.unwrap_or_default();
+
+        let now = now_iso();
+        let record = match &input.id {
+            Some(id) => {
+                let mut record = self
+                    .store
+                    .with_conn(|conn| codex::find_entry(conn, id))?
+                    .ok_or_else(|| AppError::NotFound(format!("条目 {id}")))?;
+                record.entity_id = input.entity_id;
+                record.kind = input.kind;
+                record.title = title;
+                record.content = content;
+                record.is_pinned = input.is_pinned;
+                record.updated_at = now;
+                self.store.with_conn(|conn| codex::update_entry(conn, &record))?;
+                record
+            }
+            None => {
+                let record = codex::EntryRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    book_id: book_id.to_string(),
+                    entity_id: input.entity_id,
+                    kind: input.kind,
+                    title,
+                    content,
+                    is_pinned: input.is_pinned,
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                self.store.with_conn(|conn| codex::insert_entry(conn, &record))?;
+                record
+            }
+        };
+        Ok(to_entry_dto(record))
+    }
+
+    pub fn delete_codex_entry(&self, id: &str) -> AppResult<()> {
+        let affected = self.store.with_conn(|conn| codex::delete_entry(conn, id))?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("条目 {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn codex_relations(&self, book_id: &str) -> AppResult<Vec<CodexRelationDto>> {
+        self.store.with_conn(|conn| {
+            codex::list_relations(conn, book_id)?
+                .into_iter()
+                .map(|record| to_relation_dto(conn, record))
+                .collect()
+        })
+    }
+
+    pub fn save_codex_relation(
+        &self,
+        book_id: &str,
+        input: CodexRelationInput,
+    ) -> AppResult<CodexRelationDto> {
+        validate_enum(&input.kind, RELATION_KINDS, "关系类型")?;
+        let relation = input.relation.trim().to_string();
+        if relation.is_empty() {
+            return Err(AppError::Validation("关系名不能为空".to_string()));
+        }
+        if input.from_id == input.to_id {
+            return Err(AppError::Validation("关系的两端不能是同一实体".to_string()));
+        }
+        let (from_record, to_record) = self.store.with_conn(|conn| {
+            let from = codex::find_entity(conn, &input.from_id)?
+                .ok_or_else(|| AppError::NotFound(format!("实体 {}", input.from_id)))?;
+            let to = codex::find_entity(conn, &input.to_id)?
+                .ok_or_else(|| AppError::NotFound(format!("实体 {}", input.to_id)))?;
+            Ok((from, to))
+        })?;
+        if from_record.book_id != book_id || to_record.book_id != book_id {
+            return Err(AppError::Validation("关系两端必须属于同一本书".to_string()));
+        }
+
+        let now = now_iso();
+        let record = match &input.id {
+            Some(id) => {
+                let mut record = self
+                    .store
+                    .with_conn(|conn| codex::find_relation(conn, id))?
+                    .ok_or_else(|| AppError::NotFound(format!("关系 {id}")))?;
+                record.from_id = input.from_id;
+                record.to_id = input.to_id;
+                record.relation = relation;
+                record.kind = input.kind;
+                record.note = input.note.unwrap_or_default();
+                record.from_chapter = input.from_chapter.unwrap_or(record.from_chapter);
+                record.updated_at = now;
+                self.store.with_conn(|conn| codex::update_relation(conn, &record))?;
+                record
+            }
+            None => {
+                let record = codex::RelationRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    book_id: book_id.to_string(),
+                    from_id: input.from_id,
+                    to_id: input.to_id,
+                    relation,
+                    kind: input.kind,
+                    note: input.note.unwrap_or_default(),
+                    from_chapter: input.from_chapter.unwrap_or(0),
+                    to_chapter: None,
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                self.store.with_conn(|conn| codex::insert_relation(conn, &record))?;
+                record
+            }
+        };
+        self.store.with_conn(|conn| to_relation_dto(conn, record))
+    }
+
+    pub fn delete_codex_relation(&self, id: &str) -> AppResult<()> {
+        let affected = self.store.with_conn(|conn| codex::delete_relation(conn, id))?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("关系 {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn codex_events(&self, book_id: &str) -> AppResult<Vec<CodexEventDto>> {
+        self.store.with_conn(|conn| {
+            codex::list_events(conn, book_id)?
+                .into_iter()
+                .map(|record| to_event_dto(conn, record))
+                .collect()
+        })
+    }
+
+    pub fn save_codex_event(&self, book_id: &str, input: CodexEventInput) -> AppResult<CodexEventDto> {
+        validate_enum(&input.kind, EVENT_KINDS, "事件类型")?;
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err(AppError::Validation("事件标题不能为空".to_string()));
+        }
+        let entity = self
+            .store
+            .with_conn(|conn| codex::find_entity(conn, &input.entity_id))?
+            .ok_or_else(|| AppError::NotFound(format!("实体 {}", input.entity_id)))?;
+        if entity.book_id != book_id {
+            return Err(AppError::Validation("实体不属于这本书".to_string()));
+        }
+
+        let now = now_iso();
+        let record = match &input.id {
+            Some(id) => {
+                let mut record = self
+                    .store
+                    .with_conn(|conn| codex::list_events(conn, book_id))?
+                    .into_iter()
+                    .find(|record| record.id == *id)
+                    .ok_or_else(|| AppError::NotFound(format!("事件 {id}")))?;
+                record.entity_id = input.entity_id;
+                record.kind = input.kind;
+                record.title = title;
+                record.detail = input.detail.unwrap_or_default();
+                record.chapter_index = input.chapter_index;
+                record.story_time = input.story_time.unwrap_or_default();
+                record.importance = input.importance.unwrap_or(record.importance);
+                record.updated_at = now;
+                self.store.with_conn(|conn| codex::update_event(conn, &record))?;
+                record
+            }
+            None => {
+                let record = codex::EventRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    book_id: book_id.to_string(),
+                    entity_id: input.entity_id,
+                    kind: input.kind,
+                    title,
+                    detail: input.detail.unwrap_or_default(),
+                    chapter_index: input.chapter_index,
+                    story_time: input.story_time.unwrap_or_default(),
+                    importance: input.importance.unwrap_or(0),
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                self.store.with_conn(|conn| codex::insert_event(conn, &record))?;
+                record
+            }
+        };
+        self.store.with_conn(|conn| to_event_dto(conn, record))
+    }
+
+    pub fn delete_codex_event(&self, id: &str) -> AppResult<()> {
+        let affected = self
+            .store
+            .with_conn(|conn| codex::delete_event(conn, id))?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("事件 {id}")));
+        }
+        Ok(())
+    }
+
+    // ---------- 提案 ----------
+
+    pub fn codex_proposals(&self, book_id: &str) -> AppResult<Vec<CodexProposalDto>> {
+        self.store
+            .with_conn(|conn| codex::list_proposals(conn, book_id, true))?
+            .into_iter()
+            .map(to_proposal_dto)
+            .collect()
+    }
+
+    /// 新提案入库：实体类提案做别名去重（命中记 duplicate_of），其余直接入队。
+    fn insert_proposal(
+        &self,
+        book_id: &str,
+        payload: &CodexProposalPayload,
+        evidence: &str,
+        source: &str,
+    ) -> AppResult<CodexProposalDto> {
+        let record = self.store.with_conn(|conn| {
+            insert_proposal_record(conn, book_id, payload, evidence, source)
+        })?;
+        to_proposal_dto(record)
+    }
+
+    /// 确认 / 丢弃提案。确认时按类型物化进正式表（patch 允许确认前改字段）。
+    pub fn decide_codex_proposal(
+        &self,
+        book_id: &str,
+        proposal_id: &str,
+        decision: CodexProposalDecision,
+    ) -> AppResult<()> {
+        let record = self
+            .store
+            .with_conn(|conn| codex::find_proposal(conn, proposal_id))?
+            .ok_or_else(|| AppError::NotFound(format!("提案 {proposal_id}")))?;
+        if record.book_id != book_id {
+            return Err(AppError::Validation("提案不属于这本书".to_string()));
+        }
+        if record.status != "pending" {
+            return Err(AppError::Validation("提案已处理过，请刷新列表".to_string()));
+        }
+
+        if !decision.confirmed {
+            let now = now_iso();
+            self.store
+                .with_conn(|conn| codex::set_proposal_status(conn, proposal_id, "discarded", &now))?;
+            return Ok(());
+        }
+
+        let payload = match decision.patch {
+            Some(patch) => patch,
+            None => serde_json::from_str(&record.payload)
+                .map_err(|error| AppError::Internal(format!("提案载荷解析失败：{error}")))?,
+        };
+        let source = record.source.clone();
+        let now = now_iso();
+        self.store.with_conn(|conn| {
+            materialize(conn, book_id, &payload, &source, &now)
+        })?;
+        self.store
+            .with_conn(|conn| codex::set_proposal_status(conn, proposal_id, "confirmed", &now_iso()))?;
+        Ok(())
+    }
+
+    // ---------- AI 提取 ----------
+
+    /// direct 非流式调用：从正文提取设定提案，全部进候选队列等确认。
+    pub fn extract_codex(
+        &self,
+        book_id: &str,
+        chapter_id: &str,
+        chapter_content: &str,
+        model_id: Option<&str>,
+    ) -> AppResult<Vec<CodexProposalDto>> {
+        let (book_record, chapter_record) = self.store.with_conn(|conn| {
+            let book = crate::store::book::find(conn, book_id)?
+                .map(|row| row.book)
+                .ok_or_else(|| AppError::NotFound(format!("书籍 {book_id}")))?;
+            let chapter = crate::store::chapter::find(conn, chapter_id)?
+                .ok_or_else(|| AppError::NotFound(format!("章节 {chapter_id}")))?;
+            if chapter.book_id != book_id {
+                return Err(AppError::Validation("章节不属于这本书".to_string()));
+            }
+            Ok((book, chapter))
+        })?;
+        let (provider_record, model_record) = self.resolve_model(model_id, None)?;
+        let gateway = self.gateway_for(&provider_record)?;
+
+        let chapter_number = chapter_record.order_index + 1;
+        let content = if chapter_content.trim().is_empty() {
+            chapter_record.content.as_str()
+        } else {
+            chapter_content
+        };
+        if content.trim().is_empty() {
+            return Err(AppError::Validation("本章还没有正文，无法提取设定".to_string()));
+        }
+
+        let prompt = format!(
+            "【作品】《{title}》\n【当前章节】第 {number} 章 {chapter}\n【正文】\n{content}\n\n{task}",
+            title = book_record.title,
+            number = chapter_number,
+            chapter = chapter_record.title,
+            content = crate::agent::tail_slice(content, 4000),
+            task = EXTRACT_TASK,
+        );
+
+        let prompt_tokens = crate::llm::estimate_tokens(&prompt) as i64;
+        let started = std::time::Instant::now();
+        let response = gateway.chat(crate::llm::ChatRequest {
+            model: model_record.name.clone(),
+            temperature: model_record.temperature,
+            messages: vec![
+                crate::llm::ChatMessage::system(EXTRACT_SYSTEM.to_string()),
+                crate::llm::ChatMessage::user(prompt),
+            ],
+            tools: Vec::new(),
+        })?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let _ = elapsed_ms;
+
+        // 用量：提取也是一次真实调用，落一条 extract 记录。
+        let completion_tokens = crate::llm::estimate_tokens(&response.content) as i64;
+        let usage_record = usage::UsageRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            provider_id: Some(provider_record.id.clone()),
+            model_id: Some(model_record.id.clone()),
+            model_name: model_record.name.clone(),
+            book_id: Some(book_id.to_string()),
+            chapter_id: Some(chapter_id.to_string()),
+            action: "extract".to_string(),
+            status: "ok".to_string(),
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+            created_at: now_iso(),
+        };
+        self.store.with_conn(|conn| usage::insert(conn, &usage_record))?;
+
+        let proposals = parse_extract_output(&response.content, EXTRACT_MAX_PROPOSALS);
+        let mut inserted = Vec::new();
+        for (payload, evidence) in proposals {
+            inserted.push(self.insert_proposal(book_id, &payload, &evidence, "extract")?);
+        }
+        Ok(inserted)
+    }
+}
+
+const EXTRACT_SYSTEM: &str = "你是小说设定集助理，负责从正文里提取设定变更。只输出一个 JSON 数组，\
+不要输出数组之外的任何文字。每个元素是一个提案对象，必须带 evidence 字段（原文依据，不超过 60 字）。\
+实体引用一律用名字。category 可选：character/faction/location/item/creature/concept；\
+entry 的 kind 可选：profile/rule/style/note；relation 的 kind 可选：kinship/belonging/alliance/hostile/social；\
+event 的 kind 可选：found/fall/death/join/leave/breakthrough/custom。\
+若正文没有值得记录的设定信息，输出 []。";
+
+const EXTRACT_TASK: &str = "请从正文提取值得进入设定集的变更，输出 JSON 数组。提案格式：
+{\"type\":\"entity\",\"category\":\"character\",\"name\":\"陈默\",\"aliases\":[\"老陈\"],\"summary\":\"一句话简介\",\"evidence\":\"依据\"}
+{\"type\":\"entry\",\"entity_name\":\"陈默\",\"kind\":\"profile\",\"title\":\"外貌\",\"content\":\"描述\",\"evidence\":\"依据\"}
+{\"type\":\"relation\",\"from_name\":\"A\",\"to_name\":\"B\",\"relation\":\"师徒\",\"kind\":\"belonging\",\"from_chapter\":当前章号,\"evidence\":\"依据\"}
+{\"type\":\"event\",\"entity_name\":\"A\",\"kind\":\"death\",\"title\":\"陨落\",\"detail\":\"经过\",\"chapter_index\":当前章号,\"evidence\":\"依据\"}
+注意：新实体先给 entity 提案；只在关系发生变化（如反目、结盟）时给 relation 提案；不要重复提取已知信息。";
+
+/// 宽容解析提取输出：截取首尾方括号内的 JSON 数组，逐条解析，坏条目跳过。
+pub fn parse_extract_output(text: &str, max: usize) -> Vec<(CodexProposalPayload, String)> {
+    let trimmed = text.trim();
+    let (Some(start), Some(end)) = (trimmed.find('['), trimmed.rfind(']')) else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&trimmed[start..=end]) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let evidence = item
+                .get("evidence")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let payload: CodexProposalPayload = serde_json::from_value(item).ok()?;
+            Some((payload, evidence))
+        })
+        .take(max)
+        .collect()
+}
+
+/// 提案入库（含实体类别名去重）：AppContext 与 propose_codex 工具共用。
+fn insert_proposal_record(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+    payload: &CodexProposalPayload,
+    evidence: &str,
+    source: &str,
+) -> AppResult<codex::ProposalRecord> {
+    let duplicate_of = match payload {
+        CodexProposalPayload::Entity { name, aliases, .. } => {
+            let mut hit = None;
+            for candidate in std::iter::once(name).chain(aliases.iter()) {
+                if let Some(entity) = codex::find_entity_by_name(conn, book_id, candidate)? {
+                    hit = Some(entity.id);
+                    break;
+                }
+            }
+            hit
+        }
+        _ => None,
+    };
+    let record = codex::ProposalRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        book_id: book_id.to_string(),
+        payload: serde_json::to_string(payload).unwrap_or_default(),
+        evidence: evidence.trim().to_string(),
+        duplicate_of,
+        status: "pending".to_string(),
+        source: source.to_string(),
+        created_at: now_iso(),
+        updated_at: now_iso(),
+    };
+    codex::insert_proposal(conn, &record)?;
+    Ok(record)
+}
+
+// ---------- 物化 ----------
+
+/// 提案物化：确认时把 payload 写进正式表。关系变更会自动关闭旧的有效关系。
+/// 独立成自由函数以便集成测试直接驱动。
+pub fn materialize(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+    payload: &CodexProposalPayload,
+    source: &str,
+    now: &str,
+) -> AppResult<()> {
+    let row_source = if source == "manual" { "manual" } else { "ai_extract" };
+    match payload {
+        CodexProposalPayload::Entity { category, name, aliases, summary } => {
+            validate_enum(category, ENTITY_CATEGORIES, "实体类别")?;
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err(AppError::Validation("实体名称不能为空".to_string()));
+            }
+            codex::insert_entity(
+                conn,
+                &codex::EntityRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    book_id: book_id.to_string(),
+                    category: category.clone(),
+                    name,
+                    aliases: serde_json::to_string(&normalize_aliases(aliases)).unwrap_or_default(),
+                    summary: summary.trim().to_string(),
+                    status: "active".to_string(),
+                    is_pinned: false,
+                    source: row_source.to_string(),
+                    created_at: now.to_string(),
+                    updated_at: now.to_string(),
+                },
+            )?;
+        }
+        CodexProposalPayload::Entry { entity_name, kind, title, content } => {
+            validate_enum(kind.as_str(), ENTRY_KINDS, "条目类型")?;
+            let entity = codex::find_entity_by_name(conn, book_id, entity_name)?
+                .ok_or_else(|| {
+                    AppError::Validation(format!("实体「{entity_name}」不存在，请先确认对应实体提案"))
+                })?;
+            codex::insert_entry(
+                conn,
+                &codex::EntryRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    book_id: book_id.to_string(),
+                    entity_id: Some(entity.id),
+                    kind: kind.clone(),
+                    title: title.trim().to_string(),
+                    content: content.trim().to_string(),
+                    is_pinned: false,
+                    created_at: now.to_string(),
+                    updated_at: now.to_string(),
+                },
+            )?;
+        }
+        CodexProposalPayload::Relation { from_name, to_name, relation, kind, note, from_chapter } => {
+            validate_enum(kind.as_str(), RELATION_KINDS, "关系类型")?;
+            let from = codex::find_entity_by_name(conn, book_id, from_name)?.ok_or_else(|| {
+                AppError::Validation(format!("实体「{from_name}」不存在，请先确认对应实体提案"))
+            })?;
+            let to = codex::find_entity_by_name(conn, book_id, to_name)?.ok_or_else(|| {
+                AppError::Validation(format!("实体「{to_name}」不存在，请先确认对应实体提案"))
+            })?;
+            if from.id == to.id {
+                return Err(AppError::Validation("关系的两端不能是同一实体".to_string()));
+            }
+            // 关系变更语义：关闭两实体间当前有效的旧关系（含反向），再开新行。
+            for old in codex::list_active_between(conn, book_id, &from.id, &to.id)? {
+                codex::close_relation(conn, &old.id, from_chapter.saturating_sub(1), now)?;
+            }
+            codex::insert_relation(
+                conn,
+                &codex::RelationRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    book_id: book_id.to_string(),
+                    from_id: from.id,
+                    to_id: to.id,
+                    relation: relation.trim().to_string(),
+                    kind: kind.clone(),
+                    note: note.trim().to_string(),
+                    from_chapter: *from_chapter,
+                    to_chapter: None,
+                    created_at: now.to_string(),
+                    updated_at: now.to_string(),
+                },
+            )?;
+        }
+        CodexProposalPayload::Event { entity_name, kind, title, detail, chapter_index, story_time } => {
+            validate_enum(kind.as_str(), EVENT_KINDS, "事件类型")?;
+            let entity = codex::find_entity_by_name(conn, book_id, entity_name)?.ok_or_else(|| {
+                AppError::Validation(format!("实体「{entity_name}」不存在，请先确认对应实体提案"))
+            })?;
+            codex::insert_event(
+                conn,
+                &codex::EventRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    book_id: book_id.to_string(),
+                    entity_id: entity.id.clone(),
+                    kind: kind.clone(),
+                    title: title.trim().to_string(),
+                    detail: detail.trim().to_string(),
+                    chapter_index: *chapter_index,
+                    story_time: story_time.trim().to_string(),
+                    importance: 0,
+                    created_at: now.to_string(),
+                    updated_at: now.to_string(),
+                },
+            )?;
+            // 生命周期联动：death → dead，fall → destroyed。
+            let next_status = match kind.as_str() {
+                "death" => Some("dead"),
+                "fall" => Some("destroyed"),
+                _ => None,
+            };
+            if let Some(status) = next_status {
+                let mut record = entity.clone();
+                record.status = status.to_string();
+                record.updated_at = now.to_string();
+                codex::update_entity(conn, &record)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------- Agent 工具 ----------
+
+/// react 模式的设定集工具集。输入一律是 JSON 对象，book_id 必填。
+pub fn codex_agent_tools(store: Arc<Store>) -> Vec<Box<dyn AgentTool>> {
+    vec![
+        Box::new(SearchCodexTool { store: Arc::clone(&store) }),
+        Box::new(GetEntityTool { store: Arc::clone(&store) }),
+        Box::new(GraphSnapshotTool { store: Arc::clone(&store) }),
+        Box::new(ProposeCodexTool { store }),
+    ]
+}
+
+fn tool_input(input: &str) -> AppResult<Value> {
+    serde_json::from_str::<Value>(input.trim())
+        .map_err(|_| AppError::Validation("工具入参需要是 JSON 对象".to_string()))
+}
+
+fn tool_book(value: &Value) -> AppResult<&str> {
+    value
+        .get("book_id")
+        .and_then(Value::as_str)
+        .filter(|book| !book.trim().is_empty())
+        .ok_or_else(|| AppError::Validation("工具入参缺少 book_id".to_string()))
+}
+
+struct SearchCodexTool {
+    store: Arc<Store>,
+}
+
+impl AgentTool for SearchCodexTool {
+    fn name(&self) -> &str {
+        "search_codex"
+    }
+
+    fn description(&self) -> &str {
+        "按关键词搜索设定集。入参 JSON：{\"book_id\":\"...\",\"query\":\"关键词\"}，返回匹配的实体与条目摘要。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "book_id": {"type": "string", "description": "书 id"},
+                "query": {"type": "string", "description": "搜索关键词"}
+            },
+            "required": ["book_id", "query"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = tool_input(input)?;
+        let book_id = tool_book(&value)?.to_string();
+        let query = value
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| AppError::Validation("缺少 query".to_string()))?
+            .to_lowercase();
+        self.store.with_conn(|conn| {
+            let mut hits = Vec::new();
+            for entity in codex::list_entities(conn, &book_id)? {
+                let haystack = format!(
+                    "{} {} {}",
+                    entity.name.to_lowercase(),
+                    entity.aliases.to_lowercase(),
+                    entity.summary.to_lowercase()
+                );
+                if haystack.contains(&query) {
+                    hits.push(json!({
+                        "source": "entity",
+                        "name": entity.name,
+                        "category": entity.category,
+                        "summary": entity.summary,
+                    }));
+                }
+            }
+            for entry in codex::list_entries(conn, &book_id)? {
+                let haystack = format!("{} {}", entry.title.to_lowercase(), entry.content.to_lowercase());
+                if haystack.contains(&query) {
+                    let entity_name = entry
+                        .entity_id
+                        .as_deref()
+                        .map(|id| codex::find_entity(conn, id).ok().flatten().map(|e| e.name));
+                    hits.push(json!({
+                        "source": "entry",
+                        "entity": entity_name.flatten().unwrap_or_default(),
+                        "title": entry.title,
+                        "content": clip(&entry.content, LINE_CLIP),
+                    }));
+                }
+            }
+            hits.truncate(10);
+            Ok(serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string()))
+        })
+    }
+}
+
+struct GetEntityTool {
+    store: Arc<Store>,
+}
+
+impl AgentTool for GetEntityTool {
+    fn name(&self) -> &str {
+        "get_entity"
+    }
+
+    fn description(&self) -> &str {
+        "按名字或别名取实体整包（条目/有效关系/近事）。入参 JSON：{\"book_id\":\"...\",\"name\":\"实体名\"}。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "book_id": {"type": "string", "description": "书 id"},
+                "name": {"type": "string", "description": "实体名称或别名"}
+            },
+            "required": ["book_id", "name"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = tool_input(input)?;
+        let book_id = tool_book(&value)?.to_string();
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| AppError::Validation("缺少 name".to_string()))?;
+        self.store.with_conn(|conn| {
+            let entity = codex::find_entity_by_name(conn, &book_id, name)?
+                .ok_or_else(|| AppError::NotFound(format!("实体 {name}")))?;
+            // 工具查询取「最新时点」：用大章号让所有未关闭关系都视为有效。
+            let bundle = build_bundle(conn, &book_id, &entity, i64::MAX / 2)?;
+            serde_json::to_string(&bundle)
+                .map_err(|error| AppError::Internal(format!("序列化失败：{error}")))
+        })
+    }
+}
+
+struct GraphSnapshotTool {
+    store: Arc<Store>,
+}
+
+impl AgentTool for GraphSnapshotTool {
+    fn name(&self) -> &str {
+        "graph_snapshot"
+    }
+
+    fn description(&self) -> &str {
+        "取某章时点的关系图快照（各实体状态 + 有效关系）。入参 JSON：{\"book_id\":\"...\",\"chapter\":12}，chapter 缺省取最新。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "book_id": {"type": "string", "description": "书 id"},
+                "chapter": {"type": "integer", "description": "章节序号，缺省取最新"}
+            },
+            "required": ["book_id"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = tool_input(input)?;
+        let book_id = tool_book(&value)?.to_string();
+        self.store.with_conn(|conn| {
+            let entities = codex::list_entities(conn, &book_id)?;
+            let events = codex::list_events(conn, &book_id)?;
+            let latest = events
+                .iter()
+                .filter_map(|event| event.chapter_index)
+                .max()
+                .unwrap_or(1);
+            let chapter = value
+                .get("chapter")
+                .and_then(Value::as_i64)
+                .unwrap_or(latest)
+                .max(0);
+
+            // 各实体在第 N 章的生死：取 chapter <= N 的最后一条终态事件。
+            let mut entity_rows = Vec::new();
+            for entity in &entities {
+                let mut status = entity.status.clone();
+                for event in events
+                    .iter()
+                    .filter(|event| {
+                        event.entity_id == entity.id
+                            && event
+                                .chapter_index
+                                .map(|index| index <= chapter)
+                                .unwrap_or(true)
+                    })
+                    .collect::<Vec<_>>()
+                    .iter()
+                {
+                    match event.kind.as_str() {
+                        "death" => status = "dead".to_string(),
+                        "fall" => status = "destroyed".to_string(),
+                        "found" | "join" | "leave" | "breakthrough" => {
+                            if status == "archived" {
+                                status = "active".to_string()
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                entity_rows.push(json!({
+                    "name": entity.name,
+                    "category": entity.category,
+                    "status": status,
+                }));
+            }
+
+            let relations = codex::list_valid_relations(conn, &book_id, chapter)?
+                .into_iter()
+                .map(|record| {
+                    Ok(json!({
+                        "from": codex::find_entity(conn, &record.from_id)?
+                            .map(|entity| entity.name)
+                            .unwrap_or_else(|| record.from_id.clone()),
+                        "to": codex::find_entity(conn, &record.to_id)?
+                            .map(|entity| entity.name)
+                            .unwrap_or_else(|| record.to_id.clone()),
+                        "relation": record.relation,
+                        "kind": record.kind,
+                    }))
+                })
+                .collect::<AppResult<Vec<_>>>()?;
+
+            serde_json::to_string(&json!({ "chapter": chapter, "entities": entity_rows, "relations": relations }))
+                .map_err(|error| AppError::Internal(format!("序列化失败：{error}")))
+        })
+    }
+}
+
+struct ProposeCodexTool {
+    store: Arc<Store>,
+}
+
+impl AgentTool for ProposeCodexTool {
+    fn name(&self) -> &str {
+        "propose_codex"
+    }
+
+    fn description(&self) -> &str {
+        "提交设定变更提案（新实体/新条目/关系变更/新事件），写入待确认队列，不直接修改设定。\
+         入参 JSON：{\"book_id\":\"...\",\"evidence\":\"依据\",...提案字段}。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "book_id": {"type": "string", "description": "书 id"},
+                "evidence": {"type": "string", "description": "一句话依据"},
+                "type": {"type": "string", "description": "提案类型：entity/relation/event/entry"},
+                "name": {"type": "string", "description": "实体或条目名称"},
+                "summary": {"type": "string", "description": "一句话简介"},
+                "entries": {"type": "object", "description": "实体条目（键为条目名）"}
+            },
+            "required": ["book_id", "evidence"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = tool_input(input)?;
+        let book_id = tool_book(&value)?.to_string();
+        let evidence = value
+            .get("evidence")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let payload: CodexProposalPayload = serde_json::from_value(value.clone())
+            .map_err(|error| AppError::Validation(format!("提案格式不合法：{error}")))?;
+        let record =
+            self.store.with_conn(|conn| insert_proposal_record(conn, &book_id, &payload, &evidence, "chat"))?;
+        Ok(json!({ "ok": true, "proposal_id": record.id }).to_string())
+    }
+}

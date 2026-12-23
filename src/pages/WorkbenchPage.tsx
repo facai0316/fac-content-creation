@@ -211,7 +211,7 @@ export function WorkbenchPage() {
           <Stack className="ws-sub" direction="horizontal" gap={2} vAlign="center">
             <StatusBadge status={chapter.status} />
             <Text type="supporting" color="secondary">
-              自动保存已开启 · 输入后 0.8 秒落库
+              自动保存已开启 · 输入后 2 秒落库
             </Text>
           </Stack>
 

@@ -4,6 +4,7 @@
 
 pub mod book;
 pub mod chapter;
+pub mod codex;
 pub mod migrations;
 pub mod model;
 pub mod provider;

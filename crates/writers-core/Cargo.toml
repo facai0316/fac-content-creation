@@ -12,10 +12,16 @@ thiserror.workspace = true
 uuid.workspace = true
 time.workspace = true
 rusqlite.workspace = true
-ureq.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
+genai.workspace = true
+futures.workspace = true
+tokio.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+base64.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# genai 错误里携带 reqwest 的 StatusCode（即 http::StatusCode），测试构造用
+http = "1"

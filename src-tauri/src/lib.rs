@@ -7,7 +7,7 @@ use tauri::{Emitter, Manager, State};
 use writers_core::commands::AppContext;
 use writers_core::shared::dto::*;
 use writers_core::shared::error::AppError;
-use writers_core::shared::events::{self, EntityChanged, GenerationChunk};
+use writers_core::shared::events::{self, AgentStep, EntityChanged, GenerationChunk};
 
 struct AppState {
     ctx: Arc<AppContext>,
@@ -138,6 +138,184 @@ fn update_chapter(
     state.ctx.update_chapter(&id, input)
 }
 
+// ---------- 设定集 ----------
+
+#[tauri::command]
+fn list_codex_entities(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Vec<CodexEntityDto>, AppError> {
+    state.ctx.codex_entities(&book_id)
+}
+
+#[tauri::command]
+fn save_codex_entity(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+    input: CodexEntityInput,
+) -> Result<CodexEntityDto, AppError> {
+    let entity = state.ctx.save_codex_entity(&book_id, input)?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id: entity.id.clone() });
+    Ok(entity)
+}
+
+#[tauri::command]
+fn delete_codex_entity(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), AppError> {
+    state.ctx.delete_codex_entity(&id)?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id });
+    Ok(())
+}
+
+#[tauri::command]
+fn list_codex_entries(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Vec<CodexEntryDto>, AppError> {
+    state.ctx.codex_entries(&book_id)
+}
+
+#[tauri::command]
+fn save_codex_entry(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+    input: CodexEntryInput,
+) -> Result<CodexEntryDto, AppError> {
+    let entry = state.ctx.save_codex_entry(&book_id, input)?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id: entry.id.clone() });
+    Ok(entry)
+}
+
+#[tauri::command]
+fn delete_codex_entry(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), AppError> {
+    state.ctx.delete_codex_entry(&id)?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id });
+    Ok(())
+}
+
+#[tauri::command]
+fn list_codex_relations(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Vec<CodexRelationDto>, AppError> {
+    state.ctx.codex_relations(&book_id)
+}
+
+#[tauri::command]
+fn save_codex_relation(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+    input: CodexRelationInput,
+) -> Result<CodexRelationDto, AppError> {
+    let relation = state.ctx.save_codex_relation(&book_id, input)?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id: relation.id.clone() });
+    Ok(relation)
+}
+
+#[tauri::command]
+fn delete_codex_relation(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), AppError> {
+    state.ctx.delete_codex_relation(&id)?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id });
+    Ok(())
+}
+
+#[tauri::command]
+fn list_codex_events(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Vec<CodexEventDto>, AppError> {
+    state.ctx.codex_events(&book_id)
+}
+
+#[tauri::command]
+fn save_codex_event(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+    input: CodexEventInput,
+) -> Result<CodexEventDto, AppError> {
+    let event = state.ctx.save_codex_event(&book_id, input)?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id: event.id.clone() });
+    Ok(event)
+}
+
+#[tauri::command]
+fn delete_codex_event(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), AppError> {
+    state.ctx.delete_codex_event(&id)?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id });
+    Ok(())
+}
+
+#[tauri::command]
+fn list_codex_proposals(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Vec<CodexProposalDto>, AppError> {
+    state.ctx.codex_proposals(&book_id)
+}
+
+#[tauri::command]
+fn decide_codex_proposal(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+    proposal_id: String,
+    decision: CodexProposalDecision,
+) -> Result<(), AppError> {
+    state
+        .ctx
+        .decide_codex_proposal(&book_id, &proposal_id, decision)?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id: proposal_id });
+    Ok(())
+}
+
+#[tauri::command]
+fn extract_codex(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+    chapter_id: String,
+    chapter_content: Option<String>,
+    model_id: Option<String>,
+) -> Result<Vec<CodexProposalDto>, AppError> {
+    let proposals = state.ctx.extract_codex(
+        &book_id,
+        &chapter_id,
+        chapter_content.as_deref().unwrap_or(""),
+        model_id.as_deref(),
+    )?;
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id: chapter_id });
+    Ok(proposals)
+}
+
+#[tauri::command]
+fn codex_preview(
+    state: State<'_, AppState>,
+    book_id: String,
+    chapter_id: String,
+    tail_text: String,
+) -> Result<CodexPreviewDto, AppError> {
+    state.ctx.codex_preview(&book_id, &chapter_id, &tail_text)
+}
+
 #[tauri::command]
 fn generate_text(
     state: State<'_, AppState>,
@@ -146,7 +324,7 @@ fn generate_text(
     state.ctx.generate(request)
 }
 
-/// 流式生成：阻塞读取放在线程池里，每个增量通过 `ai://chunk` 推给前端。
+/// 流式生成：阻塞读取放在线程池里，正文增量走 `ai://chunk`，react 工具过程走 `ai://step`。
 #[tauri::command]
 async fn generate_stream(
     app: tauri::AppHandle,
@@ -156,19 +334,27 @@ async fn generate_stream(
 ) -> Result<GenerationResult, AppError> {
     let ctx = Arc::clone(&state.ctx);
     let emitter = app.clone();
-    let target_id = generation_id.clone();
+    let step_emitter = app;
     tauri::async_runtime::spawn_blocking(move || {
         let emit_handle = emitter.clone();
-        let emit_id = target_id.clone();
-        ctx.generate_stream(&target_id, &request, &mut |delta| {
-            let _ = emit_handle.emit(
-                events::AI_CHUNK,
-                GenerationChunk {
-                    generation_id: emit_id.clone(),
-                    delta: delta.to_string(),
-                },
-            );
-        })
+        let emit_id = generation_id.clone();
+        // 命令层已经给 step 填了 generationId，直接转发即可。
+        ctx.generate_stream(
+            &emit_id,
+            &request,
+            &mut |delta| {
+                let _ = emit_handle.emit(
+                    events::AI_CHUNK,
+                    GenerationChunk {
+                        generation_id: emit_id.clone(),
+                        delta: delta.to_string(),
+                    },
+                );
+            },
+            &mut |step: AgentStep| {
+                let _ = step_emitter.emit(events::AI_STEP, step);
+            },
+        )
     })
     .await
     .map_err(|error| AppError::Internal(format!("生成任务异常：{error}")))?
@@ -214,6 +400,22 @@ pub fn run() {
             list_chapters,
             create_chapter,
             update_chapter,
+            list_codex_entities,
+            save_codex_entity,
+            delete_codex_entity,
+            list_codex_entries,
+            save_codex_entry,
+            delete_codex_entry,
+            list_codex_relations,
+            save_codex_relation,
+            delete_codex_relation,
+            list_codex_events,
+            save_codex_event,
+            delete_codex_event,
+            list_codex_proposals,
+            decide_codex_proposal,
+            extract_codex,
+            codex_preview,
             generate_text,
             generate_stream,
             cancel_generation,

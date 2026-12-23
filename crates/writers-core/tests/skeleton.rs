@@ -50,7 +50,7 @@ fn migration_creates_tables_and_enables_wal() {
 
     assert_eq!(tables, 4, "四张基础表应全部创建");
     assert_eq!(usage_table, 1, "0002 迁移应创建 usage_log");
-    assert_eq!(version, 2, "迁移版本应为 2");
+    assert_eq!(version, 4, "迁移版本应为 4");
     assert_eq!(journal.to_lowercase(), "wal", "磁盘库应开启 WAL");
     assert!(dir.path().join("writers.db").exists());
 }
@@ -215,7 +215,7 @@ fn provider_and_model_crud_keeps_secret_out_of_db() {
             )?)
         })
         .expect("读取引用");
-    assert!(dump.starts_with("keychain://"));
+    assert!(dump.starts_with("db://secret/"));
     assert!(!dump.contains("sk-test"));
 
     let first = ctx
@@ -339,14 +339,34 @@ impl MockGateway {
 impl ModelGateway for MockGateway {
     fn chat(&self, request: ChatRequest) -> writers_core::AppResult<ChatResponse> {
         self.calls.lock().unwrap().push(request);
+        // 约定：形如 `tool:<id>|<name>|<arguments-json>` 的响应表示
+        // 原生工具调用轮；其余按纯文本正文处理。
         let content = self
             .responses
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| "{}".to_string());
+        let mut tool_calls = Vec::new();
+        let mut text = content.as_str();
+        if let Some(rest) = text.strip_prefix("tool:") {
+            let mut parts = rest.splitn(3, '|');
+            let id = parts.next().unwrap_or_default().to_string();
+            let name = parts.next().unwrap_or_default().to_string();
+            let arguments = parts
+                .next()
+                .and_then(|json| serde_json::from_str(json).ok())
+                .unwrap_or(serde_json::Value::Null);
+            tool_calls.push(writers_core::llm::ToolCallOut {
+                id,
+                name,
+                arguments,
+            });
+            text = "";
+        }
         Ok(ChatResponse {
-            content,
+            content: text.to_string(),
+            tool_calls,
             prompt_tokens: Some(1),
             completion_tokens: Some(1),
         })
@@ -382,6 +402,7 @@ fn task(mode: AgentMode) -> AgentTask {
         context_window: 8_000,
         system: None,
         prompt: "写一句开头".to_string(),
+        history: Vec::new(),
         mode,
     }
 }
@@ -400,8 +421,8 @@ fn direct_mode_makes_exactly_one_call() {
 #[test]
 fn react_mode_executes_tool_then_finishes() {
     let gateway = MockGateway::new(vec![
-        r#"{"tool":"echo","input":"设定：雨夜"}"#,
-        r#"{"final":"雨夜里，他推开了门。"}"#,
+        "tool:call-1|echo|\"设定：雨夜\"",
+        "雨夜里，他推开了门。",
     ]);
     let calls = Arc::new(Mutex::new(0usize));
     struct CountingTool(Arc<Mutex<usize>>);
@@ -428,18 +449,15 @@ fn react_mode_executes_tool_then_finishes() {
 
 #[test]
 fn react_mode_requires_tools_and_respects_max_steps() {
-    let gateway = MockGateway::new(vec![
-        r#"{"tool":"echo","input":"a"}"#,
-        r#"{"tool":"echo","input":"b"}"#,
-    ]);
+    let gateway = MockGateway::new(vec!["tool:1|echo|\"a\""]);
     let service = AgentService::new(gateway).with_max_steps(2);
     let err = service.run(task(AgentMode::React)).unwrap_err();
     assert!(matches!(err, AppError::Validation(_)));
 
     let gateway = MockGateway::new(vec![
-        r#"{"tool":"echo","input":"a"}"#,
-        r#"{"tool":"echo","input":"b"}"#,
-        r#"{"tool":"echo","input":"c"}"#,
+        "tool:1|echo|\"a\"",
+        "tool:2|echo|\"b\"",
+        "tool:3|echo|\"c\"",
     ]);
     let service = AgentService::new(gateway)
         .with_tools(vec![Box::new(EchoTool)])

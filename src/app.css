@@ -46,7 +46,7 @@ body {
 /* ---------- 外壳：毛玻璃底板，AppBar 与内容卡都浮在它上面 ---------- */
 .app-shell {
   height: 100dvh;
-  padding: var(--spacing-2);
+  padding: var(--spacing-3);
   box-sizing: border-box;
   background: transparent;
 }
@@ -58,12 +58,13 @@ body {
   min-height: 0;
 }
 
-/* AppBar：叠在底板上的奶油色图标栏，占满窗口全高。 */
+/* AppBar：叠在底板上的图标栏，底色与内容卡同色（light 模式白色），
+   占满窗口全高。 */
 .appbar {
   flex: 0 0 var(--size-appbar);
   width: var(--size-appbar);
   border-radius: var(--radius-container);
-  background: var(--color-appbar);
+  background: var(--color-background-card);
   box-shadow: var(--shadow-low);
 }
 
@@ -170,8 +171,8 @@ body {
 
 /* ---------- 顶栏（fac-data 同款）：整窗顶部，左红绿灯+Logo，右工具区 ---------- */
 .topbar {
-  flex: 0 0 40px;
-  height: 40px;
+  flex: 0 0 32px;
+  height: 32px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -180,6 +181,7 @@ body {
   user-select: none;
   /* 底部分隔线：奶油色（深浅色由主题 token 自适应）。 */
   border-bottom: 1px solid var(--color-line);
+  padding-bottom: 12px;
 }
 
 .topbar-sep,
@@ -252,17 +254,16 @@ body {
   min-height: 0;
 }
 
-/* 左侧对话栏：白色圆角卡片（与 stage-card 同口径），宽度由拖拽把手驱动
+/* 左侧对话栏：无卡片底，对话记录直接铺在底板上；宽度由拖拽把手驱动
    （内联 flex-basis），拖拽中关闭过渡避免动画跟不上光标。与内容的间距用
-   margin，收起时 margin 归零，边不留残缝。 */
+   margin，收起时 margin 归零，边不留残缝。transform 提供固定定位包含块，
+   让 ChatLayout 的 fixed dock 悬浮在栏底，composer 阴影可溢出栏边铺到
+   底板上（阴影不允许被 overflow 裁掉）。 */
 .chat-side {
   flex: 0 0 auto;
   min-width: 0;
-  overflow: hidden;
+  transform: translateZ(0);
   margin-right: var(--spacing-2);
-  border-radius: var(--radius-container);
-  background: var(--color-background-card);
-  box-shadow: var(--shadow-low);
   opacity: 1;
   visibility: visible;
   transition: flex-basis var(--duration-medium) var(--ease-standard),
@@ -277,6 +278,8 @@ body {
 }
 
 .chat-side.is-collapsed {
+  /* 收起动画期间恢复裁剪，避免内容在宽度收缩时溢出到内容区上。 */
+  overflow: hidden;
   margin-right: 0;
   opacity: 0;
   pointer-events: none;
@@ -387,11 +390,11 @@ body {
   min-height: 0;
 }
 
-/* 右侧列表：宽度由折叠状态驱动，滑合/展开走过渡动画；收起完全让位。
-   与主面板的间距用 margin，收起时归零，不留残缝。 */
+/* 右侧副栏：宽度由左缘拖拽把手驱动（内联 flex-basis，默认 40% 视口宽），
+   拖拽中关闭过渡避免动画跟不上光标。折叠状态驱动滑合/展开过渡动画；
+   与把手的间距用 margin，收起时归零，不留残缝。 */
 .wb-side {
-  flex: 0 0 300px;
-  width: 300px;
+  flex: 0 0 auto;
   min-width: 0;
   overflow: hidden;
   margin-left: var(--spacing-2);
@@ -401,6 +404,21 @@ body {
     margin var(--duration-medium) var(--ease-standard),
     opacity var(--duration-fast) var(--ease-standard),
     visibility 0s linear;
+}
+
+/* 把手在本栏之前（左侧缘），拖拽中按把手状态关掉本栏过渡。 */
+.wb-side-handle[data-resizing] + .wb-side {
+  transition: none;
+}
+
+/* 副栏拖拽把手：与左侧内容拉开间距；divider 与 pill 用奶油色线 token。 */
+.wb-side-handle {
+  margin-left: var(--spacing-2);
+  background: var(--color-line);
+}
+
+.wb-side-handle:not([data-resizing]) .astryx-resize-handle-pill {
+  background: var(--color-line);
 }
 
 .wb-side.is-collapsed {
@@ -741,18 +759,296 @@ body {
   text-align: center;
 }
 
-/* 候选卡：accent 淡底，只有点「插入正文」才落稿。占满消息列宽。 */
-.candidate {
-  width: 100%;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--color-border-candidate);
-  background: var(--color-candidate-soft);
+/* 对话栏滚动容器：ChatLayout 走外部滚动模式（scrollRef），dock 变 fixed
+   悬浮在栏底，composer 阴影不被滚动容器裁剪。 */
+.chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
+/* 短内容时消息区仍撑满栏高，空态保持垂直居中。 */
+.chat-scroll > .astryx-chat-layout {
+  min-height: 100%;
+}
+
+/* composer 输入框保留卡片样式，但去掉 dock 内边距，紧贴对话栏左右下三边。
+   结构选择器命中 ChatLayout 的 dock 容器（滚动按钮 / 毛玻璃层之后的第三层）。 */
+.astryx-chat-layout > div:last-child > div:last-child {
+  padding-inline: 0;
+  padding-block-end: 0;
+}
+
+/* composer 阴影与其他卡片统一：Card elevation="low" 是常驻 --shadow-low，
+   composer 默认档在 hover / 输入聚焦时会加深到 --shadow-med，这里压平。
+   注意阴影元素是 body（root 的第一个子 div，带圆角）——不能打到
+   .astryx-chat-composer 根元素上，根是直角容器，会叠出一层直角阴影。 */
+.chat-side .astryx-chat-composer > div:first-child {
+  box-shadow: var(--shadow-low);
+}
+
+/* 候选卡已改用通用 Card 组件；accent 淡底语义仍被设定集右栏 codex-card 使用。 */
 .chat-error {
   padding: 9px 11px;
   border-radius: 9px;
   border: 1px solid var(--color-border);
   background: var(--color-background-muted);
+}
+
+/* ---------- 设定集 ---------- */
+/* 右栏提案卡：去边框，底色跟类型徽标同色系的 -0（--card-tone 由组件传入），
+   不透明铺满。AI 提案一律先等确认。 */
+.codex-card {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--card-tone, var(--color-candidate-soft));
+}
+
+/* 设定集页：左列表 + 右详情，均滚动在卡片视口内。 */
+.codex-body {
+  flex: 1;
+  min-height: 0;
+  padding: var(--spacing-1) var(--spacing-4) var(--spacing-3);
+}
+
+/* 左侧实体列表：由主面板右上角的按钮折叠，滑合动画与工作台列表同口径。
+   与详情的间距用 margin，收起时归零，边不留残缝。 */
+.codex-list {
+  flex: 0 0 240px;
+  width: 240px;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  margin-right: var(--spacing-3);
+  gap: var(--spacing-1);
+  padding-right: var(--spacing-2);
+  border-right: 1px solid var(--color-border);
+  opacity: 1;
+  visibility: visible;
+  transition: flex-basis var(--duration-medium) var(--ease-standard),
+    margin var(--duration-medium) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard),
+    /* 展开时立即恢复焦点序列；收起时延迟到淡出结束。 */
+    visibility 0s linear;
+}
+
+.codex-list.is-collapsed {
+  flex-basis: 0;
+  margin-right: 0;
+  border-right-width: 0;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: flex-basis var(--duration-medium) var(--ease-standard),
+    margin var(--duration-medium) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard),
+    visibility 0s var(--duration-fast);
+}
+
+.codex-detail {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.codex-form {
+  max-width: 420px;
+}
+
+/* ---------- 设定集图谱 / 时间轴 ---------- */
+.codex-view-empty {
+  flex: 1;
+  width: 100%;
+  padding: var(--spacing-6);
+  text-align: center;
+}
+
+/* 时点滑动条固定宽度，避免挤压头部其他控件。 */
+.codex-chapter-slider {
+  width: 220px;
+  align-items: center;
+  gap: var(--spacing-2);
+}
+
+/* reactflow 画布：撑满详情区，控件配色对齐奶油主题。 */
+.codex-graph {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+}
+
+.codex-graph .react-flow__attribution {
+  font-size: 9px;
+  opacity: 0.5;
+}
+
+/* 节点卡：类别强调色由 --node-accent 注入。 */
+.codex-node {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-card);
+  font-size: 12px;
+  color: var(--color-text-primary);
+}
+
+.codex-node.is-dim {
+  opacity: 0.45;
+}
+
+.codex-node.is-selected {
+  border-color: var(--color-accent);
+}
+
+.codex-node-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--node-accent);
+}
+
+.codex-node-name {
+  font-weight: 600;
+}
+
+.codex-node-pin {
+  padding: 0 5px;
+  border: 1px solid var(--color-border-candidate);
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--color-accent);
+}
+
+.codex-node-cat {
+  font-size: 10px;
+  color: var(--color-text-secondary);
+}
+
+.codex-node-handle {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 时间轴：自绘 SVG，横向可滚动。 */
+.codex-timeline {
+  width: 100%;
+  min-height: 0;
+  padding-top: var(--spacing-1);
+}
+
+.tl-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.tl-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.tl-tick {
+  stroke: var(--color-border);
+  stroke-width: 1;
+}
+
+.tl-tick-label,
+.tl-lane-label {
+  fill: var(--color-text-secondary);
+  font-size: 10px;
+}
+
+.tl-row-label {
+  fill: var(--color-text-primary);
+  font-size: 11px;
+}
+
+.tl-cursor {
+  stroke: var(--color-accent);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+}
+
+.tl-dot {
+  fill: var(--color-accent);
+}
+
+.tl-dot.is-terminal {
+  fill: var(--color-data-categorical-red);
+}
+
+.tl-bar.is-upcoming,
+.tl-bar.is-gone,
+.tl-relation-bar.is-gone {
+  opacity: 0.4;
+}
+
+/* 过程条占满栏宽：思考行文本滚动时行宽变化不再挤压下方气泡宽度。 */
+.chat-agent-steps {
+  width: 100%;
+}
+
+/* 助手消息列锚定到栏宽：astryx 的 ChatMessage 内容列默认随内容收缩，
+   思考行文字滚动时整列宽度抖动，气泡跟着闪。根元素与内容列都拉满，
+   宽度基准改成稳定的栏宽。 */
+.chat-scroll .astryx-chat-message[data-sender='assistant'] {
+  width: 100%;
+}
+
+.chat-scroll .astryx-chat-message[data-sender='assistant'] > div:last-child {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+/* 气泡内行内代码 chip：浅色底 + 圆角，文件名/函数名在叙述里一眼可辨
+   （块级代码 pre>code 不受影响）。 */
+.chat-scroll .astryx-chat-message :is(p, li, h1, h2, h3, h4) > code {
+  padding: 0.1em 0.4em;
+  border-radius: var(--radius-inner);
+  background: var(--color-background-muted);
+  font-size: 0.9em;
+}
+
+/* ---------- 续写/改写提交卡 ---------- */
+/* 透明毛玻璃气泡：底色取 semi 色卡（src/styles/semi-tokens.css），
+   续写 = blue，改写 = violet；阴影、圆角与其他卡片同口径。 */
+.gen-card {
+  --_gen-hue-5: var(--semi-blue-5);
+  --_gen-hue-6: var(--semi-blue-6);
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--spacing-2) var(--spacing-3);
+  border-radius: var(--radius-container);
+  border: 1px solid color-mix(in srgb, rgba(var(--_gen-hue-6), 0.28), transparent);
+  background:
+    color-mix(in srgb, rgba(var(--_gen-hue-5), 0.12), transparent),
+    color-mix(in srgb, var(--color-background-card) 62%, transparent);
+  backdrop-filter: blur(20px) saturate(1.15);
+  -webkit-backdrop-filter: blur(20px) saturate(1.15);
+  box-shadow: var(--shadow-low);
+}
+
+.gen-card--rewrite {
+  --_gen-hue-5: var(--semi-violet-5);
+  --_gen-hue-6: var(--semi-violet-6);
+}
+
+/* 卡片类型徽标：色卡主色的淡底胶囊。 */
+.gen-card-badge {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(var(--_gen-hue-6), 1);
+  background: color-mix(in srgb, rgba(var(--_gen-hue-5), 0.14), transparent);
+  border: 1px solid color-mix(in srgb, rgba(var(--_gen-hue-6), 0.4), transparent);
 }

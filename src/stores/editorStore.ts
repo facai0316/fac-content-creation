@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { useWorkspaceStore } from './workspaceStore';
 import type { Chapter, ChapterUpdate } from '../api/types';
 
-const AUTOSAVE_DELAY = 800;
+const AUTOSAVE_DELAY = 2000;
 
 export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 
@@ -39,12 +39,13 @@ type EditorState = {
   update: (text: string) => void;
   updateSelection: (text: string) => void;
   insertText: (text: string) => void;
+  replaceText: (anchor: string, text: string) => void;
   flush: () => Promise<void>;
   applyMeta: (input: ChapterUpdate) => Promise<void>;
 };
 
 /**
- * 章节正文草稿：输入即改本地，800ms 防抖落库；切章/失焦前由调用方 flush。
+ * 章节正文草稿：输入即改本地，2s 防抖落库；切章/失焦前由调用方 flush。
  */
 export const useEditorStore = create<EditorState>()((set, get) => {
   const clearTimer = () => {
@@ -131,6 +132,22 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const separator =
         current.trim().length === 0 ? '' : current.endsWith('\n') ? '\n' : '\n\n';
       get().update(`${current}${separator}${addition}`);
+    },
+
+    /** 用改写结果替换锚点片段；锚点在正文里找不到时退化为追加到末尾。 */
+    replaceText: (anchor, text) => {
+      const replacement = text.trim();
+      if (!replacement) return;
+      const current = get().content;
+      const target = anchor.trim();
+      const start = target ? current.indexOf(target) : -1;
+      if (start < 0) {
+        get().insertText(replacement);
+        return;
+      }
+      get().update(
+        current.slice(0, start) + replacement + current.slice(start + target.length),
+      );
     },
 
     flush,
