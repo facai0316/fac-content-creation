@@ -117,6 +117,8 @@ const tauriApi = {
     call<RemoteModel[]>('fetch_remote_models', { providerId }),
   listBooks: () => call<Book[]>('list_books'),
   createBook: (input: BookInput) => call<Book>('create_book', { input }),
+  updateBook: (id: string, input: BookInput) =>
+    call<Book>('update_book', { id, input }),
   deleteBook: (id: string) => call<void>('delete_book', { id }),
   listChapters: (bookId: string) =>
     call<Chapter[]>('list_chapters', { bookId }),
@@ -522,6 +524,27 @@ const mockApi: typeof tauriApi = {
     ];
     saveMock(db);
     return book;
+  },
+  updateBook: async (id, input) => {
+    const db = loadMock();
+    const existing = db.books.find((book) => book.id === id);
+    if (!existing) throw { code: 'not_found', message: `书籍 ${id}` };
+    const title = input.title.trim();
+    if (!title) throw { code: 'validation', message: '书名不能为空' };
+    const updated: Book = {
+      ...existing,
+      title,
+      subtitle: input.subtitle?.trim() || null,
+      synopsis: input.synopsis?.trim() || null,
+      updatedAt: now(),
+    };
+    // 列表按 updated_at 倒序，与 Rust 侧 ORDER BY 保持一致。
+    db.books = [
+      updated,
+      ...db.books.filter((book) => book.id !== id),
+    ];
+    saveMock(db);
+    return updated;
   },
   deleteBook: async (id) => {
     const db = loadMock();
@@ -1010,6 +1033,7 @@ const mockApi: typeof tauriApi = {
       elapsedMs: Date.now() - started,
       usageId: usage.id,
       cancelled,
+      exhausted: false,
     };
   },
   cancelGeneration: async (generationId) => {

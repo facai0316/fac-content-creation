@@ -12,6 +12,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { isTauri } from '../api/client';
+import { HeaderDivider } from './HeaderDivider';
 import {
   selectSelectedBook,
   useWorkspaceStore,
@@ -81,7 +82,7 @@ export function Topbar() {
     <header className="topbar" data-tauri-drag-region>
       <Stack direction="horizontal" gap={3} vAlign="center" data-tauri-drag-region>
         <WindowControls />
-        <span className="topbar-sep" aria-hidden />
+        <HeaderDivider />
         <button
           type="button"
           className="topbar-book"
@@ -95,7 +96,7 @@ export function Topbar() {
           <span className="topbar-book-title">{book ? book.title : '选书'}</span>
           <Icon icon={ChevronDownIcon} size="xsm" color="inherit" />
         </button>
-        <span className="topbar-sep" aria-hidden />
+        <HeaderDivider />
         <Button
           className={`topbar-chat${isChatOpen ? ' is-active' : ''}`}
           label="对话"

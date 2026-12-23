@@ -34,6 +34,9 @@ pub struct AgentOutcome {
     pub content: String,
     pub steps: usize,
     pub mode: AgentMode,
+    /// true = 工具轮次耗尽被截断（每轮都有工具调用直到 max_steps 用完），
+    /// 前端据此展示「轮次耗尽」提示并允许继续。
+    pub exhausted: bool,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
 }
@@ -43,7 +46,7 @@ pub struct AgentOutcome {
 pub enum AgentStreamEvent<'a> {
     Thinking(&'a str),
     ToolCall { name: &'a str, input: &'a str },
-    ToolResult { name: &'a str, summary: &'a str },
+    ToolResult { name: &'a str, summary: &'a str, is_error: bool },
     Content(&'a str),
 }
 
@@ -98,6 +101,7 @@ impl<G: ModelGateway> AgentService<G> {
             content: response.content,
             steps: 1,
             mode: AgentMode::Direct,
+            exhausted: false,
             prompt_tokens: response.prompt_tokens.unwrap_or(0),
             completion_tokens: response.completion_tokens.unwrap_or(0),
         })
@@ -135,6 +139,7 @@ impl<G: ModelGateway> AgentService<G> {
                     content: last_content,
                     steps: step,
                     mode: AgentMode::React,
+                    exhausted: false,
                     prompt_tokens,
                     completion_tokens,
                 });
@@ -145,11 +150,15 @@ impl<G: ModelGateway> AgentService<G> {
             for call in &response.tool_calls {
                 let input = call.arguments.to_string();
                 let observation = match self.tools.iter().find(|t| t.name() == call.name) {
-                    None => format!(
-                        "未注册的工具：{}。请对照系统提示里的可用工具重试。",
-                        call.name
-                    ),
+                    None => {
+                        eprintln!("[agent] 工具调用失败：未注册的工具 {}", call.name);
+                        format!(
+                            "未注册的工具：{}。请对照系统提示里的可用工具重试。",
+                            call.name
+                        )
+                    }
                     Some(tool) => tool.call(&input).unwrap_or_else(|error| {
+                        eprintln!("[agent] 工具 {} 执行失败：{error}", call.name);
                         format!("工具执行失败：{error}。请修正入参后重试。")
                     }),
                 };
@@ -170,6 +179,7 @@ impl<G: ModelGateway> AgentService<G> {
             content: last_content,
             steps: self.max_steps,
             mode: AgentMode::React,
+            exhausted: true,
             prompt_tokens,
             completion_tokens,
         })
@@ -230,17 +240,19 @@ impl<G: ModelGateway> AgentService<G> {
                     content: last_content,
                     steps: step,
                     mode: AgentMode::React,
+                    exhausted: false,
                     prompt_tokens,
                     completion_tokens,
                 });
             }
 
-            // 原生工具通道没有调用：正文已增量流出，本轮就是最终回答。
+            // 原生工具通道没有调用：本轮就是最终回答。
             if response.tool_calls.is_empty() {
                 return Ok(AgentOutcome {
                     content: last_content,
                     steps: step,
                     mode: AgentMode::React,
+                    exhausted: false,
                     prompt_tokens,
                     completion_tokens,
                 });
@@ -255,19 +267,33 @@ impl<G: ModelGateway> AgentService<G> {
                     name: &call.name,
                     input: &input,
                 });
-                let observation = match self.tools.iter().find(|t| t.name() == call.name) {
-                    None => format!(
-                        "未注册的工具：{}。请对照系统提示里的可用工具重试。",
-                        call.name
-                    ),
-                    Some(tool) => tool.call(&input).unwrap_or_else(|error| {
-                        format!("工具执行失败：{error}。请修正入参后重试。")
-                    }),
+                let (observation, is_error) = match self.tools.iter().find(|t| t.name() == call.name) {
+                    None => {
+                        eprintln!("[agent] 工具调用失败：未注册的工具 {}", call.name);
+                        (
+                            format!(
+                                "未注册的工具：{}。请对照系统提示里的可用工具重试。",
+                                call.name
+                            ),
+                            true,
+                        )
+                    }
+                    Some(tool) => match tool.call(&input) {
+                        Ok(output) => (output, false),
+                        Err(error) => {
+                            eprintln!("[agent] 工具 {} 执行失败：{error}", call.name);
+                            (
+                                format!("工具执行失败：{error}。请修正入参后重试。"),
+                                true,
+                            )
+                        }
+                    },
                 };
                 let summary = clip_chars(&observation, TOOL_RESULT_SUMMARY_CHARS);
                 on_event(AgentStreamEvent::ToolResult {
                     name: &call.name,
                     summary: &summary,
+                    is_error,
                 });
                 tool_messages.push(ChatMessage::tool_response(call.id.clone(), observation));
             }
@@ -286,6 +312,7 @@ impl<G: ModelGateway> AgentService<G> {
             content: last_content,
             steps: self.max_steps,
             mode: AgentMode::React,
+            exhausted: true,
             prompt_tokens,
             completion_tokens,
         })
@@ -651,7 +678,7 @@ mod tests {
                     AgentStreamEvent::ToolCall { name, input } => {
                         log.push(("call".into(), format!("{name}:{input}")))
                     }
-                    AgentStreamEvent::ToolResult { name, summary } => {
+                    AgentStreamEvent::ToolResult { name, summary, .. } => {
                         log.push(("result".into(), format!("{name}:{summary}")))
                     }
                 }

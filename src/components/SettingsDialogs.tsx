@@ -13,6 +13,14 @@ import { api, errorMessage } from '../api/client';
 import type { Model, Provider, RemoteModel } from '../api/types';
 import { PROVIDER_PRESETS, getPreset } from '../lib/providerPresets';
 
+/** 旧数据 kind 为 openai-compatible（带显式端点），映射到 custom 预设 */
+function resolvePresetId(provider: Provider): string {
+  const hasEndpoint = provider.kind === 'openai-compatible' || !!provider.baseUrl;
+  const matched = PROVIDER_PRESETS.find((p) => p.namespace === provider.kind);
+  if (hasEndpoint && matched?.namespace === 'openai') return 'custom';
+  return matched?.id ?? 'custom';
+}
+
 export function ProviderFormDialog({
   provider,
   onClose,
@@ -25,16 +33,16 @@ export function ProviderFormDialog({
   const [name, setName] = useState(provider?.name ?? '');
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? '');
   const [apiKey, setApiKey] = useState('');
-  // 仅新增时展示预设；选中即预填名称（kind 由预设 namespace 决定）
-  const [presetId, setPresetId] = useState(
-    provider ? null : PROVIDER_PRESETS[0].id,
+  // 编辑时按 kind 回显预设；选中即预填名称（kind 由预设 namespace 决定）
+  const [presetId, setPresetId] = useState(() =>
+    provider ? resolvePresetId(provider) : PROVIDER_PRESETS[0].id,
   );
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const preset = provider ? null : getPreset(presetId ?? 'custom');
-  // 需要自定义端点的预设（custom）或编辑已有供应商时显示 Base URL 输入
-  const showBaseUrl = !preset || preset.needsBaseUrl || !!baseUrl;
+  const preset = getPreset(presetId);
+  // 需要自定义端点的预设（custom），或已有端点时保留输入框以便查看/修改
+  const showBaseUrl = preset.needsBaseUrl || !!baseUrl;
 
   const pickPreset = (id: string) => {
     setPresetId(id);
@@ -49,7 +57,7 @@ export function ProviderFormDialog({
       await api.saveProvider({
         id: provider?.id ?? null,
         name,
-        kind: preset?.namespace ?? provider?.kind ?? 'openai-compatible',
+        kind: preset.namespace,
         baseUrl,
         apiKey: apiKey.trim() ? apiKey.trim() : null,
       });
@@ -76,25 +84,22 @@ export function ProviderFormDialog({
           onOpenChange={(open) => !open && onClose()}
           hasDivider
         />
-        {preset ? (
-          <Selector
-            label="供应商预设"
-            value={presetId ?? ''}
-            onChange={(value) => value && pickPreset(value)}
-            options={PROVIDER_PRESETS.map((p) => ({
-              value: p.id,
-              label: p.label,
-              description: p.hint,
-            }))}
-            description="选中后自动填入名称，协议由 genai 适配；多数预设无需填端点。"
-          />
-        ) : null}
+        <Selector
+          label="供应商预设"
+          value={presetId}
+          onChange={(value) => value && pickPreset(value)}
+          options={PROVIDER_PRESETS.map((p) => ({
+            value: p.id,
+            label: p.label,
+            description: p.hint,
+          }))}
+          description="选中后自动填入名称，协议由 genai 适配；多数预设无需填端点。"
+        />
         <TextInput
           label="名称"
           value={name}
           onChange={setName}
           isRequired
-          hasAutoFocus={!preset}
           placeholder="例如：DeepSeek"
         />
         {showBaseUrl ? (
@@ -102,7 +107,7 @@ export function ProviderFormDialog({
             label="Base URL"
             value={baseUrl}
             onChange={setBaseUrl}
-            isRequired={!!preset?.needsBaseUrl || provider?.kind === 'openai-compatible'}
+            isRequired={preset.needsBaseUrl}
             placeholder="https://api.example.com/v1"
             description="会拼接 /chat/completions 与 /models，不要以斜杠结尾。"
           />

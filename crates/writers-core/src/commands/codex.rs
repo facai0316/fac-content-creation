@@ -58,6 +58,141 @@ fn normalize_aliases(aliases: &[String]) -> Vec<String> {
     seen
 }
 
+/// 枚举中文别名 → 规范值：LLM 常把枚举写成中文（实测出现过「人物」）。
+const CATEGORY_ALIASES: &[(&str, &str)] = &[
+    ("人物", "character"),
+    ("角色", "character"),
+    ("势力", "faction"),
+    ("组织", "faction"),
+    ("地点", "location"),
+    ("场景", "location"),
+    ("物品", "item"),
+    ("道具", "item"),
+    ("生灵", "creature"),
+    ("生物", "creature"),
+    ("概念", "concept"),
+    ("设定", "concept"),
+];
+const ENTRY_KIND_ALIASES: &[(&str, &str)] = &[
+    ("人设", "profile"),
+    ("外貌", "profile"),
+    ("简介", "profile"),
+    ("背景", "profile"),
+    ("规则", "rule"),
+    ("文风", "style"),
+    ("风格", "style"),
+    ("备注", "note"),
+    ("笔记", "note"),
+    ("其他", "note"),
+];
+const RELATION_KIND_ALIASES: &[(&str, &str)] = &[
+    ("亲属", "kinship"),
+    ("亲缘", "kinship"),
+    ("血缘", "kinship"),
+    ("隶属", "belonging"),
+    ("归属", "belonging"),
+    ("结盟", "alliance"),
+    ("联盟", "alliance"),
+    ("敌对", "hostile"),
+    ("社会", "social"),
+    ("社交", "social"),
+    ("关系", "social"),
+];
+const EVENT_KIND_ALIASES: &[(&str, &str)] = &[
+    ("发现", "found"),
+    ("初现", "found"),
+    ("堕落", "fall"),
+    ("黑化", "fall"),
+    ("死亡", "death"),
+    ("陨落", "death"),
+    ("加入", "join"),
+    ("登场", "join"),
+    ("离开", "leave"),
+    ("退场", "leave"),
+    ("突破", "breakthrough"),
+    ("其他", "custom"),
+];
+
+/// 归一枚举值：空值给默认（kind 属缺失而非非法），中文别名与大小写
+/// 变体映射到规范值；认不出的返回 Err——不合格的提案在入库前就拒绝。
+fn normalize_enum(
+    value: &str,
+    aliases: &[(&str, &str)],
+    allowed: &[&str],
+    label: &str,
+    fallback: Option<&str>,
+) -> AppResult<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return match fallback {
+            Some(default) => Ok(default.to_string()),
+            None => Err(AppError::Validation(format!("{label}不能为空"))),
+        };
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if allowed.contains(&lowered.as_str()) {
+        return Ok(lowered);
+    }
+    if let Some((_, canonical)) = aliases.iter().find(|(alias, _)| *alias == trimmed) {
+        return Ok((*canonical).to_string());
+    }
+    Err(AppError::Validation(format!(
+        "未知{label}：{trimmed}（可选：{}）",
+        allowed.join("/")
+    )))
+}
+
+/// 提案载荷的检验前置：入库与物化共用同一道闸。
+/// 归一枚举、修剪空白、校验必填——待确认队列里只该有合格数据，
+/// 确认时的物化因此必然成功；存量不合格提案也会在这一步被明确拒绝。
+fn normalize_and_validate(payload: &CodexProposalPayload) -> AppResult<CodexProposalPayload> {
+    let mut payload = payload.clone();
+    match &mut payload {
+        CodexProposalPayload::Entity { category, name, aliases, summary } => {
+            *category = normalize_enum(category, CATEGORY_ALIASES, ENTITY_CATEGORIES, "实体类别", None)?;
+            let trimmed = name.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(AppError::Validation("实体名称不能为空".to_string()));
+            }
+            *name = trimmed;
+            *aliases = normalize_aliases(aliases);
+            *summary = summary.trim().to_string();
+        }
+        CodexProposalPayload::Entry { entity_name, kind, title, content } => {
+            let trimmed = entity_name.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(AppError::Validation("实体名不能为空".to_string()));
+            }
+            *entity_name = trimmed;
+            *kind = normalize_enum(kind, ENTRY_KIND_ALIASES, ENTRY_KINDS, "条目类型", Some("note"))?;
+            *title = title.trim().to_string();
+            *content = content.trim().to_string();
+        }
+        CodexProposalPayload::Relation { from_name, to_name, relation, kind, note, .. } => {
+            for (value, label) in [(from_name, "关系起点实体"), (to_name, "关系终点实体"), (relation, "关系描述")] {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(AppError::Validation(format!("{label}不能为空")));
+                }
+                *value = trimmed;
+            }
+            *kind = normalize_enum(kind, RELATION_KIND_ALIASES, RELATION_KINDS, "关系类型", Some("social"))?;
+            *note = note.trim().to_string();
+        }
+        CodexProposalPayload::Event { entity_name, kind, title, detail, .. } => {
+            let trimmed = entity_name.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(AppError::Validation("实体名不能为空".to_string()));
+            }
+            *entity_name = trimmed;
+            *kind = normalize_enum(kind, EVENT_KIND_ALIASES, EVENT_KINDS, "事件类型", Some("custom"))?;
+            *title = title.trim().to_string();
+            *detail = detail.trim().to_string();
+        }
+    }
+    Ok(payload)
+}
+
 fn parse_aliases(raw: &str) -> Vec<String> {
     serde_json::from_str(raw).unwrap_or_default()
 }
@@ -638,18 +773,66 @@ impl AppContext {
             .collect()
     }
 
-    /// 新提案入库：实体类提案做别名去重（命中记 duplicate_of），其余直接入队。
+    /// 待确认提案清单文本块：拼进 extract 与 chat 提示词，让模型知道队列里
+    /// 已有什么，引导它不要重复提交。去重闸口仍是权威兜底，这里只是引导。
+    pub fn pending_proposals_block(&self, book_id: &str) -> String {
+        const LINE_CLIP_CHARS: usize = 60;
+        const MAX_LINES: usize = 30;
+        let pending = self
+            .store
+            .with_conn(|conn| codex::list_proposals(conn, book_id, true))
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return "【当前待确认提案】当前还没有待确认提案，可以正常提交。".to_string();
+        }
+        let mut lines = vec!["【当前待确认提案】".to_string()];
+        for record in pending.iter().take(MAX_LINES) {
+            let Ok(payload) = serde_json::from_str::<CodexProposalPayload>(&record.payload) else {
+                continue;
+            };
+            let line = match &payload {
+                CodexProposalPayload::Entity { name, category, .. } => {
+                    format!("实体「{name}」（{}）", label_of(CATEGORY_LABELS, category))
+                }
+                CodexProposalPayload::Entry { entity_name, title, .. } => {
+                    format!("条目「{title}」（实体：{entity_name}）")
+                }
+                CodexProposalPayload::Relation { from_name, to_name, relation, .. } => {
+                    format!("关系 {from_name}→{to_name}：「{relation}」")
+                }
+                CodexProposalPayload::Event { entity_name, title, .. } => {
+                    format!("事件「{title}」（实体：{entity_name}）")
+                }
+            };
+            lines.push(format!("- {}", clip(&line, LINE_CLIP_CHARS)));
+        }
+        if pending.len() > MAX_LINES {
+            lines.push(format!("（其余 {} 条略）", pending.len() - MAX_LINES));
+        }
+        lines.push(
+            "提交新提案前先对照这份清单：清单里已有的内容不要重复提交（重复会被自动去重）。"
+                .to_string(),
+        );
+        lines.join("\n")
+    }
+
+    /// 新提案入库：实体类提案做别名去重（命中记 duplicate_of），
+    /// 与待确认队列里同内容的提案重复时跳过，其余直接入队。
+    /// 返回 None 表示命中待确认队列里的重复提案，未入库。
     fn insert_proposal(
         &self,
         book_id: &str,
         payload: &CodexProposalPayload,
         evidence: &str,
         source: &str,
-    ) -> AppResult<CodexProposalDto> {
+    ) -> AppResult<Option<CodexProposalDto>> {
         let record = self.store.with_conn(|conn| {
-            insert_proposal_record(conn, book_id, payload, evidence, source)
+            Ok(match insert_proposal_record(conn, book_id, payload, evidence, source)? {
+                InsertOutcome::Inserted(record) => Some(record),
+                InsertOutcome::Duplicate(_) => None,
+            })
         })?;
-        to_proposal_dto(record)
+        record.map(|record| to_proposal_dto(record)).transpose()
     }
 
     /// 确认 / 丢弃提案。确认时按类型物化进正式表（patch 允许确认前改字段）。
@@ -727,11 +910,12 @@ impl AppContext {
         }
 
         let prompt = format!(
-            "【作品】《{title}》\n【当前章节】第 {number} 章 {chapter}\n【正文】\n{content}\n\n{task}",
+            "【作品】《{title}》\n【当前章节】第 {number} 章 {chapter}\n【正文】\n{content}\n\n{pending_block}\n\n{task}",
             title = book_record.title,
             number = chapter_number,
             chapter = chapter_record.title,
             content = crate::agent::tail_slice(content, 4000),
+            pending_block = self.pending_proposals_block(book_id),
             task = EXTRACT_TASK,
         );
 
@@ -770,7 +954,13 @@ impl AppContext {
         let proposals = parse_extract_output(&response.content, EXTRACT_MAX_PROPOSALS);
         let mut inserted = Vec::new();
         for (payload, evidence) in proposals {
-            inserted.push(self.insert_proposal(book_id, &payload, &evidence, "extract")?);
+            match self.insert_proposal(book_id, &payload, &evidence, "extract") {
+                Ok(Some(dto)) => inserted.push(dto),
+                // 检验前置拒绝的单条（枚举不识别等）与待确认队列里的重复项
+                // 都跳过，不毁掉整轮提取。
+                Ok(None) | Err(AppError::Validation(_)) => continue,
+                Err(error) => return Err(error),
+            }
         }
         Ok(inserted)
     }
@@ -783,12 +973,13 @@ entry 的 kind 可选：profile/rule/style/note；relation 的 kind 可选：kin
 event 的 kind 可选：found/fall/death/join/leave/breakthrough/custom。\
 若正文没有值得记录的设定信息，输出 []。";
 
-const EXTRACT_TASK: &str = "请从正文提取值得进入设定集的变更，输出 JSON 数组。提案格式：
+const EXTRACT_TASK: &str = "请从正文提取值得进入设定集的变更，输出 JSON 数组。提案格式（字段用 camelCase）：
 {\"type\":\"entity\",\"category\":\"character\",\"name\":\"陈默\",\"aliases\":[\"老陈\"],\"summary\":\"一句话简介\",\"evidence\":\"依据\"}
-{\"type\":\"entry\",\"entity_name\":\"陈默\",\"kind\":\"profile\",\"title\":\"外貌\",\"content\":\"描述\",\"evidence\":\"依据\"}
-{\"type\":\"relation\",\"from_name\":\"A\",\"to_name\":\"B\",\"relation\":\"师徒\",\"kind\":\"belonging\",\"from_chapter\":当前章号,\"evidence\":\"依据\"}
-{\"type\":\"event\",\"entity_name\":\"A\",\"kind\":\"death\",\"title\":\"陨落\",\"detail\":\"经过\",\"chapter_index\":当前章号,\"evidence\":\"依据\"}
-注意：新实体先给 entity 提案；只在关系发生变化（如反目、结盟）时给 relation 提案；不要重复提取已知信息。";
+{\"type\":\"entry\",\"entityName\":\"陈默\",\"kind\":\"profile\",\"title\":\"外貌\",\"content\":\"描述\",\"evidence\":\"依据\"}
+{\"type\":\"relation\",\"fromName\":\"A\",\"toName\":\"B\",\"relation\":\"师徒\",\"kind\":\"belonging\",\"fromChapter\":当前章号,\"evidence\":\"依据\"}
+{\"type\":\"event\",\"entityName\":\"A\",\"kind\":\"death\",\"title\":\"陨落\",\"detail\":\"经过\",\"chapterIndex\":当前章号,\"evidence\":\"依据\"}
+注意：新实体先给 entity 提案；只在关系发生变化（如反目、结盟）时给 relation 提案；不要重复提取已知信息，
+也不要提交【当前待确认提案】清单里已有的内容（同一提案的依据或措辞不同也算重复）。";
 
 /// 宽容解析提取输出：截取首尾方括号内的 JSON 数组，逐条解析，坏条目跳过。
 pub fn parse_extract_output(text: &str, max: usize) -> Vec<(CodexProposalPayload, String)> {
@@ -817,6 +1008,35 @@ pub fn parse_extract_output(text: &str, max: usize) -> Vec<(CodexProposalPayload
         .collect()
 }
 
+/// 提案入库结果：正常入队，或命中待确认队列里的重复提案。
+pub enum InsertOutcome {
+    Inserted(codex::ProposalRecord),
+    /// 已有的同内容待确认提案 id。
+    Duplicate(String),
+}
+
+/// 待确认提案的归一重复键：同类型同主体视为同一条提案。
+/// 这道闸与来源无关——chat 工具提交与 extract 自动提取两条线都从这里过，
+/// 相同内容只会进一次队列。已确认/已丢弃的历史提案不参与比对：
+/// 被丢弃的设定之后重新提出是合理的。
+fn proposal_dup_key(payload: &CodexProposalPayload) -> String {
+    let key = |text: &str| text.trim().to_lowercase();
+    match payload {
+        CodexProposalPayload::Entity { name, .. } => format!("entity|{}", key(name)),
+        CodexProposalPayload::Entry { entity_name, title, .. } => {
+            format!("entry|{}|{}", key(entity_name), key(title))
+        }
+        CodexProposalPayload::Relation { from_name, to_name, relation, .. } => {
+            let (from, to) = (key(from_name), key(to_name));
+            let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+            format!("relation|{lo}|{hi}|{}", key(relation))
+        }
+        CodexProposalPayload::Event { entity_name, title, .. } => {
+            format!("event|{}|{}", key(entity_name), key(title))
+        }
+    }
+}
+
 /// 提案入库（含实体类别名去重）：AppContext 与 propose_codex 工具共用。
 fn insert_proposal_record(
     conn: &rusqlite::Connection,
@@ -824,7 +1044,22 @@ fn insert_proposal_record(
     payload: &CodexProposalPayload,
     evidence: &str,
     source: &str,
-) -> AppResult<codex::ProposalRecord> {
+) -> AppResult<InsertOutcome> {
+    // 检验前置：不合格的提案在这里拒绝（AI 工具会收到明确错误可重试），
+    // 队列里只存归一后的合格数据。
+    let payload = &normalize_and_validate(payload)?;
+    // 待确认队列去重：与任一 pending 提案的归一键相同即判重。
+    let new_key = proposal_dup_key(payload);
+    let pending = codex::list_proposals(conn, book_id, true)?;
+    for existing in pending {
+        let Ok(existing_payload) = serde_json::from_str::<CodexProposalPayload>(&existing.payload)
+        else {
+            continue;
+        };
+        if proposal_dup_key(&existing_payload) == new_key {
+            return Ok(InsertOutcome::Duplicate(existing.id));
+        }
+    }
     let duplicate_of = match payload {
         CodexProposalPayload::Entity { name, aliases, .. } => {
             let mut hit = None;
@@ -850,7 +1085,7 @@ fn insert_proposal_record(
         updated_at: now_iso(),
     };
     codex::insert_proposal(conn, &record)?;
-    Ok(record)
+    Ok(InsertOutcome::Inserted(record))
 }
 
 // ---------- 物化 ----------
@@ -864,6 +1099,9 @@ pub fn materialize(
     source: &str,
     now: &str,
 ) -> AppResult<()> {
+    // 物化前再过一次检验前置：归一枚举并兜住存量不合格提案（中文枚举等），
+    // 新入库的提案理论上是干净的，这里只是同一道闸的防御性复用。
+    let payload = &normalize_and_validate(payload)?;
     let row_source = if source == "manual" { "manual" } else { "ai_extract" };
     match payload {
         CodexProposalPayload::Entity { category, name, aliases, summary } => {
@@ -1230,7 +1468,16 @@ impl AgentTool for ProposeCodexTool {
 
     fn description(&self) -> &str {
         "提交设定变更提案（新实体/新条目/关系变更/新事件），写入待确认队列，不直接修改设定。\
-         入参 JSON：{\"book_id\":\"...\",\"evidence\":\"依据\",...提案字段}。"
+         入参 JSON：{\"book_id\":\"...\",\"evidence\":\"依据\",...提案字段}。\
+         四种提案的字段示例（字段一律 camelCase）：\
+         实体 {\"type\":\"entity\",\"category\":\"character\",\"name\":\"陈默\",\"aliases\":[\"老陈\"],\"summary\":\"一句话简介\"}，\
+         category 必填，可选 character/faction/location/item/creature/concept；\
+         条目 {\"type\":\"entry\",\"entityName\":\"陈默\",\"kind\":\"profile\",\"title\":\"外貌\",\"content\":\"描述\"}；\
+         关系 {\"type\":\"relation\",\"fromName\":\"A\",\"toName\":\"B\",\"relation\":\"师徒\",\"kind\":\"belonging\",\"fromChapter\":1}；\
+         事件 {\"type\":\"event\",\"entityName\":\"A\",\"kind\":\"death\",\"title\":\"陨落\",\"detail\":\"经过\",\"chapterIndex\":1}。\
+         kind 可选值：条目 profile/rule/style/note；关系 kinship/belonging/alliance/hostile/social；\
+         事件 found/fall/death/join/leave/breakthrough/custom。\
+         相同内容的提案会被自动去重，返回 duplicate 时不要再次提交。"
     }
 
     fn parameters(&self) -> Value {
@@ -1239,12 +1486,25 @@ impl AgentTool for ProposeCodexTool {
             "properties": {
                 "book_id": {"type": "string", "description": "书 id"},
                 "evidence": {"type": "string", "description": "一句话依据"},
-                "type": {"type": "string", "description": "提案类型：entity/relation/event/entry"},
-                "name": {"type": "string", "description": "实体或条目名称"},
-                "summary": {"type": "string", "description": "一句话简介"},
-                "entries": {"type": "object", "description": "实体条目（键为条目名）"}
+                "type": {"type": "string", "description": "提案类型：entity/entry/relation/event"},
+                "category": {"type": "string", "description": "entity 必填：character/faction/location/item/creature/concept"},
+                "name": {"type": "string", "description": "entity：实体名称"},
+                "aliases": {"type": "array", "items": {"type": "string"}, "description": "entity：别名列表"},
+                "summary": {"type": "string", "description": "entity：一句话简介"},
+                "entity_name": {"type": "string", "description": "entry/event：所属实体名（entityName）"},
+                "kind": {"type": "string", "description": "entry/relation/event 的类型枚举，见工具说明"},
+                "title": {"type": "string", "description": "entry/event：标题"},
+                "content": {"type": "string", "description": "entry：条目内容"},
+                "detail": {"type": "string", "description": "event：事件经过"},
+                "from_name": {"type": "string", "description": "relation：起点实体名（fromName）"},
+                "to_name": {"type": "string", "description": "relation：终点实体名（toName）"},
+                "relation": {"type": "string", "description": "relation：关系描述（如 师徒）"},
+                "note": {"type": "string", "description": "relation：备注"},
+                "from_chapter": {"type": "integer", "description": "relation：关系生效起始章号（fromChapter）"},
+                "chapter_index": {"type": "integer", "description": "event：事件发生的章号（chapterIndex）"},
+                "story_time": {"type": "string", "description": "event：故事内时间"}
             },
-            "required": ["book_id", "evidence"]
+            "required": ["book_id", "evidence", "type"]
         })
     }
 
@@ -1258,8 +1518,18 @@ impl AgentTool for ProposeCodexTool {
             .to_string();
         let payload: CodexProposalPayload = serde_json::from_value(value.clone())
             .map_err(|error| AppError::Validation(format!("提案格式不合法：{error}")))?;
-        let record =
-            self.store.with_conn(|conn| insert_proposal_record(conn, &book_id, &payload, &evidence, "chat"))?;
-        Ok(json!({ "ok": true, "proposal_id": record.id }).to_string())
+        let output = self.store.with_conn(|conn| {
+            Ok(match insert_proposal_record(conn, &book_id, &payload, &evidence, "chat")? {
+                InsertOutcome::Inserted(record) => json!({ "ok": true, "proposal_id": record.id }),
+                // 重复不是错误：给模型明确回执，避免它把这当失败反复重试。
+                InsertOutcome::Duplicate(existing) => json!({
+                    "ok": true,
+                    "duplicate": true,
+                    "proposal_id": existing,
+                    "message": "相同内容的提案已在待确认队列中，无需重复提交。"
+                }),
+            })
+        })?;
+        Ok(output.to_string())
     }
 }

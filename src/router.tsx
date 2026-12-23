@@ -16,7 +16,6 @@ export const router = createHashRouter([
     children: [
       { path: 'workbench', handle: { label: '工作台' }, element: <WorkbenchPage /> },
       { path: 'codex', handle: { label: '设定集' }, element: <CodexPage /> },
-      { path: 'versions', handle: { label: '版本' }, element: <PlaceholderPage /> },
       { path: 'ops', handle: { label: '运营 & 数据' }, element: <PlaceholderPage /> },
       { path: 'settings', handle: { label: '设置' }, element: <SettingsPage /> },
       { path: '*', element: <Navigate to="/workbench" replace /> },

@@ -240,6 +240,9 @@ pub struct GenerationResult {
     pub usage_id: String,
     /// 用户主动中断时为 true，`content` 是已经流出的部分。
     pub cancelled: bool,
+    /// react 工具轮次耗尽被截断：前端据此展示「轮次耗尽」提示与继续按钮。
+    #[serde(default)]
+    pub exhausted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,8 +425,14 @@ pub struct CodexBundle {
 }
 
 /// 提案载荷：AI 一律用实体名引用，物化时解析为 id。
+/// 线上格式统一 camelCase（与前端 TS 类型一致）；alias 兼容库里已存的
+/// snake_case 旧数据与 AI 沿用旧示例的输出。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum CodexProposalPayload {
     Entity {
         category: String,
@@ -434,6 +443,7 @@ pub enum CodexProposalPayload {
         summary: String,
     },
     Entry {
+        #[serde(alias = "entity_name")]
         entity_name: String,
         #[serde(default)]
         kind: String,
@@ -442,25 +452,31 @@ pub enum CodexProposalPayload {
         content: String,
     },
     Relation {
+        #[serde(alias = "from_name")]
         from_name: String,
+        #[serde(alias = "to_name")]
         to_name: String,
         relation: String,
         #[serde(default)]
         kind: String,
         #[serde(default)]
         note: String,
-        #[serde(default = "default_relation_from_chapter")]
+        #[serde(
+            default = "default_relation_from_chapter",
+            alias = "from_chapter"
+        )]
         from_chapter: i64,
     },
     Event {
+        #[serde(alias = "entity_name")]
         entity_name: String,
         kind: String,
         title: String,
         #[serde(default)]
         detail: String,
-        #[serde(default)]
+        #[serde(default, alias = "chapter_index")]
         chapter_index: Option<i64>,
-        #[serde(default)]
+        #[serde(default, alias = "story_time")]
         story_time: String,
     },
 }

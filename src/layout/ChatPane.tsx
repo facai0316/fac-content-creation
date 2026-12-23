@@ -1,6 +1,7 @@
 import { Stack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
 import { ResizeHandle, useResizable } from '@astryxdesign/core/Resizable';
+import type { CSSProperties } from 'react';
 import {
   selectSelectedBook,
   selectSelectedChapter,
@@ -32,7 +33,15 @@ export function ChatPane() {
       <Stack
         className={`chat-side${isOpen ? '' : ' is-collapsed'}`}
         direction="vertical"
-        style={{ flexBasis: isOpen ? chat.size : 0 }}
+        style={
+          {
+            flexBasis: isOpen ? chat.size : 0,
+            // 栏宽注入 CSS 变量：WKWebView 下 flex/固有宽度约束不可靠，
+            // 过程条等需要用栏宽 px 做硬 max-width（见 app.css）。
+            // 剪掉 50px 补偿栏内边距等开销，先按经验值取。
+            '--chat-w': `calc(${typeof chat.size === 'number' ? `${chat.size}px` : chat.size} - 50px)`,
+          } as CSSProperties
+        }
         aria-hidden={!isOpen}>
         {book ? (
           <ChatPanel book={book} chapter={chapter} />

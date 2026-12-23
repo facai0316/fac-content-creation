@@ -1,11 +1,14 @@
 import { create } from 'zustand';
 
-/** 右侧副栏（章节/设定/版本）当前 tab：跨页面可切换（如对话里的「去查看」）。 */
-export type SideTab = 'outline' | 'codex' | 'versions';
+/** 右侧副栏（章节/设定/提案）当前 tab：跨页面可切换（如对话里的「去查看」）。 */
+export type SideTab = 'outline' | 'codex' | 'proposals';
 
 type UiState = {
   isBookDropOpen: boolean;
   isNewBookOpen: boolean;
+  /** 正在编辑/待删除的书籍 id；null 表示对话框关闭。 */
+  editingBookId: string | null;
+  deletingBookId: string | null;
   isChapterDialogOpen: boolean;
   isListCollapsed: boolean;
   isChatOpen: boolean;
@@ -14,6 +17,10 @@ type UiState = {
   closeBookDrop: () => void;
   openNewBook: () => void;
   closeNewBook: () => void;
+  openEditBook: (id: string) => void;
+  closeEditBook: () => void;
+  openDeleteBook: (id: string) => void;
+  closeDeleteBook: () => void;
   openChapterDialog: () => void;
   closeChapterDialog: () => void;
   toggleListCollapse: () => void;
@@ -27,6 +34,8 @@ type UiState = {
 export const useUiStore = create<UiState>()((set) => ({
   isBookDropOpen: false,
   isNewBookOpen: false,
+  editingBookId: null,
+  deletingBookId: null,
   isChapterDialogOpen: false,
   isListCollapsed: true,
   isChatOpen: true,
@@ -36,6 +45,10 @@ export const useUiStore = create<UiState>()((set) => ({
   closeBookDrop: () => set({ isBookDropOpen: false }),
   openNewBook: () => set({ isNewBookOpen: true }),
   closeNewBook: () => set({ isNewBookOpen: false }),
+  openEditBook: (id) => set({ editingBookId: id }),
+  closeEditBook: () => set({ editingBookId: null }),
+  openDeleteBook: (id) => set({ deletingBookId: id }),
+  closeDeleteBook: () => set({ deletingBookId: null }),
   openChapterDialog: () => set({ isChapterDialogOpen: true }),
   closeChapterDialog: () => set({ isChapterDialogOpen: false }),
   toggleListCollapse: () =>

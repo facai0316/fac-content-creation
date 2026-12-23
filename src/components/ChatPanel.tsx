@@ -80,7 +80,8 @@ function AgentStepsBar({ steps }: { steps: ChatStep[] }) {
       key: `${index}-${step.label}`,
       name,
       target: rest.join('：') || undefined,
-      status: 'complete' as const,
+      status: step.failed ? ('error' as const) : ('complete' as const),
+      errorMessage: step.failed ? step.detail : undefined,
     };
   });
   const running = steps.some((step) => step.kind === 'thinking' && step.running);
@@ -129,10 +130,12 @@ function AssistantBody({
   message,
   onConfirmCard,
   onDiscardCard,
+  onContinue,
 }: {
   message: ChatMessageModel;
   onConfirmCard: (messageId: string, cardIndex: number) => void;
   onDiscardCard: (messageId: string, cardIndex: number) => void;
+  onContinue: () => void;
 }) {
   const cards = message.cards ?? [];
   const duplicatedByCard = cards.some((card) => card.text === message.content);
@@ -162,6 +165,18 @@ function AssistantBody({
         <Text type="supporting" color="secondary">
           已中断，保留已生成内容。
         </Text>
+      ) : null}
+
+      {/* 轮次耗尽：工具循环被截断，作者可一键继续。 */}
+      {message.exhausted && !message.streaming ? (
+        <Banner
+          status="warning"
+          collapsible={false}
+          title="工具轮次已达上限，这条回复可能不完整"
+          endContent={
+            <Button label="点击继续" size="sm" variant="primary" onClick={onContinue} />
+          }
+        />
       ) : null}
 
       {message.errorText ? (
@@ -214,11 +229,11 @@ export function ChatPanel({
   });
   const [input, setInput] = useState('');
   const [mode, setMode] = useState<ComposerMode>('discuss');
-  // 提案「去查看」：跳回工作台，右侧副栏自动展开并切到「设定」。
+  // 提案「去查看」：跳回工作台，右侧副栏自动展开并切到「提案」。
   const navigate = useNavigate();
   const viewProposals = () => {
     const ui = useUiStore.getState();
-    ui.setSideTab('codex');
+    ui.setSideTab('proposals');
     ui.openList();
     navigate('/workbench');
   };
@@ -229,6 +244,12 @@ export function ChatPanel({
   const pendingProposalCount = proposals.filter(
     (proposal) => proposal.status === 'pending',
   ).length;
+  // 提案数据随面板挂载即拉取：banner 不依赖「设定」页签是否打开过。
+  // 与 ProposalSidePanel 的加载可能重复，两次全量拉取开销可接受。
+  const loadBook = useCodexStore((state) => state.loadBook);
+  useEffect(() => {
+    void loadBook(book.id);
+  }, [book.id, loadBook]);
   // 外部滚动容器：让 ChatLayout 切到 fixed-dock 模式，dock 悬浮在栏底而非贴在
   // 滚动容器边缘，composer 的阴影才能溢出栏边铺到底板（包含块由 .chat-side 的
   // transform 提供，见 app.css）。
@@ -247,10 +268,10 @@ export function ChatPanel({
     }
   };
 
-  // 供应商与模型列表来自设置页的配置；面板常驻挂载，靠回到工作台时重拉来跟上配置变化。
+  // 供应商与模型列表来自设置页的配置；面板常驻挂载，但可能在任意路由下重挂载
+  // （热更新、删书重建等），因此挂载即拉取，路由切换时重拉以跟上配置变化。
   const location = useLocation();
   useEffect(() => {
-    if (location.pathname !== '/workbench') return;
     let alive = true;
     void api.listProviders().then((groups) => {
       if (alive) setModels(groups.flatMap((group) => group.models));
@@ -430,7 +451,11 @@ export function ChatPanel({
           {messages.map((message) =>
             message.role === 'user' ? (
               <ChatMessage key={message.id} sender="user">
-                <ChatMessageBubble>{message.content}</ChatMessageBubble>
+                <ChatMessageBubble width="100%">
+                  <Markdown density="compact">
+                    {normalizeMarkdown(message.content)}
+                  </Markdown>
+                </ChatMessageBubble>
               </ChatMessage>
             ) : (
               <ChatMessage
@@ -455,6 +480,7 @@ export function ChatPanel({
                   message={message}
                   onConfirmCard={confirmCard}
                   onDiscardCard={discardCard}
+                  onContinue={() => void send('chat', '请继续', modelId)}
                 />
               </ChatMessage>
             ),

@@ -3,7 +3,6 @@ import { Icon } from '@astryxdesign/core/Icon';
 import {
   BookOpenIcon,
   ChartBarIcon,
-  ClockIcon,
   Cog6ToothIcon,
   Squares2X2Icon,
 } from '@heroicons/react/24/outline';
@@ -11,7 +10,6 @@ import {
 const TOP_ITEMS: { to: string; label: string; icon: typeof Squares2X2Icon }[] = [
   { to: '/workbench', label: '工作台', icon: Squares2X2Icon },
   { to: '/codex', label: '设定集', icon: BookOpenIcon },
-  { to: '/versions', label: '版本', icon: ClockIcon },
   { to: '/ops', label: '运营&数据', icon: ChartBarIcon },
 ];
 

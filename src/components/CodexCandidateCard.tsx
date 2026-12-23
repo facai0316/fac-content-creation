@@ -80,7 +80,10 @@ export function CodexCandidateCard({
       className="codex-card"
       direction="vertical"
       gap={2}
-      style={{ '--card-tone': `rgba(var(--semi-${tone}-0), 1)` } as CSSProperties}>
+      style={{
+        '--card-tone': `rgba(var(--semi-${tone}-0), 1)`,
+        '--card-tone-deep': `rgba(var(--semi-${tone}-8), 1)`,
+      } as CSSProperties}>
       <Stack direction="horizontal" gap={1.5} vAlign="center">
         <ToneBadge color={tone} label={TYPE_LABEL[payload.type]} />
         <Text type="supporting" color="secondary">

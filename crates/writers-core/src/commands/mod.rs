@@ -23,7 +23,8 @@ pub mod codex;
 /// 讨论模式的 react 指导：查证设定、变更走提案，正文产出走提交卡等作者确认。
 const REACT_CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨论创作。\
 回答简洁可用。提到设定相关的事实前，先用工具查询设定集核实；\
-讨论中产生新设定或设定变更时，调用 propose_codex 提交提案，不要在回答里直接断言设定。\
+讨论中产生新设定或设定变更时，调用 propose_codex 提交提案（提交前对照【当前待确认提案】清单，\
+清单里已有的内容不要重复提交），不要在回答里直接断言设定。\
 作者想让你直接写正文时：续写调用 continue_writing、改写调用 rewrite_text，\
 正文一律通过工具提交、由作者确认后再进稿件，提交后不要在回答里复述正文。";
 
@@ -354,6 +355,39 @@ impl AppContext {
         })
     }
 
+    /// 编辑书籍基础信息（书名/副标题/简介）；状态与创建时间保持不变。
+    pub fn update_book(&self, id: &str, input: BookInput) -> AppResult<BookDto> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err(AppError::Validation("书名不能为空".to_string()));
+        }
+        let mut record = self
+            .store
+            .with_conn(|conn| book::find(conn, id))?
+            .ok_or_else(|| AppError::NotFound(format!("书籍 {id}")))?;
+        record.book.title = title;
+        record.book.subtitle = input
+            .subtitle
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        record.book.synopsis = input
+            .synopsis
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        record.book.updated_at = now_iso();
+        self.store.with_conn(|conn| book::update(conn, &record.book))?;
+        Ok(BookDto {
+            id: record.book.id,
+            title: record.book.title,
+            subtitle: record.book.subtitle,
+            synopsis: record.book.synopsis,
+            status: record.book.status,
+            chapter_count: record.chapter_count,
+            created_at: record.book.created_at,
+            updated_at: record.book.updated_at,
+        })
+    }
+
     pub fn delete_book(&self, id: &str) -> AppResult<()> {
         let affected = self.store.with_conn(|conn| book::delete(conn, id))?;
         if affected == 0 {
@@ -650,6 +684,7 @@ impl AppContext {
                 },
                 &mut |_| {},
             )
+            .map(|response| (response, false))
         };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let cancelled = token.load(Ordering::Relaxed);
@@ -664,7 +699,7 @@ impl AppContext {
 
         let prompt_tokens = estimate_tokens(&prompt_text) as u32;
         match streamed {
-            Ok(response) => {
+            Ok((response, exhausted)) => {
                 let prompt_tokens = response.prompt_tokens.unwrap_or(prompt_tokens);
                 let completion_tokens = response
                     .completion_tokens
@@ -685,6 +720,7 @@ impl AppContext {
                     elapsed_ms,
                     usage_id,
                     cancelled,
+                    exhausted,
                 })
             }
             Err(error) => {
@@ -714,7 +750,7 @@ impl AppContext {
         token: &AtomicBool,
         on_delta: &mut dyn FnMut(&str),
         on_step: &mut dyn FnMut(AgentStep),
-    ) -> AppResult<crate::llm::ChatResponse> {
+    ) -> AppResult<(crate::llm::ChatResponse, bool)> {
         // build_generation_messages 的首元素是通用 system，react 循环换成带工具说明的
         // system；中间的历史轮次保留，末尾的 user 消息作为任务提示。
         let mut iter = messages.into_iter();
@@ -727,19 +763,16 @@ impl AppContext {
             _ => REACT_CHAT_SYSTEM,
         };
         let system = format!(
-            "{guidance}\n\n当前书籍 ID：{}。工具入参里的 book_id 一律用这个值。",
-            request.book_id
+            "{guidance}\n\n当前书籍 ID：{}。工具入参里的 book_id 一律用这个值。\n\n{}",
+            request.book_id,
+            self.pending_proposals_block(&request.book_id)
         );
 
-        // 搭设一批要产出多条提案，步数放宽；讨论查证几次就该作答。
-        let max_steps = if request.action == GenerationAction::Setup {
-            12
-        } else {
-            4
-        };
+        // 工具失败会消耗轮次重试，步数给足避免模型被迫中途收尾；
+        // 耗尽时前端有「轮次耗尽」提示，作者可点击继续。
         let service = AgentService::new(gateway)
             .with_tools(react_tools(Arc::clone(&self.store), request.action))
-            .with_max_steps(max_steps);
+            .with_max_steps(200);
         let task = AgentTask {
             model: model_record.name.clone(),
             temperature: model_record.temperature,
@@ -768,6 +801,7 @@ impl AppContext {
                         kind: "thinking".to_string(),
                         label: "思考".to_string(),
                         detail: Some(thinking_buf.clone()),
+                        failed: false,
                         card: None,
                     });
                 }
@@ -781,6 +815,7 @@ impl AppContext {
                             kind: "card".to_string(),
                             label: if card_kind == "rewrite" { "改写卡" } else { "续写卡" }.to_string(),
                             detail: None,
+                            failed: false,
                             card: Some(GenerationCard {
                                 kind: card_kind.to_string(),
                                 text,
@@ -793,11 +828,12 @@ impl AppContext {
                             kind: "tool_call".to_string(),
                             label: tool_step_label(&name, input),
                             detail: None,
+                            failed: false,
                             card: None,
                         });
                     }
                 }
-                AgentStreamEvent::ToolResult { name, summary, .. } => {
+                AgentStreamEvent::ToolResult { name, summary, is_error } => {
                     // 提交卡的结果只是给模型的回执，不再外发状态行。
                     if card_tool_kind(&name).is_none() {
                         on_step(AgentStep {
@@ -805,19 +841,23 @@ impl AppContext {
                             kind: "tool_result".to_string(),
                             label: summary.to_string(),
                             detail: None,
+                            failed: is_error,
                             card: None,
                         });
                     }
                 }
             },
         )?;
-        Ok(crate::llm::ChatResponse {
-            content: outcome.content,
-            tool_calls: Vec::new(),
-            prompt_tokens: (outcome.prompt_tokens > 0).then_some(outcome.prompt_tokens),
-            completion_tokens: (outcome.completion_tokens > 0)
-                .then_some(outcome.completion_tokens),
-        })
+        Ok((
+            crate::llm::ChatResponse {
+                content: outcome.content,
+                tool_calls: Vec::new(),
+                prompt_tokens: (outcome.prompt_tokens > 0).then_some(outcome.prompt_tokens),
+                completion_tokens: (outcome.completion_tokens > 0)
+                    .then_some(outcome.completion_tokens),
+            },
+            outcome.exhausted,
+        ))
     }
 
     /// 标记中断：流读取循环会在下一个增量处停下，并保留已生成内容。

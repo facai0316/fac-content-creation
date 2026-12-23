@@ -8,7 +8,7 @@ import {
   SegmentedControl,
   SegmentedControlItem,
 } from '@astryxdesign/core/SegmentedControl';
-import { BookOpenIcon, ClockIcon, PlusIcon } from '@heroicons/react/24/outline';
+import { BookOpenIcon, PlusIcon } from '@heroicons/react/24/outline';
 import {
   selectSelectedBook,
   selectSelectedChapter,
@@ -17,11 +17,12 @@ import {
 import { useUiStore, type SideTab } from '../stores/uiStore';
 import { StatusBadge } from './StatusBadge';
 import { CodexSidePanel } from './CodexSidePanel';
+import { ProposalSidePanel } from './ProposalSidePanel';
 
 const TABS: { key: SideTab; label: string }[] = [
   { key: 'outline', label: '章节' },
   { key: 'codex', label: '设定' },
-  { key: 'versions', label: '版本' },
+  { key: 'proposals', label: '提案' },
 ];
 
 /** 侧栏占位：图标 + 说明文案。 */
@@ -118,12 +119,8 @@ export function RightPanel() {
               </List>
             )}
           </Stack>
-        ) : activeTab === 'versions' ? (
-          <SideEmpty icon={ClockIcon}>
-            本章还没有历史版本
-            <br />
-            自动保存只更新当前稿，版本快照在下一版接入
-          </SideEmpty>
+        ) : activeTab === 'proposals' ? (
+          <ProposalSidePanel />
         ) : activeTab === 'codex' ? (
           <CodexSidePanel />
         ) : null}

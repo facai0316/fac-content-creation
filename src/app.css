@@ -184,12 +184,16 @@ body {
   padding-bottom: 12px;
 }
 
-.topbar-sep,
-.ws-sep {
+.topbar-sep {
   width: 1px;
   height: 16px;
   /* 奶油色（主题 token，深浅色自适应）。 */
   background: var(--color-line);
+}
+
+/* 设定集顶栏：展开按钮后的分隔线与标题之间多留一口气。 */
+.codex-head-sep {
+  margin-inline-end: var(--spacing-3);
 }
 
 /* 选书触发器：avatar + 书名 + 下拉箭头的奶油色胶囊。 */
@@ -627,6 +631,47 @@ body {
   font-size: 10px;
 }
 
+/* 行尾编辑/删除：默认隐藏，悬停行时顶掉「当前」徽标出现。 */
+.bd-actions {
+  position: absolute;
+  right: 8px;
+  display: none;
+}
+
+.bd-row {
+  position: relative;
+}
+
+.bd-row:hover .bd-actions,
+.bd-row:focus-within .bd-actions {
+  display: flex;
+}
+
+.bd-row.is-current:hover .bd-now,
+.bd-row.is-current:focus-within .bd-now {
+  visibility: hidden;
+}
+
+.bd-action {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-background-surface);
+  color: var(--color-text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.bd-action:hover {
+  color: var(--color-text-primary);
+  border-color: var(--color-text-secondary);
+}
+
+.bd-action.is-danger:hover {
+  color: var(--color-text-error);
+  border-color: var(--color-border-error);
+}
+
 .bd-create {
   width: 100%;
   height: 31px;
@@ -669,13 +714,14 @@ body {
   flex-direction: column;
 }
 
-/* 卡片统一 header：左面包屑；右侧保存状态 · 字数 + 三个图标按钮。 */
+/* 卡片统一 header：左面包屑；右侧保存状态 · 字数 + 三个图标按钮。
+   上下左右各留 --spacing-3，右侧控件与左上角面包屑共享同一 12px 呼吸感。 */
 .ws-header {
-  flex: 0 0 36px;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: var(--spacing-1-5);
-  padding: 0 var(--spacing-3);
+  padding: var(--spacing-3);
 }
 
 .ws-header .spacer {
@@ -797,33 +843,31 @@ body {
 }
 
 /* ---------- 设定集 ---------- */
-/* 右栏提案卡：去边框，底色跟类型徽标同色系的 -0（--card-tone 由组件传入），
-   不透明铺满。AI 提案一律先等确认。 */
+/* 右栏提案卡：去边框，底色跟类型徽标同色系（--card-tone/-deep 由组件传入
+   -0 亮盘与 -8 深盘）。亮色用 -0 不透明铺满；暗色用 -8 半透明（30%），
+   让下面的深色底板透出来，同色相的深盘不会糊成亮补丁。AI 提案一律先等确认。 */
 .codex-card {
   width: 100%;
   padding: 10px 12px;
   border-radius: 10px;
-  background: var(--card-tone, var(--color-candidate-soft));
+  background: light-dark(
+    var(--card-tone, var(--color-candidate-soft)),
+    color-mix(in srgb, var(--card-tone-deep, var(--color-accent)) 30%, transparent)
+  );
 }
 
-/* 设定集页：左列表 + 右详情，均滚动在卡片视口内。 */
-.codex-body {
-  flex: 1;
-  min-height: 0;
-  padding: var(--spacing-1) var(--spacing-4) var(--spacing-3);
+/* 设定集页：侧栏拉通卡片全高（搜索在顶、列表自滚、折叠按钮在底），
+   右列是顶栏 + 内容区。折叠时侧栏彻底消失（0 宽、分隔线一并收起），
+   展开入口换到顶栏。侧栏与右列的间距用 margin，收起时归零不留残缝。 */
+.codex-shell {
+  overflow: hidden;
 }
 
-/* 左侧实体列表：由主面板右上角的按钮折叠，滑合动画与工作台列表同口径。
-   与详情的间距用 margin，收起时归零，边不留残缝。 */
-.codex-list {
+.codex-sidebar {
   flex: 0 0 240px;
-  width: 240px;
   min-width: 0;
   min-height: 0;
-  overflow: auto;
   margin-right: var(--spacing-3);
-  gap: var(--spacing-1);
-  padding-right: var(--spacing-2);
   border-right: 1px solid var(--color-border);
   opacity: 1;
   visibility: visible;
@@ -834,7 +878,7 @@ body {
     visibility 0s linear;
 }
 
-.codex-list.is-collapsed {
+.codex-sidebar.is-collapsed {
   flex-basis: 0;
   margin-right: 0;
   border-right-width: 0;
@@ -847,15 +891,90 @@ body {
     visibility 0s var(--duration-fast);
 }
 
+/* 侧栏滚动区：搜索框吸顶，分组列表自滚；顶部留白与右列顶栏对齐。 */
+.codex-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--spacing-3) var(--spacing-2) var(--spacing-2) var(--spacing-3);
+}
+
+/* 侧栏底栏：折叠按钮固定左下角。 */
+.codex-side-foot {
+  flex: 0 0 auto;
+  padding: var(--spacing-1) var(--spacing-2) var(--spacing-2) var(--spacing-2);
+}
+
+/* 右列：顶栏 + 内容区，内容区自己滚动。 */
+.codex-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
 .codex-detail {
   flex: 1;
   min-width: 0;
   min-height: 0;
   overflow: auto;
+  padding: 0 var(--spacing-4) var(--spacing-3) 0;
 }
 
-.codex-form {
-  max-width: 420px;
+/* 侧栏收起后：侧栏原有的左间距一并归零，各页签内容会贴到卡片左缘，
+   给内容区补回与右侧同宽的留白。 */
+.codex-detail.is-collapsed {
+  padding-left: var(--spacing-4);
+}
+
+/* 实体 Banner：在通用色卡底上多留一点呼吸空间。 */
+.codex-banner {
+  padding: var(--spacing-3);
+}
+
+/* 别名标签行：Token 多了能换行，输入框固定宽不参与挤压。 */
+.codex-alias-row {
+  flex-wrap: wrap;
+}
+
+/* 详情 grid 卡片视图：自动换列，卡片可点开详情弹窗。
+   卡片底色复用 .codex-card 的 Semi 色卡方案（-0 亮盘 / -8 深盘 30% 透明）。 */
+.codex-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--spacing-2);
+  width: 100%;
+}
+
+.codex-grid-card {
+  cursor: pointer;
+  transition: box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.codex-grid-card:hover {
+  box-shadow: inset 0 0 0 999px
+    light-dark(rgba(0, 0, 0, 0.04), rgba(255, 255, 255, 0.06));
+}
+
+/* 卡片标题：单行省略，把空间让给右侧徽标。 */
+.codex-card-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 卡片正文预览：每行最多三行，超出省略，完整内容在详情弹窗里看。 */
+.codex-card-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+/* 卡片底栏：删除按钮钉在右下角（grid 等高时对齐）。 */
+.codex-card-foot {
+  margin-top: auto;
 }
 
 /* ---------- 设定集图谱 / 时间轴 ---------- */
@@ -991,9 +1110,31 @@ body {
   opacity: 0.4;
 }
 
-/* 过程条占满栏宽：思考行文本滚动时行宽变化不再挤压下方气泡宽度。 */
+/* 过程条锁宽：折叠态用 grid-template-rows: 0fr 收起内容，但被收起的
+   内容层仍参与布局——思考行的 nowrap 截断片段（48 字）在 WKWebView 下
+   按 min-content 把整条撑出栏外（实测折叠态溢出、展开态正常）。
+   整条钳在栏宽内并裁剪溢出，同时抹掉它对消息列的 min-content 贡献。 */
 .chat-agent-steps {
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  /* 栏宽 px 硬钳（--chat-w 由 ChatPane 注入）：WKWebView 下 flex 收缩与
+     min-width:0 对固有宽度的收敛都不可靠（Chromium 实测正常），px 上限
+     会压过 min-width:auto 的内容下限，是任何引擎都必须遵守的硬约束。 */
+  max-width: var(--chat-w, 100%);
+}
+
+/* WKWebView 兜底：截断 span 的 flex 收缩在 WebKit 下不可靠（Chromium 实测
+   正常截断、WebKit 仍按 nowrap 全宽排版并把行撑出栏外）。max-width 会压过
+   min-width:auto 的内容下限，逐层硬钳盒宽，任何引擎都不会再撑破。 */
+.chat-agent-steps > div,
+.chat-agent-steps > div > div {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.chat-agent-steps span {
+  max-width: 100%;
 }
 
 /* 助手消息列锚定到栏宽：astryx 的 ChatMessage 内容列默认随内容收缩，
@@ -1001,6 +1142,8 @@ body {
    宽度基准改成稳定的栏宽。 */
 .chat-scroll .astryx-chat-message[data-sender='assistant'] {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chat-scroll .astryx-chat-message[data-sender='assistant'] > div:last-child {
@@ -1015,6 +1158,21 @@ body {
   border-radius: var(--radius-inner);
   background: var(--color-background-muted);
   font-size: 0.9em;
+}
+
+/* 长内容兜底：连续西文/链接等不可断 token 在气泡内折行，不把列撑出栏外。 */
+.chat-scroll .astryx-chat-message {
+  overflow-wrap: break-word;
+}
+
+/* 消息区锁宽链：messageArea（flex-shrink:0、无 min-width 约束）与中间包装
+   层的 min-width:auto 会被 nowrap 截断行的内容固有宽度撑破——min-width:0
+   只让元素自己能缩，不会缩小它对上层固有宽度的贡献。min-content 从过程条
+   一路传上来，整个消息区按内容宽排版、右侧被 .chat-scroll 裁掉。逐层钳回。 */
+.chat-scroll .astryx-chat-layout > div,
+.chat-scroll .astryx-chat-layout > div > div,
+.chat-scroll .astryx-chat-layout > div > div > div {
+  min-width: 0;
 }
 
 /* ---------- 续写/改写提交卡 ---------- */

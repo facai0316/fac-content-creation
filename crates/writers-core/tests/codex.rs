@@ -342,6 +342,134 @@ fn decide_proposal_confirms_and_discards() {
     assert!(matches!(err, AppError::Validation(_)));
 }
 
+/// 检验前置：中文枚举别名入库即归一，未知枚举入库即拒绝；
+/// 确认（物化）时不应再有任何枚举障碍。
+#[test]
+fn proposal_ingestion_validates_and_normalizes() {
+    use writers_core::agent::AgentTool;
+
+    let (ctx, book_id, _, _) = fixture();
+    let tool = codex_agent_tools(ctx.store())
+        .into_iter()
+        .find(|tool| tool.name() == "propose_codex")
+        .expect("propose_codex 工具");
+
+    // 中文类别「人物」入库即归一为 character，确认直接成功。
+    let output = tool
+        .call(&format!(
+            r#"{{"book_id":"{book_id}","evidence":"他出场了","type":"entity","category":"人物","name":"陆迟","summary":"男主"}}"#
+        ))
+        .expect("中文类别提案应入库");
+    for proposal in ctx.codex_proposals(&book_id).expect("提案列表") {
+        println!("DEBUG stored payload: {:?}", proposal.payload);
+    }
+    let proposal_id = serde_json::from_str::<serde_json::Value>(&output)
+        .expect("输出 JSON")["proposal_id"]
+        .as_str()
+        .expect("proposal_id")
+        .to_string();
+    ctx.decide_codex_proposal(
+        &book_id,
+        &proposal_id,
+        CodexProposalDecision {
+            confirmed: true,
+            patch: None,
+        },
+    )
+    .expect("确认提案");
+    let lu = ctx
+        .codex_entities(&book_id)
+        .expect("实体列表")
+        .into_iter()
+        .find(|entity| entity.name == "陆迟")
+        .expect("陆迟");
+    assert_eq!(lu.category, "character", "中文类别应归一为规范值");
+
+    // 未知类别在入库前就拒绝，队列里不出现不合格数据。
+    let err = tool
+        .call(&format!(
+            r#"{{"book_id":"{book_id}","evidence":"门派设定","type":"entity","category":"门派","name":"听风楼","summary":"情报组织"}}"#
+        ))
+        .unwrap_err();
+    assert!(matches!(err, AppError::Validation(_)));
+    assert!(
+        ctx.codex_proposals(&book_id)
+            .expect("提案列表")
+            .is_empty(),
+        "被拒绝的提案不应进入待确认队列"
+    );
+}
+
+#[test]
+fn proposal_ingestion_dedupes_pending_duplicates() {
+    use writers_core::agent::AgentTool;
+
+    let (ctx, book_id, _, _) = fixture();
+    let tool = codex_agent_tools(ctx.store())
+        .into_iter()
+        .find(|tool| tool.name() == "propose_codex")
+        .expect("propose_codex 工具");
+
+    // 实体：首次入库，同名（含中文类别变体、空白差异）第二次命中去重回执。
+    tool.call(&format!(
+        r#"{{"book_id":"{book_id}","evidence":"出场了","type":"entity","category":"character","name":"重生者","summary":"外来者"}}"#
+    ))
+    .expect("首次入库");
+    let second = tool
+        .call(&format!(
+            r#"{{"book_id":"{book_id}","evidence":"又出场了","type":"entity","category":"人物","name":" 重生者 ","summary":"另一种描述"}}"#
+        ))
+        .expect("重复提交应返回回执而非报错");
+    let value = serde_json::from_str::<serde_json::Value>(&second).expect("输出 JSON");
+    assert_eq!(value["duplicate"], serde_json::json!(true), "应判重");
+    assert_eq!(
+        ctx.codex_proposals(&book_id).expect("提案列表").len(),
+        1,
+        "重复实体提案不应入队"
+    );
+
+    // 条目：同一实体名 + 标题判重，不同标题不拦。
+    tool.call(&format!(
+        r#"{{"book_id":"{book_id}","evidence":"依据","type":"entry","entityName":"重生者","title":"出身","content":"来自平行空间"}}"#
+    ))
+    .expect("条目首次入库");
+    let entry_dup = tool
+        .call(&format!(
+            r#"{{"book_id":"{book_id}","evidence":"依据","type":"entry","entityName":"重生者","title":" 出身 ","content":"换个说法"}}"#
+        ))
+        .expect("条目重复返回回执");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&entry_dup).expect("输出 JSON")["duplicate"],
+        serde_json::json!(true)
+    );
+    tool.call(&format!(
+        r#"{{"book_id":"{book_id}","evidence":"依据","type":"entry","entityName":"重生者","title":"能力","content":"时间回溯"}}"#
+    ))
+    .expect("不同标题的条目应正常入库");
+
+    // 关系：无序端点对 + 关系描述判重，交换 from/to 也算同一条。
+    tool.call(&format!(
+        r#"{{"book_id":"{book_id}","evidence":"依据","type":"relation","fromName":"重生者","toName":"沈砚","relation":"对手","kind":"hostile"}}"#
+    ))
+    .expect("关系首次入库");
+    let relation_dup = tool
+        .call(&format!(
+            r#"{{"book_id":"{book_id}","evidence":"依据","type":"relation","fromName":"沈砚","toName":"重生者","relation":"对手"}}"#
+        ))
+        .expect("关系重复返回回执");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&relation_dup).expect("输出 JSON")["duplicate"],
+        serde_json::json!(true)
+    );
+
+    // 队列最终只有 4 条：实体 1 + 条目 2 + 关系 1。
+    assert_eq!(
+        ctx.codex_proposals(&book_id).expect("提案列表").len(),
+        4,
+        "重复提案全部被闸掉"
+    );
+}
+
 #[test]
 fn extract_output_parser_is_lenient() {
     let text = r#"好的，以下是提取结果：

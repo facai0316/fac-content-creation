@@ -11,21 +11,16 @@ import {
 } from '../stores/workspaceStore';
 import { useEditorStore } from '../stores/editorStore';
 import { useCodexStore } from '../stores/codexStore';
-import { CodexCandidateCard } from './CodexCandidateCard';
 import { CATEGORY_LABEL } from './codexLabels';
-import type { CodexProposal } from '../api/types';
 
-/** 右栏「设定」tab：上半是本章注入预览，下半是待确认候选。 */
+/** 右栏「设定」tab：本章注入预览（AI 现在知道的设定）。 */
 export function CodexSidePanel() {
   const book = useWorkspaceStore(selectSelectedBook);
   const chapter = useWorkspaceStore(selectSelectedChapter);
   const content = useEditorStore((state) => state.content);
   const loadBook = useCodexStore((state) => state.loadBook);
   const loadPreview = useCodexStore((state) => state.loadPreview);
-  const decideProposal = useCodexStore((state) => state.decideProposal);
   const preview = useCodexStore((state) => state.preview);
-  const entities = useCodexStore((state) => state.entities);
-  const proposals = useCodexStore((state) => state.proposals);
 
   // 换书/打开 tab 时加载设定数据。
   useEffect(() => {
@@ -45,23 +40,11 @@ export function CodexSidePanel() {
       <Stack className="side-empty" hAlign="center" vAlign="center" gap={2}>
         <Icon icon={BookOpenIcon} size="sm" color="secondary" />
         <Text type="supporting" color="secondary">
-          选一本书并打开章节后，这里会显示本章注入的设定与待确认提案。
+          选一本书并打开章节后，这里会显示本章注入的设定。
         </Text>
       </Stack>
     );
   }
-
-  const refreshPreview = () => {
-    const tail = `${chapter.title}\n${content.slice(-2000)}`;
-    void loadPreview(chapter.id, tail);
-  };
-
-  const confirm = (proposal: CodexProposal, patch: Parameters<typeof decideProposal>[3]) => {
-    void decideProposal(book.id, proposal.id, true, patch).then(refreshPreview);
-  };
-  const discard = (proposal: CodexProposal) => {
-    void decideProposal(book.id, proposal.id, false).then(refreshPreview);
-  };
 
   const bundles = preview?.bundles ?? [];
 
@@ -107,35 +90,6 @@ export function CodexSidePanel() {
             />
           ))}
         </List>
-      )}
-
-      <Stack
-        className="side-section-head"
-        direction="horizontal"
-        hAlign="between"
-        vAlign="center">
-        <Text type="label" color="secondary">
-          待确认 · {proposals.length}
-        </Text>
-      </Stack>
-      {proposals.length === 0 ? (
-        <Text type="supporting" color="secondary">
-          暂无提案。用对话里的「取设定」扫描本章，AI 的提议会先到这里等你确认。
-        </Text>
-      ) : (
-        proposals.map((proposal) => (
-          <CodexCandidateCard
-            key={proposal.id}
-            proposal={proposal}
-            duplicateName={
-              proposal.duplicateOf
-                ? entities.find((entity) => entity.id === proposal.duplicateOf)?.name ?? null
-                : null
-            }
-            onConfirm={(patch) => confirm(proposal, patch)}
-            onDiscard={() => discard(proposal)}
-          />
-        ))
       )}
     </Stack>
   );

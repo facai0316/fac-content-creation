@@ -37,23 +37,24 @@ export const studioTheme = defineTheme({
         borderRadius: 'var(--radius-element)',
       },
     },
-    /* Banner 状态面改用 Semi 色卡：底色 xxx-0、文字 xxx-6，浅深两套随
-       color-scheme 切换。info 弃用 butter 的蓝色，改走 violet。 */
+    /* Banner 状态面改用 Semi 色卡：亮色底 xxx-0、文字 xxx-6；暗色底改
+       xxx-8 的 30% 透明淡染，让深色底板透出来（与右栏提案卡同一处理），
+       文字 xxx-6 档。info 弃用 butter 的蓝色，改走 violet。 */
     banner: {
       'status:info': {
-        '--color-info-muted': 'light-dark(#f3edf9, #401b77)',
+        '--color-info-muted': 'light-dark(#f3edf9, rgba(var(--semi-violet-8), 0.3))',
         '--color-on-info-muted': 'light-dark(#572fb3, #a288df)',
       },
       'status:success': {
-        '--color-success-muted': 'light-dark(#ecf7ec, #123c19)',
+        '--color-success-muted': 'light-dark(#ecf7ec, rgba(var(--semi-green-8), 0.3))',
         '--color-on-success-muted': 'light-dark(#30953b, #7fd184)',
       },
       'status:warning': {
-        '--color-warning-muted': 'light-dark(#fefbeb, #512e09)',
+        '--color-warning-muted': 'light-dark(#fefbeb, rgba(var(--semi-amber-8), 0.3))',
         '--color-on-warning-muted': 'light-dark(#c88a0f, #f7db7a)',
       },
       'status:error': {
-        '--color-error-muted': 'light-dark(#fef2ed, #6c090b)',
+        '--color-error-muted': 'light-dark(#fef2ed, rgba(var(--semi-red-8), 0.3))',
         '--color-on-error-muted': 'light-dark(#d52515, #fd9983)',
       },
     },

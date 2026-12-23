@@ -123,6 +123,8 @@ export interface AgentStep {
   label: string;
   /** thinking 步骤的累计思考文本（全量下发，前端原地替换）。 */
   detail?: string | null;
+  /** 工具结果是否失败（kind = tool_result 时有意义）：失败时 label 是错误摘要。 */
+  failed?: boolean;
   card?: GenerationCardPayload | null;
 }
 
@@ -147,6 +149,8 @@ export interface GenerationResult {
   elapsedMs: number;
   usageId: string;
   cancelled: boolean;
+  /** react 工具轮次耗尽被截断：展示「轮次耗尽」提示与继续按钮。 */
+  exhausted: boolean;
 }
 
 export interface UsageRecord {

@@ -5,7 +5,11 @@ import { NavRail } from '../components/NavRail';
 import { Topbar } from '../components/Topbar';
 import { BookDrop } from '../components/BookDrop';
 import { ChapterDialog } from '../components/ChapterDialog';
-import { NewBookDialog } from '../components/BookDialogs';
+import {
+  DeleteBookDialog,
+  EditBookDialog,
+  NewBookDialog,
+} from '../components/BookDialogs';
 import { ChatPane } from './ChatPane';
 import {
   selectSelectedChapter,
@@ -32,6 +36,18 @@ export function AppShell() {
   const chapter = useWorkspaceStore(selectSelectedChapter);
   const isBookDropOpen = useUiStore((state) => state.isBookDropOpen);
   const isNewBookOpen = useUiStore((state) => state.isNewBookOpen);
+  const editingBookId = useUiStore((state) => state.editingBookId);
+  const deletingBookId = useUiStore((state) => state.deletingBookId);
+  const editingBook = useWorkspaceStore((state) =>
+    editingBookId
+      ? (state.books.find((book) => book.id === editingBookId) ?? null)
+      : null,
+  );
+  const deletingBook = useWorkspaceStore((state) =>
+    deletingBookId
+      ? (state.books.find((book) => book.id === deletingBookId) ?? null)
+      : null,
+  );
   const isChapterDialogOpen = useUiStore(
     (state) => state.isChapterDialogOpen,
   );
@@ -85,6 +101,24 @@ export function AppShell() {
           navigate('/workbench');
         }}
       />
+
+      {editingBook ? (
+        <EditBookDialog
+          book={editingBook}
+          onClose={() => useUiStore.getState().closeEditBook()}
+          onSubmit={async (id, input) => {
+            await useWorkspaceStore.getState().updateBook(id, input);
+          }}
+        />
+      ) : null}
+
+      {deletingBook ? (
+        <DeleteBookDialog
+          book={deletingBook}
+          onClose={() => useUiStore.getState().closeDeleteBook()}
+          onSubmit={(id) => useWorkspaceStore.getState().deleteBook(id)}
+        />
+      ) : null}
 
       {isChapterDialogOpen && chapter ? (
         <ChapterDialog

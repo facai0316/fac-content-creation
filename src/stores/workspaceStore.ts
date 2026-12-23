@@ -17,6 +17,7 @@ type WorkspaceState = {
   selectBook: (id: string | null) => void;
   selectChapter: (id: string) => void;
   createBook: (input: BookInput) => Promise<Book>;
+  updateBook: (id: string, input: BookInput) => Promise<Book>;
   createChapter: () => Promise<Chapter | null>;
   updateChapter: (id: string, input: ChapterUpdate) => Promise<Chapter>;
   deleteBook: (id: string) => Promise<void>;
@@ -118,6 +119,12 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => {
       const book = await api.createBook(input);
       await get().refreshBooks();
       get().selectBook(book.id);
+      return book;
+    },
+
+    updateBook: async (id, input) => {
+      const book = await api.updateBook(id, input);
+      await get().refreshBooks();
       return book;
     },
 

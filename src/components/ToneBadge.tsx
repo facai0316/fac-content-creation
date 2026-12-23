@@ -4,6 +4,7 @@ import { Badge } from '@astryxdesign/core/Badge';
 /** Semi 色卡色系：底色取 -2、文字取 -6（RGB 三元组来自 styles/semi-tokens.css）。 */
 export type BadgeColor =
   | 'violet'
+  | 'blue'
   | 'green'
   | 'amber'
   | 'pink'

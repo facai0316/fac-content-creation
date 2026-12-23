@@ -8,10 +8,6 @@ const PLACEHOLDERS: Record<string, { title: string; description: string }> = {
     title: '设定集',
     description: '人物、地点、时间线与规则条目会在下一版接入，目前先保留入口。',
   },
-  '/versions': {
-    title: '版本',
-    description: '章节快照与版本对比会在后续版本接入。',
-  },
   '/ops': {
     title: '运营 & 数据',
     description: '写作统计、发布计划与外部平台数据会在后续版本接入。',

@@ -102,6 +102,23 @@ fn create_book(
 }
 
 #[tauri::command]
+fn update_book(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    input: BookInput,
+) -> Result<BookDto, AppError> {
+    let book = state.ctx.update_book(&id, input)?;
+    let _ = app.emit(
+        events::BOOK_UPDATED,
+        EntityChanged {
+            id: book.id.clone(),
+        },
+    );
+    Ok(book)
+}
+
+#[tauri::command]
 fn delete_book(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -287,8 +304,10 @@ fn decide_codex_proposal(
     Ok(())
 }
 
+/// 设定提取：内部是一次阻塞的 LLM 调用，必须放到线程池——同步命令跑在
+/// 主线程上，回复结束后的自动提取会把整个窗口卡住数秒（转圈、无响应）。
 #[tauri::command]
-fn extract_codex(
+async fn extract_codex(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     book_id: String,
@@ -296,14 +315,21 @@ fn extract_codex(
     chapter_content: Option<String>,
     model_id: Option<String>,
 ) -> Result<Vec<CodexProposalDto>, AppError> {
-    let proposals = state.ctx.extract_codex(
-        &book_id,
-        &chapter_id,
-        chapter_content.as_deref().unwrap_or(""),
-        model_id.as_deref(),
-    )?;
-    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id: chapter_id });
-    Ok(proposals)
+    let ctx = Arc::clone(&state.ctx);
+    let emitter = app;
+    let emit_chapter_id = chapter_id.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        ctx.extract_codex(
+            &book_id,
+            &chapter_id,
+            chapter_content.as_deref().unwrap_or(""),
+            model_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| AppError::Internal(format!("提取任务异常：{error}")))?;
+    let _ = emitter.emit(events::CODEX_CHANGED, EntityChanged { id: emit_chapter_id });
+    result
 }
 
 #[tauri::command]
@@ -396,6 +422,7 @@ pub fn run() {
             fetch_remote_models,
             list_books,
             create_book,
+            update_book,
             delete_book,
             list_chapters,
             create_chapter,

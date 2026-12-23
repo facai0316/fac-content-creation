@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { useCodexStore } from '../stores/codexStore';
 import type {
+  AgentStep,
   Book,
   Chapter,
   ChatTurn,
@@ -67,6 +68,8 @@ export interface ChatStep {
   label: string;
   detail?: string;
   running?: boolean;
+  /** 工具执行失败：过程条上显示 ✗，detail 是错误摘要。 */
+  failed?: boolean;
 }
 
 export interface ChatMessage {
@@ -77,6 +80,8 @@ export interface ChatMessage {
   action?: GenerationAction;
   streaming?: boolean;
   cancelled?: boolean;
+  /** react 工具轮次耗尽被截断：消息下方挂「轮次耗尽」提示与继续入口。 */
+  exhausted?: boolean;
   /** 续写/改写提交卡：模型通过工具（或码字动作）提交的正文，等作者确认。 */
   cards?: GenerationCard[];
   /** 提取结果消息：只显示说明文字，不出现候选卡。 */
@@ -166,6 +171,69 @@ export function autoExtractEnabled(): boolean {
   }
 }
 
+/** 把一步过程事件应用到消息上（纯函数，供批量刷新循环使用）。 */
+function applyStep(message: ChatMessage, step: AgentStep): ChatMessage {
+  // 续写/改写提交卡：工具调用直接变成卡片，作者点确认才进正文。
+  if (step.kind === 'card' && step.card) {
+    return {
+      ...message,
+      cards: [...(message.cards ?? []), { ...step.card, status: 'pending' as const }],
+    };
+  }
+  // 工具结果只是给模型的回执，默认不进过程条；
+  // 失败结果回标到刚才那次调用上：✗ 状态 + 错误摘要可展开。
+  if (step.kind === 'tool_result') {
+    if (!step.failed) {
+      return message;
+    }
+    const steps = message.steps ?? [];
+    const lastToolIndex = steps.findLastIndex((item) => item.kind === 'tool');
+    if (lastToolIndex === -1) {
+      return message;
+    }
+    const lastTool = steps[lastToolIndex];
+    return {
+      ...message,
+      steps: [
+        ...steps.slice(0, lastToolIndex),
+        { ...lastTool, failed: true, detail: step.label },
+        ...steps.slice(lastToolIndex + 1),
+      ],
+    };
+  }
+  const steps = message.steps ?? [];
+  if (step.kind === 'thinking') {
+    // 同一轮思考原地替换：文本滚动、状态保持进行中。
+    const last = steps[steps.length - 1];
+    if (last?.kind === 'thinking') {
+      return {
+        ...message,
+        steps: [
+          ...steps.slice(0, -1),
+          { ...last, detail: step.detail ?? last.detail, running: true },
+        ],
+      };
+    }
+    return {
+      ...message,
+      steps: [
+        ...steps,
+        { kind: 'thinking', label: step.label, detail: step.detail ?? undefined, running: true },
+      ],
+    };
+  }
+  // 工具调用：结束上一段思考，追加调用行。
+  return {
+    ...message,
+    steps: [
+      ...steps.map((item) =>
+        item.kind === 'thinking' ? { ...item, running: false } : item,
+      ),
+      { kind: 'tool', label: step.label },
+    ],
+  };
+}
+
 export function useChat({
   book,
   chapter,
@@ -195,6 +263,61 @@ export function useChat({
   const chatKeyRef = useRef<string | null>(
     chatStorageKey(book?.id ?? null, chapter?.id ?? null),
   );
+
+  // 流式事件按帧合并：思考增量每条都带全量文本（单步最长 4000 字），逐条
+  // setMessages 会让主线程被事件洪水压垮——结束时积压一次性渲染就是那次
+  // 「短暂卡死」。这里 80ms 批量应用增量与过程步骤，结束时同步清空缓冲。
+  const streamBufferRef = useRef<{ id: string; delta: string; steps: AgentStep[] }>({
+    id: '',
+    delta: '',
+    steps: [],
+  });
+  const flushTimerRef = useRef<number | null>(null);
+  const flushStreamBuffer = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const buffer = streamBufferRef.current;
+    if (!buffer.id || (!buffer.delta && buffer.steps.length === 0)) return;
+    const { id, delta, steps } = buffer;
+    streamBufferRef.current = { id, delta: '', steps: [] };
+    setMessages((prev) =>
+      prev.map((message) => {
+        if (message.id !== id) return message;
+        let next = message;
+        if (delta) next = { ...next, content: next.content + delta };
+        for (const step of steps) next = applyStep(next, step);
+        return next;
+      }),
+    );
+  }, []);
+  const queueStreamEvent = useCallback(
+    (id: string, event: { kind: 'delta'; delta: string } | { kind: 'step'; step: AgentStep }) => {
+      const buffer = streamBufferRef.current;
+      if (buffer.id !== id) {
+        streamBufferRef.current = { id, delta: '', steps: [] };
+      }
+      if (event.kind === 'delta') {
+        streamBufferRef.current.delta += event.delta;
+      } else {
+        streamBufferRef.current.steps.push(event.step);
+      }
+      if (flushTimerRef.current === null) {
+        flushTimerRef.current = window.setTimeout(flushStreamBuffer, 80);
+      }
+    },
+    [flushStreamBuffer],
+  );
+  // 卸载时清掉挂起的定时器，避免对已卸载组件 setState。
+  useEffect(() => {
+    return () => {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // 换章就换一段对话（各自持久化），避免把上一章的上下文带进来。
   useEffect(() => {
@@ -323,67 +446,14 @@ export function useChat({
             history,
           },
           (delta) => {
-            setMessages((prev) =>
-              prev.map((message) =>
-                message.id === assistantId
-                  ? { ...message, content: message.content + delta }
-                  : message,
-              ),
-            );
+            queueStreamEvent(assistantId, { kind: 'delta', delta });
           },
           (step) => {
-            setMessages((prev) =>
-              prev.map((message) => {
-                if (message.id !== assistantId) return message;
-                // 续写/改写提交卡：工具调用直接变成卡片，作者点确认才进正文。
-                if (step.kind === 'card' && step.card) {
-                  return {
-                    ...message,
-                    cards: [
-                      ...(message.cards ?? []),
-                      { ...step.card, status: 'pending' as const },
-                    ],
-                  };
-                }
-                // 工具结果只是给模型的回执，不进过程条。
-                if (step.kind === 'tool_result') {
-                  return message;
-                }
-                const steps = message.steps ?? [];
-                if (step.kind === 'thinking') {
-                  // 同一轮思考原地替换：文本滚动、状态保持进行中。
-                  const last = steps[steps.length - 1];
-                  if (last?.kind === 'thinking') {
-                    return {
-                      ...message,
-                      steps: [
-                        ...steps.slice(0, -1),
-                        { ...last, detail: step.detail ?? last.detail, running: true },
-                      ],
-                    };
-                  }
-                  return {
-                    ...message,
-                    steps: [
-                      ...steps,
-                      { kind: 'thinking', label: step.label, detail: step.detail ?? undefined, running: true },
-                    ],
-                  };
-                }
-                // 工具调用：结束上一段思考，追加调用行。
-                return {
-                  ...message,
-                  steps: [
-                    ...steps.map((item) =>
-                      item.kind === 'thinking' ? { ...item, running: false } : item,
-                    ),
-                    { kind: 'tool', label: step.label },
-                  ],
-                };
-              }),
-            );
+            queueStreamEvent(assistantId, { kind: 'step', step });
           },
         );
+        // 流结束先清空缓冲：最终回写要基于完整累计内容。
+        flushStreamBuffer();
         // 搭设完成后刷新设定集，右栏候选与注入预览跟手。
         if (action === 'setup') {
           await useCodexStore.getState().loadBook(book.id);
@@ -414,9 +484,13 @@ export function useChat({
                       status: 'pending',
                     }
                   : null;
+            // 流式增量已把正文累计在前端气泡里：结束时不能回写成
+            // result.content——react 循环里它只是最后一轮的正文，工具轮会
+            // 清空累计文本（表现为「流式正常、结束时页面一闪内容消失」，
+            // 落盘的也是空内容）。仅在没收到任何增量时用 result 兜底。
             return {
               ...message,
-              content: result.content + note,
+              content: (message.content || result.content) + note,
               // 流结束：思考步骤全部收尾。
               steps: message.steps?.map((item) =>
                 item.kind === 'thinking' ? { ...item, running: false } : item,
@@ -424,6 +498,7 @@ export function useChat({
               cards: card ? [...(message.cards ?? []), card] : message.cards,
               streaming: false,
               cancelled: result.cancelled,
+              exhausted: result.exhausted || message.exhausted,
               model: result.model,
               completionTokens: result.completionTokens,
             };
@@ -447,6 +522,8 @@ export function useChat({
             });
         }
       } catch (error) {
+        // 出错路径同样先清缓冲，已生成内容完整保留后再挂错误信息。
+        flushStreamBuffer();
         const info = generationErrorInfo(error);
         setMessages((prev) =>
           prev.map((message) =>

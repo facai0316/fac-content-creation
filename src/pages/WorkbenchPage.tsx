@@ -15,6 +15,7 @@ import {
   selectSelectedChapter,
   useWorkspaceStore,
 } from '../stores/workspaceStore';
+import { HeaderDivider } from '../components/HeaderDivider';
 import { countWords, useEditorStore } from '../stores/editorStore';
 import { useUiStore } from '../stores/uiStore';
 import { ListPane } from '../layout/ListPane';
@@ -130,7 +131,7 @@ export function WorkbenchPage() {
           </Text>
         </>
       ) : null}
-      {book && chapter ? <span className="ws-sep" aria-hidden /> : null}
+      {book && chapter ? <HeaderDivider /> : null}
       {book ? (
         <Button
           label="新建章节"

@@ -3,13 +3,15 @@ import { Text } from '@astryxdesign/core/Text';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { useUiStore } from '../stores/uiStore';
 
-/** 轨道上方的选书浮层，对应原型 v3 的 bookdrop。 */
+/** 轨道上方的选书浮层，对应原型 v3 的 bookdrop。行尾操作悬停时出现。 */
 export function BookDrop() {
   const books = useWorkspaceStore((state) => state.books);
   const selectedBookId = useWorkspaceStore((state) => state.selectedBookId);
   const selectBook = useWorkspaceStore((state) => state.selectBook);
   const closeBookDrop = useUiStore((state) => state.closeBookDrop);
   const openNewBook = useUiStore((state) => state.openNewBook);
+  const openEditBook = useUiStore((state) => state.openEditBook);
+  const openDeleteBook = useUiStore((state) => state.openDeleteBook);
 
   return (
     <Stack className="bookdrop" direction="vertical" gap={0.5}>
@@ -51,6 +53,28 @@ export function BookDrop() {
                 <Text type="supporting">当前</Text>
               </Stack>
             ) : null}
+            <Stack className="bd-actions" direction="horizontal" gap={0.5}>
+              <button
+                type="button"
+                className="bd-action"
+                aria-label={`编辑《${book.title}》`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  openEditBook(book.id);
+                }}>
+                编辑
+              </button>
+              <button
+                type="button"
+                className="bd-action is-danger"
+                aria-label={`删除《${book.title}》`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  openDeleteBook(book.id);
+                }}>
+                删除
+              </button>
+            </Stack>
           </button>
         ))
       )}

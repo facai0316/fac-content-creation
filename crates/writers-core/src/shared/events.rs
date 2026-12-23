@@ -53,6 +53,9 @@ pub struct AgentStep {
     /// thinking 步骤的累计思考文本（每次全量下发，前端原地替换）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// 工具结果是否失败（kind = "tool_result" 时有意义）：失败时 label 是错误摘要。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<GenerationCard>,
 }
