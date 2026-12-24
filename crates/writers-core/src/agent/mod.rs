@@ -1,9 +1,12 @@
 //! agent：生成编排。默认 direct 单次调用；需要多步工具的任务显式走 react loop。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use serde_json::{json, Value};
 
 use crate::llm::{fit_context, ChatMessage, ChatRequest, ModelGateway, ToolDef};
-use crate::shared::dto::{AgentMode, ChatTurnDto, GenerationAction};
+use crate::shared::dto::{ChatTurnDto, GenerationAction};
 use crate::shared::error::{AppError, AppResult};
 
 pub trait AgentTool: Send + Sync {
@@ -15,6 +18,10 @@ pub trait AgentTool: Send + Sync {
     }
     /// 执行工具：`input` 是模型传入的 JSON 参数字符串。
     fn call(&self, input: &str) -> AppResult<String>;
+    /// 执行成功后是否直接结束本轮 react 循环（提交卡类工具：一张卡即本轮完成）。
+    fn is_final(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -26,14 +33,12 @@ pub struct AgentTask {
     pub prompt: String,
     /// 追加在 system 与最终 user 消息之间的历史轮次（讨论上下文）。
     pub history: Vec<ChatMessage>,
-    pub mode: AgentMode,
 }
 
 #[derive(Debug, Clone)]
 pub struct AgentOutcome {
     pub content: String,
     pub steps: usize,
-    pub mode: AgentMode,
     /// true = 工具轮次耗尽被截断（每轮都有工具调用直到 max_steps 用完），
     /// 前端据此展示「轮次耗尽」提示并允许继续。
     pub exhausted: bool,
@@ -55,6 +60,10 @@ pub struct AgentService<G: ModelGateway> {
     tools: Vec<Box<dyn AgentTool>>,
     max_steps: usize,
 }
+
+/// react 循环的墙钟预算：步数上限挡不住「单轮思考数分钟」的慢模型，
+/// 超预算强制收尾（exhausted），前端有「点击继续」入口。
+const REACT_WALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
 
 const DEFAULT_SYSTEM: &str =
     "你是一位中文小说写作助手。回答直接给可用的正文或改写结果，不要解释你的流程。";
@@ -78,121 +87,14 @@ impl<G: ModelGateway> AgentService<G> {
         self
     }
 
-    pub fn run(&self, task: AgentTask) -> AppResult<AgentOutcome> {
-        match task.mode {
-            AgentMode::Direct => self.run_direct(task),
-            AgentMode::React => self.run_react(task),
-        }
-    }
-
-    fn run_direct(&self, task: AgentTask) -> AppResult<AgentOutcome> {
-        let mut messages = vec![ChatMessage::system(
-            task.system.unwrap_or_else(|| DEFAULT_SYSTEM.to_string()),
-        )];
-        messages.extend(task.history);
-        messages.push(ChatMessage::user(task.prompt));
-        let response = self.gateway.chat(ChatRequest {
-            model: task.model,
-            temperature: task.temperature,
-            messages: fit_context(messages, task.context_window),
-            tools: Vec::new(),
-        })?;
-        Ok(AgentOutcome {
-            content: response.content,
-            steps: 1,
-            mode: AgentMode::Direct,
-            exhausted: false,
-            prompt_tokens: response.prompt_tokens.unwrap_or(0),
-            completion_tokens: response.completion_tokens.unwrap_or(0),
-        })
-    }
-
-    fn run_react(&self, task: AgentTask) -> AppResult<AgentOutcome> {
-        if self.tools.is_empty() {
-            return Err(AppError::Validation(
-                "react 模式需要至少注册一个工具".to_string(),
-            ));
-        }
-        let mut messages = vec![
-            ChatMessage::system(self.react_system(task.system.as_deref())),
-        ];
-        messages.extend(task.history);
-        messages.push(ChatMessage::user(task.prompt));
-        let mut last_content = String::new();
-        let mut prompt_tokens = 0u32;
-        let mut completion_tokens = 0u32;
-
-        for step in 1..=self.max_steps {
-            let response = self.gateway.chat(ChatRequest {
-                model: task.model.clone(),
-                temperature: task.temperature,
-                messages: fit_context(messages.clone(), task.context_window),
-                tools: self.tool_defs(),
-            })?;
-            prompt_tokens += response.prompt_tokens.unwrap_or(0);
-            completion_tokens += response.completion_tokens.unwrap_or(0);
-            last_content = response.content.clone();
-
-            // 原生工具通道没有调用：本轮就是最终回答。
-            if response.tool_calls.is_empty() {
-                return Ok(AgentOutcome {
-                    content: last_content,
-                    steps: step,
-                    mode: AgentMode::React,
-                    exhausted: false,
-                    prompt_tokens,
-                    completion_tokens,
-                });
-            }
-            // 逐个执行工具调用，结果以 Tool 消息按调用 id 回传。
-            // 单个工具失败不终止整轮：把失败原因当结果回灌，让模型修正重试。
-            let mut tool_messages = Vec::new();
-            for call in &response.tool_calls {
-                let input = call.arguments.to_string();
-                let observation = match self.tools.iter().find(|t| t.name() == call.name) {
-                    None => {
-                        eprintln!("[agent] 工具调用失败：未注册的工具 {}", call.name);
-                        format!(
-                            "未注册的工具：{}。请对照系统提示里的可用工具重试。",
-                            call.name
-                        )
-                    }
-                    Some(tool) => tool.call(&input).unwrap_or_else(|error| {
-                        eprintln!("[agent] 工具 {} 执行失败：{error}", call.name);
-                        format!("工具执行失败：{error}。请修正入参后重试。")
-                    }),
-                };
-                tool_messages.push(ChatMessage::tool_response(call.id.clone(), observation));
-            }
-            messages.push(ChatMessage::assistant_with_tool_calls(
-                response.content.clone(),
-                response.tool_calls.clone(),
-            ));
-            messages.extend(tool_messages);
-            messages.push(ChatMessage::user(
-                "工具结果如上。请据此继续；信息足够时直接给出最终回答。".to_string(),
-            ));
-        }
-
-        // 步数用尽：把最后一轮内容当作答案返回，交由上层决定是否重试。
-        Ok(AgentOutcome {
-            content: last_content,
-            steps: self.max_steps,
-            mode: AgentMode::React,
-            exhausted: true,
-            prompt_tokens,
-            completion_tokens,
-        })
-    }
-
     /// 流式 react 循环：正文增量经原生通道直接以 `Content` 事件流出，
     /// 推理增量走 `Thinking`；工具调用从 `ChatResponse.tool_calls`（独立
-    /// 于正文的通道）取出，以 `ToolCall`/`ToolResult` 事件通知。`is_cancelled`
-    /// 返回 true 时在最近的增量处停下，保留已流出内容。
+    /// 于正文的通道）取出，以 `ToolCall`/`ToolResult` 事件通知。`cancel`
+    /// 为 Some 时在事件间隙与增量处检查，取消后保留已流出内容。
     pub fn run_stream(
         &self,
         task: AgentTask,
-        is_cancelled: &dyn Fn() -> bool,
+        cancel: Option<Arc<AtomicBool>>,
         on_event: &mut dyn FnMut(AgentStreamEvent<'_>),
     ) -> AppResult<AgentOutcome> {
         if self.tools.is_empty() {
@@ -200,6 +102,8 @@ impl<G: ModelGateway> AgentService<G> {
                 "react 模式需要至少注册一个工具".to_string(),
             ));
         }
+        let is_cancelled =
+            || cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
         let mut messages = vec![
             ChatMessage::system(self.react_system(task.system.as_deref())),
         ];
@@ -208,8 +112,21 @@ impl<G: ModelGateway> AgentService<G> {
         let mut last_content = String::new();
         let mut prompt_tokens = 0u32;
         let mut completion_tokens = 0u32;
+        let loop_started = std::time::Instant::now();
 
         for step in 1..=self.max_steps {
+            if loop_started.elapsed() >= REACT_WALL_BUDGET {
+                eprintln!(
+                    "[agent] 墙钟预算 {}s 耗尽，第 {step} 轮前强制收尾",
+                    REACT_WALL_BUDGET.as_secs()
+                );
+                break;
+            }
+            eprintln!(
+                "[agent] 第 {step}/{} 轮开始 model={}",
+                self.max_steps, task.model
+            );
+            let round_started = std::time::Instant::now();
             // 两个回调都要触发 on_event，用 RefCell 共享可变借用。
             let sink = std::cell::RefCell::new(&mut *on_event);
             let response = self.gateway.chat_stream(
@@ -218,6 +135,7 @@ impl<G: ModelGateway> AgentService<G> {
                     temperature: task.temperature,
                     messages: fit_context(messages.clone(), task.context_window),
                     tools: self.tool_defs(),
+                    cancel: cancel.clone(),
                 },
                 &mut |delta| {
                     if is_cancelled() {
@@ -230,6 +148,12 @@ impl<G: ModelGateway> AgentService<G> {
                     sink.borrow_mut()(AgentStreamEvent::Thinking(reasoning));
                 },
             )?;
+            eprintln!(
+                "[agent] 第 {step} 轮结束 {}ms content={}字 tool_calls={}",
+                round_started.elapsed().as_millis(),
+                response.content.chars().count(),
+                response.tool_calls.len(),
+            );
             prompt_tokens += response.prompt_tokens.unwrap_or(0);
             completion_tokens += response.completion_tokens.unwrap_or(0);
             last_content = response.content.clone();
@@ -239,7 +163,6 @@ impl<G: ModelGateway> AgentService<G> {
                 return Ok(AgentOutcome {
                     content: last_content,
                     steps: step,
-                    mode: AgentMode::React,
                     exhausted: false,
                     prompt_tokens,
                     completion_tokens,
@@ -251,7 +174,6 @@ impl<G: ModelGateway> AgentService<G> {
                 return Ok(AgentOutcome {
                     content: last_content,
                     steps: step,
-                    mode: AgentMode::React,
                     exhausted: false,
                     prompt_tokens,
                     completion_tokens,
@@ -260,6 +182,8 @@ impl<G: ModelGateway> AgentService<G> {
 
             // 逐个执行工具调用并外发事件，结果以 Tool 消息按调用 id 回传。
             // 单个工具失败不终止整轮：把失败原因当结果回灌，让模型修正重试。
+            // final 工具（提交卡）执行成功即本轮完成：不再执行后续调用，直接收尾。
+            let mut final_after_tools = false;
             let mut tool_messages = Vec::new();
             for call in &response.tool_calls {
                 let input = call.arguments.to_string();
@@ -267,7 +191,8 @@ impl<G: ModelGateway> AgentService<G> {
                     name: &call.name,
                     input: &input,
                 });
-                let (observation, is_error) = match self.tools.iter().find(|t| t.name() == call.name) {
+                let (observation, is_error) = match self.tools.iter().find(|t| t.name() == call.name)
+                {
                     None => {
                         eprintln!("[agent] 工具调用失败：未注册的工具 {}", call.name);
                         (
@@ -278,16 +203,24 @@ impl<G: ModelGateway> AgentService<G> {
                             true,
                         )
                     }
-                    Some(tool) => match tool.call(&input) {
-                        Ok(output) => (output, false),
-                        Err(error) => {
-                            eprintln!("[agent] 工具 {} 执行失败：{error}", call.name);
-                            (
-                                format!("工具执行失败：{error}。请修正入参后重试。"),
-                                true,
-                            )
+                    Some(tool) => {
+                        let is_final_tool = tool.is_final();
+                        match tool.call(&input) {
+                            Ok(output) => {
+                                if is_final_tool {
+                                    final_after_tools = true;
+                                }
+                                (output, false)
+                            }
+                            Err(error) => {
+                                eprintln!("[agent] 工具 {} 执行失败：{error}", call.name);
+                                (
+                                    format!("工具执行失败：{error}。请修正入参后重试。"),
+                                    true,
+                                )
+                            }
                         }
-                    },
+                    }
                 };
                 let summary = clip_chars(&observation, TOOL_RESULT_SUMMARY_CHARS);
                 on_event(AgentStreamEvent::ToolResult {
@@ -295,7 +228,19 @@ impl<G: ModelGateway> AgentService<G> {
                     summary: &summary,
                     is_error,
                 });
+                if final_after_tools {
+                    break;
+                }
                 tool_messages.push(ChatMessage::tool_response(call.id.clone(), observation));
+            }
+            if final_after_tools {
+                return Ok(AgentOutcome {
+                    content: last_content,
+                    steps: step,
+                    exhausted: false,
+                    prompt_tokens,
+                    completion_tokens,
+                });
             }
             messages.push(ChatMessage::assistant_with_tool_calls(
                 response.content.clone(),
@@ -311,7 +256,6 @@ impl<G: ModelGateway> AgentService<G> {
         Ok(AgentOutcome {
             content: last_content,
             steps: self.max_steps,
-            mode: AgentMode::React,
             exhausted: true,
             prompt_tokens,
             completion_tokens,
@@ -414,7 +358,7 @@ fn task_instruction(action: GenerationAction, prompt: &str) -> String {
             } else {
                 format!("\n作者补充要求：{prompt}")
             };
-            format!("从正文末尾自然续写约 300 字，衔接情节与语气。只输出续写正文。{hint}")
+            format!("根据作者要求，结合【正文最近内容】已有情节与语气，自然续写，通过 continue_writing 提交。{hint}")
         }
         GenerationAction::Consistency => {
             let hint = if prompt.trim().is_empty() {
@@ -433,9 +377,10 @@ fn task_instruction(action: GenerationAction, prompt: &str) -> String {
             } else {
                 format!("\n作者补充要求：{prompt}")
             };
-            format!("润色「待润色片段」，保持情节、人称与信息量不变。只输出润色后的文字。{hint}")
+            format!("按作者要求改写「待润色片段」；无补充要求时做润色，保持情节、人称与信息量不变。\
+通过 rewrite_text 提交，anchor 用待润色片段原文。{hint}")
         }
-        GenerationAction::Chat => {
+        GenerationAction::Chat | GenerationAction::Omni => {
             if prompt.trim().is_empty() {
                 "结合当前章节，给作者下一步写作建议。".to_string()
             } else {
@@ -630,6 +575,27 @@ mod tests {
         }
     }
 
+    /// final 工具：执行成功即结束本轮循环（提交卡语义）。
+    struct FinalTool;
+
+    impl AgentTool for FinalTool {
+        fn name(&self) -> &str {
+            "final_tool"
+        }
+
+        fn description(&self) -> &str {
+            "提交后本轮完成"
+        }
+
+        fn call(&self, _input: &str) -> AppResult<String> {
+            Ok("已提交".to_string())
+        }
+
+        fn is_final(&self) -> bool {
+            true
+        }
+    }
+
     fn stream_task() -> AgentTask {
         AgentTask {
             model: "mock".to_string(),
@@ -638,12 +604,7 @@ mod tests {
             system: None,
             prompt: "写一句开头".to_string(),
             history: Vec::new(),
-            mode: AgentMode::React,
         }
-    }
-
-    fn no_cancel() -> impl Fn() -> bool {
-        || false
     }
 
     #[test]
@@ -666,7 +627,7 @@ mod tests {
         let events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         let outcome = service
-            .run_stream(stream_task(), &no_cancel(), &mut |event| {
+            .run_stream(stream_task(), None, &mut |event| {
                 let mut log = sink.lock().unwrap();
                 match event {
                     AgentStreamEvent::Thinking(delta) => {
@@ -714,7 +675,7 @@ mod tests {
         let service = AgentService::new(gateway).with_tools(vec![Box::new(EchoTool)]);
         let mut contents = Vec::new();
         let outcome = service
-            .run_stream(stream_task(), &no_cancel(), &mut |event| {
+            .run_stream(stream_task(), None, &mut |event| {
                 if let AgentStreamEvent::Content(delta) = event {
                     contents.push(delta.to_string());
                 }
@@ -732,24 +693,51 @@ mod tests {
             "成",
         ])]);
         let service = AgentService::new(gateway).with_tools(vec![Box::new(EchoTool)]);
-        let cancelled = AtomicBoolLike::new();
+        let cancelled = Arc::new(AtomicBool::new(true));
         let outcome = service
-            .run_stream(stream_task(), &|| cancelled.is_set(), &mut |_| {})
+            .run_stream(stream_task(), Some(Arc::clone(&cancelled)), &mut |_| {})
             .expect("取消不是错误");
         assert_eq!(outcome.content, "");
         assert_eq!(outcome.steps, 1);
     }
 
-    /// 测试用的取消标记，语义同 std 的 AtomicBool。
-    struct AtomicBoolLike(std::sync::atomic::AtomicBool);
-
-    impl AtomicBoolLike {
-        fn new() -> Self {
-            Self(std::sync::atomic::AtomicBool::new(true))
-        }
-        fn is_set(&self) -> bool {
-            self.0.load(std::sync::atomic::Ordering::Relaxed)
-        }
+    #[test]
+    fn run_stream_ends_after_final_tool_even_with_more_calls_pending() {
+        // 第一轮同时给出 final 工具与后续调用：final 工具执行成功即收尾，
+        // 不再执行剩余调用，也不进入第二轮，轮次不记为耗尽。
+        let gateway = StreamMockGateway::new(vec![
+            MockRound {
+                deltas: vec![],
+                reasoning: vec![],
+                tool_calls: vec![
+                    ToolCallOut {
+                        id: "call-1".to_string(),
+                        name: "final_tool".to_string(),
+                        arguments: serde_json::json!({"text": "续写内容"}),
+                    },
+                    ToolCallOut {
+                        id: "call-2".to_string(),
+                        name: "final_tool".to_string(),
+                        arguments: serde_json::json!({"text": "多余的第二次提交"}),
+                    },
+                ],
+            },
+            StreamMockGateway::text_round(vec!["不该到达的第二轮"]),
+        ]);
+        let service = AgentService::new(gateway)
+            .with_tools(vec![Box::new(FinalTool)])
+            .with_max_steps(4);
+        let mut tool_calls = Vec::new();
+        let outcome = service
+            .run_stream(stream_task(), None, &mut |event| {
+                if let AgentStreamEvent::ToolCall { name, .. } = event {
+                    tool_calls.push(name.to_string());
+                }
+            })
+            .expect("final 工具收尾应生效");
+        assert_eq!(tool_calls, vec!["final_tool"]);
+        assert_eq!(outcome.steps, 1);
+        assert!(!outcome.exhausted);
     }
 
     #[test]
@@ -793,7 +781,7 @@ mod tests {
         assert!(user.contains("《长夜将明》"));
         assert!(user.contains("第 2 章 雪夜来客"));
         assert!(user.contains("沈砚推门进来。"));
-        assert!(user.contains("续写约 300 字"));
+        assert!(user.contains("自然续写"));
         assert!(!user.contains("待润色片段"));
     }
 
@@ -848,6 +836,6 @@ mod tests {
         let user = &messages.last().expect("user").content;
         assert!(user.contains("【待润色片段】"));
         assert!(user.contains("按进掌心"));
-        assert!(user.contains("只输出润色后的文字"));
+        assert!(user.contains("rewrite_text"));
     }
 }

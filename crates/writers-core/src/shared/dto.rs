@@ -138,44 +138,13 @@ pub struct RemoteModelDto {
     pub owned_by: Option<String>,
 }
 
-/// Agent 生成请求：默认 `direct`，只有需要多步工具的任务才显式选 `react`。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentRequest {
-    #[serde(default)]
-    pub provider_id: Option<String>,
-    #[serde(default)]
-    pub model_id: Option<String>,
-    pub prompt: String,
-    #[serde(default)]
-    pub system: Option<String>,
-    #[serde(default)]
-    pub mode: AgentMode,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentMode {
-    #[default]
-    Direct,
-    React,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentResponse {
-    pub content: String,
-    pub mode: AgentMode,
-    pub steps: usize,
-}
-
 /// 对话页签的动作：自由对话与快捷动作，外加搭设（冷启动整理世界观）与提取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationAction {
     #[default]
     Chat,
-    /// 续写约 300 字。
+    /// 结合已有正文自然续写。
     Continue,
     /// 检查一致性。
     Consistency,
@@ -183,6 +152,8 @@ pub enum GenerationAction {
     Polish,
     /// 搭设：把作者贴入的世界观描述拆成设定集提案。
     Setup,
+    /// 全能：装配全部工具（续写/改写卡 + 提案 + 设定集与正文只读查询）。
+    Omni,
 }
 
 impl GenerationAction {
@@ -193,8 +164,59 @@ impl GenerationAction {
             GenerationAction::Consistency => "consistency",
             GenerationAction::Polish => "polish",
             GenerationAction::Setup => "setup",
+            GenerationAction::Omni => "omni",
         }
     }
+}
+
+/// 管线模型槽位：不同职能的管线各自配置默认模型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSlot {
+    /// 讨论：chat / setup / consistency。
+    Discuss,
+    /// 码字：continue / polish。
+    Write,
+    /// 设定自动提取。
+    Extract,
+    /// 全能：所有工具的对话模式。
+    Omni,
+}
+
+impl ModelSlot {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelSlot::Discuss => "discuss",
+            ModelSlot::Write => "write",
+            ModelSlot::Extract => "extract",
+            ModelSlot::Omni => "omni",
+        }
+    }
+
+    pub fn settings_key(self) -> String {
+        format!("default_model.{}", self.as_str())
+    }
+
+    /// 生成动作归入管线槽位。
+    pub fn for_action(action: GenerationAction) -> Self {
+        match action {
+            GenerationAction::Chat | GenerationAction::Setup | GenerationAction::Consistency => {
+                ModelSlot::Discuss
+            }
+            GenerationAction::Continue | GenerationAction::Polish => ModelSlot::Write,
+            GenerationAction::Omni => ModelSlot::Omni,
+        }
+    }
+}
+
+/// 四条管线的默认模型配置（model_id，null = 未配置，走全局默认）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPreferencesDto {
+    pub discuss: Option<String>,
+    pub write: Option<String>,
+    pub extract: Option<String>,
+    pub omni: Option<String>,
 }
 
 /// 对话历史里的一轮，供后续追问带上上下文。
@@ -216,9 +238,6 @@ pub struct GenerationRequest {
     pub chapter_id: String,
     #[serde(default)]
     pub action: GenerationAction,
-    /// `direct` 单次调用；`react` 走流式工具循环（讨论/搭设）。
-    #[serde(default)]
-    pub mode: AgentMode,
     #[serde(default)]
     pub prompt: String,
     #[serde(default)]
@@ -314,6 +333,10 @@ pub struct CodexEntryDto {
     pub title: String,
     pub content: String,
     pub is_pinned: bool,
+    /// 起始生效章号（含），0 = 从头生效。
+    pub from_chapter: i64,
+    /// 最后生效章号（含）；NULL = 一直生效。
+    pub to_chapter: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -333,6 +356,12 @@ pub struct CodexEntryInput {
     pub content: Option<String>,
     #[serde(default)]
     pub is_pinned: bool,
+    /// 起始生效章号（含），缺省 0 = 从头生效。
+    #[serde(default)]
+    pub from_chapter: Option<i64>,
+    /// 最后生效章号（含），缺省不设过期。
+    #[serde(default)]
+    pub to_chapter: Option<i64>,
 }
 
 fn default_entry_kind() -> String {
@@ -450,6 +479,18 @@ pub enum CodexProposalPayload {
         title: String,
         #[serde(default)]
         content: String,
+        /// 起始生效章号（含），缺省 0；> 0 时物化会自动关闭同名旧行。
+        #[serde(default, alias = "from_chapter")]
+        from_chapter: i64,
+    },
+    /// 过期既有条目：把实体名 + 标题定位的未关闭条目关到 to_chapter（含）。
+    EntryClose {
+        #[serde(alias = "entity_name")]
+        entity_name: String,
+        title: String,
+        /// 条目最后生效的章号（含），如主角第 12 章毕业则传 11。
+        #[serde(alias = "to_chapter")]
+        to_chapter: i64,
     },
     Relation {
         #[serde(alias = "from_name")]
@@ -478,6 +519,81 @@ pub enum CodexProposalPayload {
         chapter_index: Option<i64>,
         #[serde(default, alias = "story_time")]
         story_time: String,
+    },
+    /// 编辑既有设定：按名称定位，只更新给出的字段（None = 保持不变）。
+    EntityEdit {
+        name: String,
+        #[serde(default, alias = "new_name")]
+        new_name: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        aliases: Option<Vec<String>>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    /// 删除实体：条目/关系/事件随外键级联删除。
+    EntityDelete {
+        name: String,
+    },
+    EntryEdit {
+        #[serde(alias = "entity_name")]
+        entity_name: String,
+        /// 定位：实体下未过期的同名条目。
+        title: String,
+        #[serde(default, alias = "new_title")]
+        new_title: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        content: Option<String>,
+    },
+    EntryDelete {
+        #[serde(alias = "entity_name")]
+        entity_name: String,
+        title: String,
+    },
+    RelationEdit {
+        #[serde(alias = "from_name")]
+        from_name: String,
+        #[serde(alias = "to_name")]
+        to_name: String,
+        /// 定位：两实体间当前有效的同名关系。
+        relation: String,
+        #[serde(default, alias = "new_relation")]
+        new_relation: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    RelationDelete {
+        #[serde(alias = "from_name")]
+        from_name: String,
+        #[serde(alias = "to_name")]
+        to_name: String,
+        relation: String,
+    },
+    EventEdit {
+        #[serde(alias = "entity_name")]
+        entity_name: String,
+        /// 定位：实体下的同名事件。
+        title: String,
+        #[serde(default, alias = "new_title")]
+        new_title: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default, alias = "chapter_index")]
+        chapter_index: Option<Option<i64>>,
+        #[serde(default, alias = "story_time")]
+        story_time: Option<String>,
+    },
+    EventDelete {
+        #[serde(alias = "entity_name")]
+        entity_name: String,
+        title: String,
     },
 }
 

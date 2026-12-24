@@ -8,6 +8,7 @@ pub mod codex;
 pub mod migrations;
 pub mod model;
 pub mod provider;
+pub mod settings;
 pub mod usage;
 
 use std::path::{Path, PathBuf};

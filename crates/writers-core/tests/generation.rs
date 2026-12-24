@@ -38,7 +38,6 @@ fn request(book_id: &str, chapter_id: &str, prompt: &str) -> GenerationRequest {
         book_id: book_id.to_string(),
         chapter_id: chapter_id.to_string(),
         action: GenerationAction::Chat,
-        mode: writers_core::shared::dto::AgentMode::Direct,
         prompt: prompt.to_string(),
         selection: None,
         chapter_content: None,

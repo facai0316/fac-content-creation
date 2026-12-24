@@ -11,22 +11,49 @@ use crate::agent::{
 };
 use crate::llm::genai::GenaiGateway;
 use crate::llm::secrets::{self, SecretStore};
-use crate::llm::{estimate_tokens, ChatRequest, ModelGateway};
+use crate::llm::{estimate_tokens, ModelGateway};
 use crate::shared::dto::*;
 use crate::shared::error::{AppError, AppResult};
 use crate::shared::events::{AgentStep, GenerationCard};
 use crate::shared::now_iso;
-use crate::store::{book, chapter, model, provider, usage, Store};
+use crate::store::{book, chapter, model, provider, settings, usage, Store};
 
 pub mod codex;
 
-/// 讨论模式的 react 指导：查证设定、变更走提案，正文产出走提交卡等作者确认。
-const REACT_CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨论创作。\
+/// 讨论模式的 react 指导：只读查证设定与正文，不产出正文提交卡、不改设定。
+const CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨论创作。\
 回答简洁可用。提到设定相关的事实前，先用工具查询设定集核实；\
-讨论中产生新设定或设定变更时，调用 propose_codex 提交提案（提交前对照【当前待确认提案】清单，\
-清单里已有的内容不要重复提交），不要在回答里直接断言设定。\
-作者想让你直接写正文时：续写调用 continue_writing、改写调用 rewrite_text，\
-正文一律通过工具提交、由作者确认后再进稿件，提交后不要在回答里复述正文。";
+需要核对正文细节时可用 grep_text / read_text 查看指定章节的正文。\
+讨论只是交流，不要提交正文卡，也不要提交设定提案；\
+产生的新设定与变更想法在回答里说明即可，由作者决定后再到搭设或全能模式落地。";
+
+/// 全能模式的 react 指导：装配全部工具，按作者意图自行选择提交方式。
+const OMNI_SYSTEM: &str = "你是中文小说写作助手，具备本应用的全部能力：\
+正文续写与改写（continue_writing / rewrite_text，提交卡由作者确认后进稿件）、\
+设定集提案（propose_codex 新增、edit_codex 修改、delete_codex 删除）与只读查询（search_codex / get_entity / graph_snapshot）、\
+正文检索与读取（grep_text / read_text，可用 chapter 参数查看任意章节）。\
+按作者意图选择工具：要产出或修改正文就用提交卡（一轮只提交一张卡，提交即本轮完成），\
+要新增、修改或删除设定就分别用 propose_codex / edit_codex / delete_codex 提案，\
+改删前先用只读工具查现状再提交；剧情演进导致的设定过期用 propose_codex 的 entry_close，\
+硬删除仅用于清除错误数据。\
+提交卡成功后不要复述正文，也不要重复提交。";
+
+/// 码字模式的 react 指导：正文只通过续写卡/改写卡提交，由作者确认后进稿件。
+/// 设定集只读可查证，变更/提案走讨论模式。
+const WRITE_SYSTEM: &str = "你是中文小说写作助手，专注正文产出。只提交可直接使用的正文，\
+不要寒暄、不要复述任务、不要解释思路；保持既定人称、语气与节奏，不擅自引入新设定。\
+作者要接在正文末尾的新内容时调用 continue_writing；\
+要修改已有文字——改写、重写、年轻化、换风格、调整某段——一律调用 rewrite_text 并用 anchor 给出被替换的原文片段，\
+绝不用 continue_writing 交改写结果。\
+一轮只提交一张卡：续写卡或改写卡提交成功即本轮完成，立即结束回答，\
+不要再调用任何工具，也不要重复提交或在回答里复述正文。\
+动笔前可用 search_codex / get_entity / graph_snapshot 查询设定集核实事实，\
+避免与设定矛盾；引用片段的前后文可用 grep_text 搜索或 read_text 按行号读取\
+（行号与引用块同一口径）；设定变更与提案不在码字模式处理，请作者到讨论模式进行。";
+
+/// 审核模式的 react 指导：对照设定集查矛盾，逐条列问题与依据。
+const REVIEW_SYSTEM: &str = "你是中文小说一致性审核助手。列出问题前可先用工具查询设定集核实事实；\
+逐条列出问题与依据，没有发现矛盾就直接说明，不要寒暄。";
 
 /// 搭设模式的 react 指导：把世界观描述拆成提案逐条提交。
 const SETUP_SYSTEM: &str = "你是小说设定搭建助手。作者会给你一段世界观描述，\
@@ -269,7 +296,37 @@ impl AppContext {
         if affected == 0 {
             return Err(AppError::NotFound(format!("模型 {id}")));
         }
+        // 槽位默认配置引用了被删模型时一并清除，下次解析自动降级到全局默认。
+        self.store
+            .with_conn(|conn| settings::remove_by_value(conn, id))?;
         Ok(())
+    }
+
+    /// 四条管线的默认模型配置。
+    pub fn model_preferences(&self) -> AppResult<ModelPreferencesDto> {
+        self.store.with_conn(|conn| {
+            Ok(ModelPreferencesDto {
+                discuss: settings::get(conn, &ModelSlot::Discuss.settings_key())?,
+                write: settings::get(conn, &ModelSlot::Write.settings_key())?,
+                extract: settings::get(conn, &ModelSlot::Extract.settings_key())?,
+                omni: settings::get(conn, &ModelSlot::Omni.settings_key())?,
+            })
+        })
+    }
+
+    /// 配置某条管线的默认模型；`model_id` 为 None 表示清除，退回全局默认。
+    pub fn set_model_preference(&self, slot: ModelSlot, model_id: Option<String>) -> AppResult<()> {
+        if let Some(model_id) = &model_id {
+            let exists = self
+                .store
+                .with_conn(|conn| model::find(conn, model_id))?
+                .is_some();
+            if !exists {
+                return Err(AppError::NotFound(format!("模型 {model_id}")));
+            }
+        }
+        self.store
+            .with_conn(|conn| settings::set(conn, &slot.settings_key(), model_id.as_deref()))
     }
 
     /// 拉取供应商 `/models` 列表，供设置页一键导入。
@@ -471,70 +528,27 @@ impl AppContext {
         Ok(to_chapter_dto(record))
     }
 
-    // ---------- agent ----------
-
-    pub fn generate(&self, request: AgentRequest) -> AppResult<AgentResponse> {
-        if request.prompt.trim().is_empty() {
-            return Err(AppError::Validation("提示词不能为空".to_string()));
-        }
-        let (provider_record, model_record) =
-            self.resolve_model(request.model_id.as_deref(), request.provider_id.as_deref())?;
-        let gateway = self.gateway_for(&provider_record)?;
-
-        // react 模式的工具集：设定集读三件套 + 提案写入，direct 模式不使用工具。
-        let service = AgentService::new(gateway)
-            .with_tools(codex::codex_agent_tools(Arc::clone(&self.store)));
-        let task = AgentTask {
-            model: model_record.name,
-            temperature: model_record.temperature,
-            context_window: model_record.context_window,
-            system: request.system,
-            prompt: request.prompt,
-            history: Vec::new(),
-            mode: request.mode,
-        };
-        let outcome = service.run(task)?;
-        Ok(AgentResponse {
-            content: outcome.content,
-            mode: outcome.mode,
-            steps: outcome.steps,
-        })
-    }
-
-    /// 先用指定模型，其次默认模型，最后取第一个可用模型。
-    fn resolve_model(
+    /// 按管线槽位解析模型：显式指定的 model_id 优先（聊天面板手动选择），
+    /// 其次槽位配置的默认模型，再退回全局默认，最后取第一个可用模型。
+    /// 槽位配置指向已删除的模型时静默跳到下一级，不报错。
+    fn resolve_model_for_slot(
         &self,
+        slot: ModelSlot,
         model_id: Option<&str>,
-        provider_id: Option<&str>,
     ) -> AppResult<(provider::ProviderRecord, model::ModelRecord)> {
         self.store.with_conn(|conn| {
-            let model_record = match (model_id, provider_id) {
-                (Some(model_id), _) => model::find(conn, model_id)?
-                    .ok_or_else(|| AppError::NotFound(format!("模型 {model_id}")))?,
-                (None, Some(provider_id)) => {
-                    let models = model::list_all(conn)?;
-                    models
-                        .into_iter()
-                        .find(|m| m.provider_id == provider_id && m.is_default)
-                        .or_else(|| {
-                            let all = model::list_all(conn).unwrap_or_default();
-                            all.into_iter().find(|m| m.provider_id == provider_id)
-                        })
-                        .ok_or_else(|| AppError::NotFound("该供应商下的模型".to_string()))?
-                }
-                (None, None) => {
-                    let models = model::list_all(conn)?;
-                    models
-                        .iter()
-                        .find(|m| m.is_default)
-                        .cloned()
-                        .or_else(|| models.into_iter().next())
-                        .ok_or_else(|| {
-                            AppError::MissingModel(
-                                "还没有配置模型，请先到设置页添加".to_string(),
-                            )
-                        })?
-                }
+            let model_record = if let Some(model_id) = model_id {
+                model::find(conn, model_id)?
+                    .ok_or_else(|| AppError::NotFound(format!("模型 {model_id}")))?
+            } else {
+                let models = model::list_all(conn)?;
+                settings::get(conn, &slot.settings_key())?
+                    .and_then(|id| models.iter().find(|m| m.id == id).cloned())
+                    .or_else(|| models.iter().find(|m| m.is_default).cloned())
+                    .or_else(|| models.into_iter().next())
+                    .ok_or_else(|| {
+                        AppError::MissingModel("还没有配置模型，请先到设置页添加".to_string())
+                    })?
             };
             let provider_record = provider::find(conn, &model_record.provider_id)?
                 .ok_or_else(|| AppError::NotFound("模型对应的供应商".to_string()))?;
@@ -582,8 +596,10 @@ impl AppContext {
         on_delta: &mut dyn FnMut(&str),
         on_step: &mut dyn FnMut(AgentStep),
     ) -> AppResult<GenerationResult> {
-        if matches!(request.action, GenerationAction::Chat | GenerationAction::Setup)
-            && request.prompt.trim().is_empty()
+        if matches!(
+            request.action,
+            GenerationAction::Chat | GenerationAction::Setup | GenerationAction::Omni
+        ) && request.prompt.trim().is_empty()
         {
             return Err(AppError::Validation("消息不能为空".to_string()));
         }
@@ -599,8 +615,10 @@ impl AppContext {
             Ok((book_row.book, chapter_record))
         })?;
 
-        let (provider_record, model_record) =
-            self.resolve_model(request.model_id.as_deref(), None)?;
+        let (provider_record, model_record) = self.resolve_model_for_slot(
+            ModelSlot::for_action(request.action),
+            request.model_id.as_deref(),
+        )?;
         let gateway = self.gateway_for(&provider_record)?;
 
         // 优先用前端未落库的正文，保证续写接的是最新一段。
@@ -656,36 +674,17 @@ impl AppContext {
         }
 
         let started = Instant::now();
-        let streamed = if request.mode == AgentMode::React {
-            self.stream_react(
-                generation_id,
-                request,
-                &model_record,
-                gateway,
-                messages,
-                &token,
-                on_delta,
-                on_step,
-            )
-        } else {
-            gateway.chat_stream(
-                ChatRequest {
-                    model: model_record.name.clone(),
-                    temperature: model_record.temperature,
-                    messages,
-                    tools: Vec::new(),
-                },
-                &mut |delta| {
-                    if token.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    on_delta(delta);
-                    true
-                },
-                &mut |_| {},
-            )
-            .map(|response| (response, false))
-        };
+        let streamed = self.stream_react(
+            generation_id,
+            request,
+            (chapter_record.order_index + 1) as usize,
+            &model_record,
+            gateway,
+            messages,
+            Arc::clone(&token),
+            on_delta,
+            on_step,
+        );
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let cancelled = token.load(Ordering::Relaxed);
 
@@ -744,10 +743,11 @@ impl AppContext {
         &self,
         generation_id: &str,
         request: &GenerationRequest,
+        chapter_no: usize,
         model_record: &model::ModelRecord,
         gateway: GenaiGateway,
         messages: Vec<crate::llm::ChatMessage>,
-        token: &AtomicBool,
+        token: Arc<AtomicBool>,
         on_delta: &mut dyn FnMut(&str),
         on_step: &mut dyn FnMut(AgentStep),
     ) -> AppResult<(crate::llm::ChatResponse, bool)> {
@@ -760,19 +760,36 @@ impl AppContext {
 
         let guidance = match request.action {
             GenerationAction::Setup => SETUP_SYSTEM,
-            _ => REACT_CHAT_SYSTEM,
+            GenerationAction::Continue | GenerationAction::Polish => WRITE_SYSTEM,
+            GenerationAction::Consistency => REVIEW_SYSTEM,
+            GenerationAction::Omni => OMNI_SYSTEM,
+            _ => CHAT_SYSTEM,
         };
-        let system = format!(
-            "{guidance}\n\n当前书籍 ID：{}。工具入参里的 book_id 一律用这个值。\n\n{}",
-            request.book_id,
-            self.pending_proposals_block(&request.book_id)
-        );
+        // 待确认提案清单只发给带提案工具的动作（搭设/全能），避免无提案权限的模式被清单误导。
+        let system = if matches!(request.action, GenerationAction::Setup | GenerationAction::Omni) {
+            format!(
+                "{guidance}\n\n当前书籍 ID：{}。工具入参里的 book_id 一律用这个值。\n\n{}",
+                request.book_id,
+                self.pending_proposals_block(&request.book_id)
+            )
+        } else {
+            format!(
+                "{guidance}\n\n当前书籍 ID：{}。设定集查询工具入参里的 book_id 一律用这个值。",
+                request.book_id
+            )
+        };
 
         // 工具失败会消耗轮次重试，步数给足避免模型被迫中途收尾；
         // 耗尽时前端有「轮次耗尽」提示，作者可点击继续。
         let service = AgentService::new(gateway)
-            .with_tools(react_tools(Arc::clone(&self.store), request.action))
-            .with_max_steps(200);
+            .with_tools(assemble_tools(
+                Arc::clone(&self.store),
+                request.action,
+                request.chapter_content.as_deref().unwrap_or(""),
+                &request.book_id,
+                chapter_no,
+            ))
+            .with_max_steps(MAX_TOOL_STEPS);
         let task = AgentTask {
             model: model_record.name.clone(),
             temperature: model_record.temperature,
@@ -780,7 +797,6 @@ impl AppContext {
             system: Some(system),
             prompt: user_message.content,
             history,
-            mode: AgentMode::React,
         };
 
         let generation_id = generation_id.to_string();
@@ -790,7 +806,7 @@ impl AppContext {
         let mut thinking_buf = String::new();
         let outcome = service.run_stream(
             task,
-            &|| token.load(Ordering::Relaxed),
+            Some(token),
             &mut |event| match event {
                 AgentStreamEvent::Thinking(delta) => {
                     if thinking_buf.chars().count() < THINKING_STEP_CHARS {
@@ -928,6 +944,10 @@ impl AppContext {
 /// 卡片工具名 → 卡片类型（continue / rewrite）。
 const CARD_TOOLS: &[(&str, &str)] = &[("continue_writing", "continue"), ("rewrite_text", "rewrite")];
 
+/// react 循环的轮次上限：讨论/搭设/码字的真实需求都在个位数轮，
+/// 上限只兜模型病态循环（慢模型一轮可达数分钟，宽上限等于无限转圈）。
+const MAX_TOOL_STEPS: usize = 16;
+
 fn card_tool_kind(name: &str) -> Option<&'static str> {
     CARD_TOOLS
         .iter()
@@ -973,27 +993,341 @@ impl AgentTool for CardTool {
     }
 
     fn call(&self, _input: &str) -> AppResult<String> {
-        Ok("卡片已展示给作者，等待作者确认。不要重复提交，也不要在回答里复述这段正文；\
-            请继续与作者讨论，或按作者反馈调整。"
+        Ok("卡片已展示给作者，本轮完成。不要重复提交，也不要在回答里复述这段正文。"
             .to_string())
+    }
+
+    /// 提交卡是 final 工具：执行成功即结束本轮 react 循环，一次只出一张卡。
+    fn is_final(&self) -> bool {
+        true
     }
 }
 
-/// 讨论动作挂设定集工具之外，再挂续写/改写提交卡；搭设等动作不挂。
-fn react_tools(store: Arc<Store>, action: GenerationAction) -> Vec<Box<dyn AgentTool>> {
-    let mut tools = codex::codex_agent_tools(store);
-    if matches!(action, GenerationAction::Chat) {
-        tools.push(Box::new(CardTool {
-            name: "continue_writing",
-            description: "续写正文：作者想让你直接写出接在正文末尾的文字时调用。",
-        }));
-        tools.push(Box::new(CardTool {
-            name: "rewrite_text",
-            description: "改写正文：作者想让你改写某段文字时调用；用 anchor 定位被替换的原文片段。",
-        }));
+/// 工具装配按动作分流：
+/// 码字（续写/润色）= 提交卡 + 正文工具 + 设定集只读查询（无提案权限）；
+/// 讨论（chat）与审核 = 设定集只读查询 + 正文工具，无提案/提交卡；
+/// 搭设 = 完整设定集工具（含提案）；
+/// 全能 = 全部工具（提交卡 + 完整设定集 + 正文工具）。
+fn assemble_tools(
+    store: Arc<Store>,
+    action: GenerationAction,
+    chapter_content: &str,
+    book_id: &str,
+    chapter_no: usize,
+) -> Vec<Box<dyn AgentTool>> {
+    /// 正文工具共用装配：本章实时草稿优先，chapter 参数可查其他章。
+    fn text_tools(
+        store: Arc<Store>,
+        chapter_content: &str,
+        book_id: &str,
+        chapter_no: usize,
+    ) -> Vec<Box<dyn AgentTool>> {
+        vec![
+            Box::new(GrepChapterTool {
+                store: Arc::clone(&store),
+                book_id: book_id.to_string(),
+                chapter_no,
+                content: chapter_content.to_string(),
+            }),
+            Box::new(ReadChapterTool {
+                store,
+                book_id: book_id.to_string(),
+                chapter_no,
+                content: chapter_content.to_string(),
+            }),
+        ]
     }
-    tools
+    match action {
+        GenerationAction::Continue | GenerationAction::Polish => {
+            let mut tools: Vec<Box<dyn AgentTool>> = vec![
+                Box::new(CardTool {
+                    name: "continue_writing",
+                    description: "续写正文：作者想让你接着正文末尾往下写新内容时调用。\
+修改、替换已有文字（改写/重写/年轻化等）不要用本工具，用 rewrite_text。\
+一轮只调用一次，提交即本轮完成。",
+                }),
+                Box::new(CardTool {
+                    name: "rewrite_text",
+                    description: "改写正文：作者想修改、替换或重写已有文字（年轻化、换风格、调整某段等）时调用；\
+用 anchor 定位被替换的原文片段，text 给改写后的完整正文。\
+一轮只调用一次，提交即本轮完成。",
+                }),
+            ];
+            tools.extend(codex::codex_read_tools(Arc::clone(&store)));
+            tools.extend(text_tools(store, chapter_content, book_id, chapter_no));
+            tools
+        }
+        GenerationAction::Chat | GenerationAction::Consistency => {
+            let mut tools = codex::codex_read_tools(Arc::clone(&store));
+            tools.extend(text_tools(store, chapter_content, book_id, chapter_no));
+            tools
+        }
+        GenerationAction::Setup => codex::codex_agent_tools(store),
+        GenerationAction::Omni => {
+            let mut tools: Vec<Box<dyn AgentTool>> = vec![
+                Box::new(CardTool {
+                    name: "continue_writing",
+                    description: "续写正文：作者想让你接着正文末尾往下写新内容时调用。\
+修改、替换已有文字（改写/重写/年轻化等）不要用本工具，用 rewrite_text。\
+一轮只调用一次，提交即本轮完成。",
+                }),
+                Box::new(CardTool {
+                    name: "rewrite_text",
+                    description: "改写正文：作者想修改、替换或重写已有文字（年轻化、换风格、调整某段等）时调用；\
+用 anchor 定位被替换的原文片段，text 给改写后的完整正文。\
+一轮只调用一次，提交即本轮完成。",
+                }),
+            ];
+            tools.extend(codex::codex_agent_tools(Arc::clone(&store)));
+            tools.extend(text_tools(store, chapter_content, book_id, chapter_no));
+            tools
+        }
+    }
 }
+
+/// 码字的正文检索工具：按关键词搜正文，返回匹配行及前后文（带行号）。
+/// 行号与作者引用块（第x章 第x行）同一口径：正文按换行拆行、从 1 计，
+/// 模型可用引用文本里的词句反查引用位置的前后文。
+/// 缺省搜当前章实时草稿，chapter 参数可搜其他章节的落库正文。
+struct GrepChapterTool {
+    store: Arc<Store>,
+    book_id: String,
+    /// 当前章号（order_index + 1，从 1 计），chapter 缺省或等于它时用实时草稿。
+    chapter_no: usize,
+    /// 前端实时传来的本章正文（未落库的草稿也以它为准）。
+    content: String,
+}
+
+/// 每个匹配默认携带的上下文行数。
+const GREP_DEFAULT_CONTEXT: usize = 2;
+/// 单次返回的匹配数上限：关键词太泛时不把上下文窗口吃满。
+const GREP_MAX_MATCHES: usize = 20;
+/// 单行输出的长度上限。
+const GREP_LINE_CHARS: usize = 80;
+
+impl GrepChapterTool {
+    /// 解析 chapter 参数对应的正文：缺省或等于当前章用实时草稿，
+    /// 其他章查落库内容，查不到给出明确提示。
+    fn content_for(&self, chapter: Option<u64>) -> String {
+        let requested = chapter.map(|value| value as usize);
+        if requested.is_none() || requested == Some(self.chapter_no) {
+            return self.content.clone();
+        }
+        let no = requested.unwrap() as i64;
+        let found = self.store.with_conn(|conn| {
+            crate::store::chapter::find_by_order(conn, &self.book_id, no - 1)
+        });
+        match found {
+            Ok(Some(record)) if !record.content.trim().is_empty() => record.content,
+            Ok(_) => String::new(),
+            Err(_) => String::new(),
+        }
+    }
+
+    fn run(&self, content: &str, query: &str, context: usize) -> String {
+        if content.trim().is_empty() {
+            return "（该章还没有正文）".to_string();
+        }
+        let query = query.to_lowercase();
+        let lines: Vec<&str> = content.split('\n').collect();
+        let mut out = String::new();
+        let mut shown = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            if shown >= GREP_MAX_MATCHES {
+                out.push_str(&format!("（匹配过多，仅显示前 {GREP_MAX_MATCHES} 处）\n"));
+                break;
+            }
+            if !line.to_lowercase().contains(&query) {
+                continue;
+            }
+            shown += 1;
+            let start = index.saturating_sub(context);
+            let end = (index + context + 1).min(lines.len());
+            out.push_str(&format!("── 第 {} 行 ──\n", index + 1));
+            for row in start..end {
+                let text = crate::agent::clip_chars(lines[row].trim(), GREP_LINE_CHARS);
+                let marker = if row == index { '>' } else { ' ' };
+                out.push_str(&format!("{marker}{}|{text}\n", row + 1));
+            }
+        }
+        if shown == 0 {
+            return "没有匹配的行。换个更独特的词句再试。".to_string();
+        }
+        format!("共 {shown} 处匹配（行号与引用块同一口径）：\n{out}")
+    }
+}
+
+impl AgentTool for GrepChapterTool {
+    fn name(&self) -> &str {
+        "grep_text"
+    }
+
+    fn description(&self) -> &str {
+        "按关键词搜索正文，返回匹配行及前后文（带行号，行号与作者引用块里的行号同一口径）。\
+缺省搜当前章（实时草稿）；要查其他章节传 chapter（章号，从 1 计）。\
+查看作者引用片段的前后文时，用引用文本里的词句作关键词搜索。"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "搜索关键词，用正文里的原文词句"},
+                "chapter": {"type": "integer", "description": "章号（从 1 计），缺省搜当前章"},
+                "context": {"type": "integer", "description": "每个匹配前后各带的行数，默认 2，最大 10"}
+            },
+            "required": ["query"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = serde_json::from_str::<serde_json::Value>(input.trim())
+            .map_err(|_| AppError::Validation("工具入参需要是 JSON 对象".to_string()))?;
+        let query = value
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| AppError::Validation("缺少 query".to_string()))?;
+        let chapter = value.get("chapter").and_then(serde_json::Value::as_u64);
+        let context = value
+            .get("context")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(GREP_DEFAULT_CONTEXT as u64)
+            .clamp(0, 10) as usize;
+        let content = self.content_for(chapter);
+        if chapter.is_some() && content.is_empty() {
+            return Ok(format!(
+                "第 {} 章不存在或还没有正文。先确认章号，再用缺省 chapter 搜当前章。",
+                chapter.unwrap()
+            ));
+        }
+        Ok(self.run(&content, query, context))
+    }
+}
+
+/// 码字的正文读取工具：按行号区间读正文片段。
+/// 行号与 grep_text 及作者引用块同一口径，配合使用可先搜后读更大范围的前后文。
+/// 缺省读当前章实时草稿，chapter 参数可读其他章节的落库正文。
+struct ReadChapterTool {
+    store: Arc<Store>,
+    book_id: String,
+    /// 当前章号（order_index + 1，从 1 计），chapter 缺省或等于它时用实时草稿。
+    chapter_no: usize,
+    /// 前端实时传来的本章正文（未落库的草稿也以它为准）。
+    content: String,
+}
+
+/// 单次读取的行数上限：行号区间太宽时不把上下文窗口吃满。
+const READ_MAX_LINES: usize = 100;
+/// 单次读取输出的字符数上限。
+const READ_MAX_CHARS: usize = 4_000;
+
+impl ReadChapterTool {
+    /// 解析 chapter 参数对应的正文：缺省或等于当前章用实时草稿，
+    /// 其他章查落库内容，查不到给出明确提示。
+    fn content_for(&self, chapter: Option<u64>) -> String {
+        let requested = chapter.map(|value| value as usize);
+        if requested.is_none() || requested == Some(self.chapter_no) {
+            return self.content.clone();
+        }
+        let no = requested.unwrap() as i64;
+        let found = self.store.with_conn(|conn| {
+            crate::store::chapter::find_by_order(conn, &self.book_id, no - 1)
+        });
+        match found {
+            Ok(Some(record)) if !record.content.trim().is_empty() => record.content,
+            Ok(_) => String::new(),
+            Err(_) => String::new(),
+        }
+    }
+
+    fn run(&self, content: &str, start_line: usize, end_line: usize) -> String {
+        if content.trim().is_empty() {
+            return "（该章还没有正文）".to_string();
+        }
+        let lines: Vec<&str> = content.split('\n').collect();
+        let total = lines.len();
+        // 起止写反时自动对调；两端钳制进有效范围。
+        let (start, end) = if start_line <= end_line {
+            (start_line, end_line)
+        } else {
+            (end_line, start_line)
+        };
+        let start = start.max(1);
+        let end = end.min(total);
+        if start > end {
+            return format!("行号超出范围：本章共 {total} 行。");
+        }
+        let mut out = format!("第 {start} 行 ～ 第 {end} 行（本章共 {total} 行）：\n");
+        let rows_end = end.min(start - 1 + READ_MAX_LINES);
+        let mut chars = 0usize;
+        let mut truncated = false;
+        for row in (start - 1)..rows_end {
+            let text = lines[row].trim_end();
+            let line = format!("{}|{text}\n", row + 1);
+            if chars + line.chars().count() > READ_MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            chars += line.chars().count();
+            out.push_str(&line);
+        }
+        if truncated || rows_end < end {
+            out.push_str("（内容过长已截断，可用更窄的行号区间继续读取）\n");
+        }
+        out
+    }
+}
+
+impl AgentTool for ReadChapterTool {
+    fn name(&self) -> &str {
+        "read_text"
+    }
+
+    fn description(&self) -> &str {
+        "按行号区间读取正文片段（行号与作者引用块及 grep_text 结果里的行号同一口径）。\
+缺省读当前章（实时草稿）；要读其他章节传 chapter（章号，从 1 计）。\
+先用 grep_text 搜索定位，再用本工具读更大范围的前后文。"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "start_line": {"type": "integer", "description": "起始行号（含），从 1 计"},
+                "end_line": {"type": "integer", "description": "结束行号（含），缺省只读起始行"},
+                "chapter": {"type": "integer", "description": "章号（从 1 计），缺省读当前章"}
+            },
+            "required": ["start_line"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = serde_json::from_str::<serde_json::Value>(input.trim())
+            .map_err(|_| AppError::Validation("工具入参需要是 JSON 对象".to_string()))?;
+        let start_line = value
+            .get("start_line")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|line| *line >= 1)
+            .ok_or_else(|| AppError::Validation("缺少 start_line".to_string()))?
+            as usize;
+        let end_line = value
+            .get("end_line")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(start_line as u64) as usize;
+        let chapter = value.get("chapter").and_then(serde_json::Value::as_u64);
+        let content = self.content_for(chapter);
+        if chapter.is_some() && content.is_empty() {
+            return Ok(format!(
+                "第 {} 章不存在或还没有正文。先确认章号，再用缺省 chapter 读当前章。",
+                chapter.unwrap()
+            ));
+        }
+        Ok(self.run(&content, start_line, end_line))
+    }
+}
+
 fn parse_card_input(tool: &str, input: &str) -> (String, Option<String>) {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(input.trim()) {
         if let Some(text) = value["text"].as_str() {
@@ -1013,6 +1347,8 @@ fn tool_step_label(name: &str, input: &str) -> String {
         ("get_entity", "查看实体"),
         ("graph_snapshot", "取图谱快照"),
         ("propose_codex", "提交提案"),
+        ("grep_text", "查正文"),
+        ("read_text", "读正文"),
     ];
     let verb = VERBS
         .iter()
@@ -1080,4 +1416,356 @@ fn to_chapter_dto(record: chapter::ChapterRecord) -> ChapterDto {
 /// 与原型一致的口径：去掉所有空白字符后的字符数。
 fn count_words(text: &str) -> i64 {
     text.chars().filter(|c| !c.is_whitespace()).count() as i64
+}
+
+#[cfg(test)]
+mod slot_resolution_tests {
+    use super::*;
+    use crate::llm::secrets::MemorySecretStore;
+    use crate::store::Store;
+
+    fn ctx_with_models() -> (AppContext, String, String, String) {
+        let store = Store::open_in_memory().expect("内存库");
+        let ctx = AppContext::from_parts(
+            store,
+            Arc::new(MemorySecretStore::default()) as Arc<dyn SecretStore>,
+            std::env::temp_dir(),
+        );
+        let now = now_iso();
+        let provider = provider::ProviderRecord {
+            id: "p1".to_string(),
+            name: "测试供应商".to_string(),
+            kind: "ollama".to_string(),
+            base_url: "http://127.0.0.1:11434".to_string(),
+            api_key_ref: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        ctx.store
+            .with_conn(|conn| provider::insert(conn, &provider))
+            .expect("建供应商");
+        let make_model = |id: &str, name: &str, is_default: bool| model::ModelRecord {
+            id: id.to_string(),
+            provider_id: provider.id.clone(),
+            name: name.to_string(),
+            display_name: name.to_string(),
+            context_window: 32_000,
+            temperature: 0.7,
+            is_default,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let discuss_model = make_model("m-discuss", "discuss-model", true);
+        let write_model = make_model("m-write", "write-model", false);
+        ctx.store
+            .with_conn(|conn| {
+                model::insert(conn, &discuss_model)?;
+                model::insert(conn, &write_model)
+            })
+            .expect("建模型");
+        (ctx, provider.id, discuss_model.id, write_model.id)
+    }
+
+    #[test]
+    fn slot_default_beats_global_default() {
+        let (ctx, _, discuss_id, write_id) = ctx_with_models();
+        ctx.set_model_preference(ModelSlot::Write, Some(write_id.clone()))
+            .expect("配置码字默认模型");
+        // 讨论未配置 → 全局默认；码字已配置 → 槽位默认。
+        let (_, discuss_model) = ctx
+            .resolve_model_for_slot(ModelSlot::Discuss, None)
+            .expect("解析讨论模型");
+        assert_eq!(discuss_model.id, discuss_id);
+        let (_, write_model) = ctx
+            .resolve_model_for_slot(ModelSlot::Write, None)
+            .expect("解析码字模型");
+        assert_eq!(write_model.id, write_id);
+    }
+
+    #[test]
+    fn deleted_slot_model_falls_back_to_global_default() {
+        let (ctx, _, discuss_id, write_id) = ctx_with_models();
+        ctx.set_model_preference(ModelSlot::Discuss, Some(write_id.clone()))
+            .expect("配置讨论默认模型");
+        ctx.delete_model(&write_id).expect("删除模型");
+        let (_, resolved) = ctx
+            .resolve_model_for_slot(ModelSlot::Discuss, None)
+            .expect("降级解析");
+        assert_eq!(resolved.id, discuss_id);
+    }
+
+    #[test]
+    fn explicit_model_id_wins_over_slot() {
+        let (ctx, _, _, write_id) = ctx_with_models();
+        let (_, resolved) = ctx
+            .resolve_model_for_slot(ModelSlot::Write, Some(&write_id))
+            .expect("显式指定优先");
+        assert_eq!(resolved.id, write_id);
+    }
+
+    #[test]
+    fn set_preference_rejects_unknown_model_and_clears() {
+        let (ctx, _, _, write_id) = ctx_with_models();
+        let error = ctx
+            .set_model_preference(ModelSlot::Write, Some("no-such-model".to_string()))
+            .unwrap_err();
+        assert_eq!(error.code(), "not_found");
+        ctx.set_model_preference(ModelSlot::Write, Some(write_id))
+            .expect("写入");
+        assert_eq!(
+            ctx.model_preferences().expect("读取").write.as_deref(),
+            Some("m-write")
+        );
+        ctx.set_model_preference(ModelSlot::Write, None).expect("清除");
+        assert_eq!(ctx.model_preferences().expect("读取").write, None);
+    }
+
+    #[test]
+    fn for_action_maps_generation_actions() {
+        assert_eq!(ModelSlot::for_action(GenerationAction::Chat), ModelSlot::Discuss);
+        assert_eq!(ModelSlot::for_action(GenerationAction::Setup), ModelSlot::Discuss);
+        assert_eq!(ModelSlot::for_action(GenerationAction::Consistency), ModelSlot::Discuss);
+        assert_eq!(ModelSlot::for_action(GenerationAction::Continue), ModelSlot::Write);
+        assert_eq!(ModelSlot::for_action(GenerationAction::Polish), ModelSlot::Write);
+        assert_eq!(ModelSlot::for_action(GenerationAction::Omni), ModelSlot::Omni);
+    }
+}
+
+#[cfg(test)]
+mod grep_text_tool_tests {
+    use super::*;
+    use crate::store::{book, chapter};
+
+    fn call(tool: &GrepChapterTool, input: &str) -> String {
+        AgentTool::call(tool, input).expect("grep 执行成功")
+    }
+
+    /// 内存库 + 一本书两章：第 1 章不落库（当前章用实时草稿），第 2 章落库供跨章搜索。
+    fn store_with_chapters() -> Arc<Store> {
+        let store = Arc::new(Store::open_in_memory().expect("内存库"));
+        store
+            .with_conn(|conn| {
+                book::insert(
+                    conn,
+                    &book::BookRecord {
+                        id: "b-1".to_string(),
+                        title: "测试书".to_string(),
+                        subtitle: None,
+                        synopsis: None,
+                        status: "active".to_string(),
+                        created_at: "2026-01-01".to_string(),
+                        updated_at: "2026-01-01".to_string(),
+                    },
+                )?;
+                chapter::insert(
+                    conn,
+                    &chapter::ChapterRecord {
+                        id: "c-2".to_string(),
+                        book_id: "b-1".to_string(),
+                        title: "第二章".to_string(),
+                        order_index: 1,
+                        content: "前章铺垫\n青铜钥匙出现在梦里\n后文呼应".to_string(),
+                        word_count: 0,
+                        status: "active".to_string(),
+                        created_at: "2026-01-01".to_string(),
+                        updated_at: "2026-01-01".to_string(),
+                    },
+                )
+            })
+            .expect("建库");
+        store
+    }
+
+    fn tool(store: Arc<Store>) -> GrepChapterTool {
+        GrepChapterTool {
+            store,
+            book_id: "b-1".to_string(),
+            chapter_no: 1,
+            content: "第一行开头\n青铜钥匙出现在梦里\n第三行铺垫\n钥匙又冷了一分\n第五行收尾"
+                .to_string(),
+        }
+    }
+
+    #[test]
+    fn returns_matches_with_line_numbers_and_context() {
+        let tool = tool(store_with_chapters());
+        let out = call(&tool, r#"{"query":"钥匙"}"#);
+        // 两处匹配，行号从 1 计，与引用块口径一致；匹配行带 > 标记。
+        assert!(out.contains("共 2 处匹配"));
+        assert!(out.contains("── 第 2 行 ──"));
+        assert!(out.contains(">2|青铜钥匙出现在梦里"));
+        assert!(out.contains("── 第 4 行 ──"));
+        assert!(out.contains(">4|钥匙又冷了一分"));
+        // 上下文行：第 2 行的匹配带出第 1、3 行，第 4 行带出第 3、5 行。
+        assert!(out.contains(" 1|第一行开头"));
+        assert!(out.contains(" 3|第三行铺垫"));
+        assert!(out.contains(" 5|第五行收尾"));
+    }
+
+    #[test]
+    fn no_match_and_empty_content_are_explained() {
+        let tool = tool(store_with_chapters());
+        assert!(call(&tool, r#"{"query":"不存在"}"#).contains("没有匹配的行"));
+        let empty = GrepChapterTool {
+            store: store_with_chapters(),
+            book_id: "b-1".to_string(),
+            chapter_no: 1,
+            content: String::new(),
+        };
+        assert!(call(&empty, r#"{"query":"任意"}"#).contains("该章还没有正文"));
+    }
+
+    #[test]
+    fn chapter_param_searches_other_chapters() {
+        let tool = tool(store_with_chapters());
+        // chapter=2 走落库正文，行号从该章重新计。
+        let out = call(&tool, r#"{"query":"钥匙","chapter":2}"#);
+        assert!(out.contains("共 1 处匹配"));
+        assert!(out.contains(">2|青铜钥匙出现在梦里"));
+        // 当前章号传 chapter 等价于缺省：仍用实时草稿。
+        let out = call(&tool, r#"{"query":"钥匙","chapter":1}"#);
+        assert!(out.contains(">2|青铜钥匙出现在梦里"));
+        // 不存在的章给出明确提示。
+        let out = call(&tool, r#"{"query":"钥匙","chapter":9}"#);
+        assert!(out.contains("第 9 章不存在或还没有正文"));
+    }
+
+    #[test]
+    fn missing_query_is_a_validation_error() {
+        let tool = tool(store_with_chapters());
+        let error = AgentTool::call(&tool, r#"{"context":3}"#).unwrap_err();
+        assert_eq!(error.code(), "validation");
+    }
+}
+
+#[cfg(test)]
+mod read_text_tool_tests {
+    use super::*;
+    use crate::store::{book, chapter};
+
+    fn call(tool: &ReadChapterTool, input: &str) -> String {
+        AgentTool::call(tool, input).expect("read 执行成功")
+    }
+
+    /// 内存库 + 一本书两章：第 1 章不落库（当前章用实时草稿），第 2 章落库供跨章读取。
+    fn store_with_chapters() -> Arc<Store> {
+        let store = Arc::new(Store::open_in_memory().expect("内存库"));
+        store
+            .with_conn(|conn| {
+                book::insert(
+                    conn,
+                    &book::BookRecord {
+                        id: "b-1".to_string(),
+                        title: "测试书".to_string(),
+                        subtitle: None,
+                        synopsis: None,
+                        status: "active".to_string(),
+                        created_at: "2026-01-01".to_string(),
+                        updated_at: "2026-01-01".to_string(),
+                    },
+                )?;
+                chapter::insert(
+                    conn,
+                    &chapter::ChapterRecord {
+                        id: "c-2".to_string(),
+                        book_id: "b-1".to_string(),
+                        title: "第二章".to_string(),
+                        order_index: 1,
+                        content: "前章第一行\n前章第二行\n前章第三行".to_string(),
+                        word_count: 0,
+                        status: "active".to_string(),
+                        created_at: "2026-01-01".to_string(),
+                        updated_at: "2026-01-01".to_string(),
+                    },
+                )
+            })
+            .expect("建库");
+        store
+    }
+
+    fn tool(store: Arc<Store>) -> ReadChapterTool {
+        ReadChapterTool {
+            store,
+            book_id: "b-1".to_string(),
+            chapter_no: 1,
+            content: "一行\n二行\n三行\n四行".to_string(),
+        }
+    }
+
+    #[test]
+    fn reads_line_range_with_inclusive_endpoints() {
+        let tool = tool(store_with_chapters());
+        let out = call(&tool, r#"{"start_line":2,"end_line":3}"#);
+        assert!(out.contains("第 2 行 ～ 第 3 行（本章共 4 行）"));
+        assert!(out.contains("2|二行"));
+        assert!(out.contains("3|三行"));
+        assert!(!out.contains("1|一行"));
+        assert!(!out.contains("4|四行"));
+    }
+
+    #[test]
+    fn end_line_defaults_to_single_line_and_range_is_clamped() {
+        let tool = tool(store_with_chapters());
+        // 缺省 end_line 只读起始行。
+        let out = call(&tool, r#"{"start_line":3}"#);
+        assert!(out.contains("第 3 行 ～ 第 3 行"));
+        assert!(out.contains("3|三行"));
+        // 越界与写反都钳制回有效区间。
+        let out = call(&tool, r#"{"start_line":2,"end_line":99}"#);
+        assert!(out.contains("第 2 行 ～ 第 4 行"));
+        let out = call(&tool, r#"{"start_line":3,"end_line":1}"#);
+        assert!(out.contains("第 1 行 ～ 第 3 行"));
+        // 起始行超出章节长度时给出说明。
+        let out = call(&tool, r#"{"start_line":10}"#);
+        assert!(out.contains("行号超出范围"));
+        let empty = ReadChapterTool {
+            store: store_with_chapters(),
+            book_id: "b-1".to_string(),
+            chapter_no: 1,
+            content: String::new(),
+        };
+        assert!(call(&empty, r#"{"start_line":1}"#).contains("该章还没有正文"));
+    }
+
+    #[test]
+    fn chapter_param_reads_other_chapters() {
+        let tool = tool(store_with_chapters());
+        // chapter=2 读落库的第二章。
+        let out = call(&tool, r#"{"start_line":1,"end_line":3,"chapter":2}"#);
+        assert!(out.contains("第 1 行 ～ 第 3 行（本章共 3 行）"));
+        assert!(out.contains("1|前章第一行"));
+        assert!(out.contains("3|前章第三行"));
+        // 当前章号传 chapter 等价于缺省：仍用实时草稿。
+        let out = call(&tool, r#"{"start_line":1,"chapter":1}"#);
+        assert!(out.contains("1|一行"));
+        // 不存在的章给出明确提示。
+        let out = call(&tool, r#"{"start_line":1,"chapter":9}"#);
+        assert!(out.contains("第 9 章不存在或还没有正文"));
+    }
+
+    #[test]
+    fn overlong_reads_are_truncated_with_a_hint() {
+        let content = (1..=150)
+            .map(|row| format!("第{row}行的内容"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tool = ReadChapterTool {
+            store: store_with_chapters(),
+            book_id: "b-1".to_string(),
+            chapter_no: 1,
+            content,
+        };
+        let out = call(&tool, r#"{"start_line":1,"end_line":150}"#);
+        assert!(out.contains("内容过长已截断"));
+        // 行数上限（100 行）生效，提示作者用更窄区间继续读。
+        assert!(out.contains("100|"));
+        assert!(!out.contains("101|"));
+    }
+
+    #[test]
+    fn missing_start_line_is_a_validation_error() {
+        let tool = tool(store_with_chapters());
+        let error = AgentTool::call(&tool, r#"{"end_line":2}"#).unwrap_err();
+        assert_eq!(error.code(), "validation");
+    }
 }

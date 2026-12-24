@@ -3,6 +3,9 @@
 pub mod genai;
 pub mod secrets;
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -105,6 +108,9 @@ pub struct ChatRequest {
     /// 原生工具列表；空表示不启用 function calling。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDef>,
+    /// 流式读取期间的取消标记：gateway 在事件间隙轮询它，断流停摆时取消也能生效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,26 +158,126 @@ pub fn estimate_tokens(text: &str) -> usize {
     (cjk as f64 / 1.6).ceil() as usize + (other as f64 / 4.0).ceil() as usize
 }
 
-/// 按上下文窗口裁剪历史：保留 system 与最新消息，从最旧的对话开始丢。
+/// 按上下文窗口裁剪历史：保留 system 与最新消息，从最旧的轮次开始丢。
+/// assistant 的工具调用与其后的 Tool 结果是原子组，成对丢弃——单丢一边
+/// 会产生孤儿 tool 消息，OpenAI 兼容协议会直接 400。
 pub fn fit_context(messages: Vec<ChatMessage>, context_window: i64) -> Vec<ChatMessage> {
     let budget = (context_window.max(1_000) as f64 * 0.8) as usize;
-    let mut total: usize = messages.iter().map(|m| estimate_tokens(&m.content)).sum();
+    let total: usize = messages.iter().map(|m| estimate_tokens(&m.content)).sum();
     if total <= budget {
         return messages;
     }
-    let mut kept: Vec<ChatMessage> = messages;
+    // 切分成原子组：带 tool_calls 的 assistant 与其后连续的 Tool 结果为一组，其余各自一组。
+    let mut groups: Vec<(usize, usize)> = Vec::new();
     let mut idx = 0;
-    while total > budget && idx < kept.len() {
-        let droppable = kept
-            .get(idx)
-            .map(|m| !matches!(m.role, Role::System))
-            .unwrap_or(false);
-        if droppable {
-            total = total.saturating_sub(estimate_tokens(&kept[idx].content));
-            kept.remove(idx);
+    while idx < messages.len() {
+        if messages[idx].role == Role::Assistant && !messages[idx].tool_calls.is_empty() {
+            let start = idx;
+            idx += 1;
+            while idx < messages.len() && messages[idx].role == Role::Tool {
+                idx += 1;
+            }
+            groups.push((start, idx));
         } else {
             idx += 1;
+            groups.push((idx - 1, idx));
         }
     }
+    // 从最旧的组开始丢（System 永不丢），回到预算内后整段保留。
+    let mut acc = total;
+    let mut kept: Vec<ChatMessage> = Vec::new();
+    for (start, end) in &groups {
+        let group_tokens: usize = messages[*start..*end]
+            .iter()
+            .map(|m| estimate_tokens(&m.content))
+            .sum();
+        let droppable = messages[*start].role != Role::System;
+        if droppable && acc > budget {
+            acc = acc.saturating_sub(group_tokens);
+            continue;
+        }
+        kept.extend_from_slice(&messages[*start..*end]);
+    }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool_call(id: &str) -> ToolCallOut {
+        ToolCallOut {
+            id: id.to_string(),
+            name: "echo".to_string(),
+            arguments: json!({}),
+        }
+    }
+
+    fn tokens_of(messages: &[ChatMessage]) -> usize {
+        messages.iter().map(|m| estimate_tokens(&m.content)).sum()
+    }
+
+    /// 裁剪结果必须满足：每条 Tool 消息前面紧邻着携带其 call id 的 assistant。
+    fn no_orphan_tools(messages: &[ChatMessage]) -> bool {
+        for (index, message) in messages.iter().enumerate() {
+            if message.role != Role::Tool {
+                continue;
+            }
+            let prev = messages[..index]
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant);
+            match prev {
+                Some(prev) if prev.tool_calls.iter().any(|call| {
+                    Some(&call.id) == message.tool_call_id.as_ref()
+                }) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn big(text: &str) -> String {
+        text.repeat(200)
+    }
+
+    #[test]
+    fn under_budget_is_returned_unchanged() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("写一句"),
+        ];
+        let kept = fit_context(messages.clone(), 32_000);
+        assert_eq!(kept.len(), messages.len());
+    }
+
+    #[test]
+    fn tool_call_and_result_are_dropped_together() {
+        let messages = vec![
+            ChatMessage::system("系统提示"),
+            ChatMessage::user(big("最早的旧问题")),
+            ChatMessage::assistant_with_tool_calls(String::new(), vec![tool_call("call-1")]),
+            ChatMessage::tool_response("call-1", big("很长的工具结果")),
+            ChatMessage::user("请继续回答"),
+        ];
+        let kept = fit_context(messages, 2_000);
+        assert!(no_orphan_tools(&kept), "不允许出现孤儿 tool 消息");
+        // 预算恢复：裁剪后总 token 不超过预算。
+        assert!(tokens_of(&kept) <= (2_000_f64 * 0.8) as usize);
+    }
+
+    #[test]
+    fn oldest_groups_drop_first_and_system_stays() {
+        let messages = vec![
+            ChatMessage::system("系统提示"),
+            ChatMessage::user(format!("第一轮旧问题{}", "长".repeat(3_000))),
+            ChatMessage::assistant("旧回答"),
+            ChatMessage::user("新问题"),
+        ];
+        let kept = fit_context(messages, 2_000);
+        assert_eq!(kept[0].content, "系统提示");
+        assert_eq!(kept.last().expect("保留最新").content, "新问题");
+        assert!(!kept.iter().any(|m| m.content.contains("第一轮旧问题")));
+    }
 }

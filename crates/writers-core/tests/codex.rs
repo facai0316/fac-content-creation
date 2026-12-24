@@ -159,6 +159,8 @@ fn injection_block_has_pinned_recall_relations_and_events() {
             title: "叙事规则".to_string(),
             content: Some("全文第三人称限制视角，禁止全知。".to_string()),
             is_pinned: true,
+            from_chapter: None,
+            to_chapter: None,
         },
     )
     .expect("建规则");
@@ -171,6 +173,8 @@ fn injection_block_has_pinned_recall_relations_and_events() {
             title: "外貌".to_string(),
             content: Some("左眉有一道旧疤。".to_string()),
             is_pinned: true,
+            from_chapter: None,
+            to_chapter: None,
         },
     )
     .expect("建条目");
@@ -282,6 +286,7 @@ fn materialize_entity_relation_change_event_and_entry() {
         kind: "profile".to_string(),
         title: "外貌".to_string(),
         content: String::new(),
+        from_chapter: 0,
     })
     .unwrap_err();
     assert!(matches!(err, AppError::Validation(_)));
@@ -468,6 +473,406 @@ fn proposal_ingestion_dedupes_pending_duplicates() {
         4,
         "重复提案全部被闸掉"
     );
+}
+
+#[test]
+fn entry_validity_window_filters_by_chapter() {
+    let (ctx, book_id, _, chen_id) = fixture();
+    ctx.save_codex_entry(
+        &book_id,
+        CodexEntryInput {
+            id: None,
+            entity_id: Some(chen_id),
+            kind: "profile".to_string(),
+            title: "身份".to_string(),
+            content: Some("在校大学生。".to_string()),
+            is_pinned: false,
+            from_chapter: Some(1),
+            to_chapter: Some(11),
+        },
+    )
+    .expect("建区间条目");
+
+    let valid = |chapter| {
+        ctx.store()
+            .with_conn(|conn| Ok(codex::list_valid_entries(conn, &book_id, chapter)?.len()))
+            .expect("查询有效条目")
+    };
+    assert_eq!(valid(0), 0, "生效前不应有效");
+    assert_eq!(valid(1), 1, "生效章（含）应有效");
+    assert_eq!(valid(11), 1, "过期章（含）仍应有效");
+    assert_eq!(valid(12), 0, "过期后不应有效");
+
+    // 注入块在第 12 章不再包含该条目。
+    let (_, block) = ctx
+        .build_codex_block(&book_id, 12, "老陈推门进来。")
+        .expect("装配注入块");
+    assert!(!block.contains("在校大学生"), "过期条目不应注入");
+}
+
+#[test]
+fn entry_proposal_with_from_chapter_closes_old_row() {
+    let (ctx, book_id, _, chen_id) = fixture();
+    ctx.save_codex_entry(
+        &book_id,
+        CodexEntryInput {
+            id: None,
+            entity_id: Some(chen_id),
+            kind: "profile".to_string(),
+            title: "身份".to_string(),
+            content: Some("在校大学生。".to_string()),
+            is_pinned: false,
+            from_chapter: None,
+            to_chapter: None,
+        },
+    )
+    .expect("建旧条目");
+
+    // 带 fromChapter 的新条目提案 → 物化时自动把同名旧行关到前一章。
+    ctx.store()
+        .with_conn(|conn| {
+            materialize(
+                conn,
+                &book_id,
+                &CodexProposalPayload::Entry {
+                    entity_name: "陈默".to_string(),
+                    kind: "profile".to_string(),
+                    title: "身份".to_string(),
+                    content: "出版社编辑。".to_string(),
+                    from_chapter: 12,
+                },
+                "chat",
+                "2026-01-01T00:00:00Z",
+            )
+        })
+        .expect("物化条目变更");
+
+    let entries = ctx.codex_entries(&book_id).expect("条目列表");
+    assert_eq!(entries.len(), 2, "旧行保留为历史，新行生效");
+    let old = entries.iter().find(|e| e.content.contains("大学生")).expect("旧行");
+    assert_eq!(old.to_chapter, Some(11), "旧行应关闭在第 11 章");
+    let new_entry = entries.iter().find(|e| e.content.contains("编辑")).expect("新行");
+    assert_eq!(new_entry.from_chapter, 12);
+    assert_eq!(new_entry.to_chapter, None);
+}
+
+#[test]
+fn entry_close_proposal_expires_existing_entry() {
+    let (ctx, book_id, _, chen_id) = fixture();
+    ctx.save_codex_entry(
+        &book_id,
+        CodexEntryInput {
+            id: None,
+            entity_id: Some(chen_id),
+            kind: "profile".to_string(),
+            title: "身份".to_string(),
+            content: Some("在校大学生。".to_string()),
+            is_pinned: false,
+            from_chapter: None,
+            to_chapter: None,
+        },
+    )
+    .expect("建条目");
+
+    // entry_close 提案 → 物化关到 toChapter（含）。
+    ctx.store()
+        .with_conn(|conn| {
+            materialize(
+                conn,
+                &book_id,
+                &CodexProposalPayload::EntryClose {
+                    entity_name: "陈默".to_string(),
+                    title: "身份".to_string(),
+                    to_chapter: 11,
+                },
+                "chat",
+                "2026-01-01T00:00:00Z",
+            )
+        })
+        .expect("物化条目过期");
+    let entries = ctx.codex_entries(&book_id).expect("条目列表");
+    assert_eq!(entries[0].to_chapter, Some(11), "条目应过期在第 11 章");
+
+    // 已无未过期同名条目 → 明确报错，给模型可重试的回执。
+    let err = ctx
+        .store()
+        .with_conn(|conn| {
+            materialize(
+                conn,
+                &book_id,
+                &CodexProposalPayload::EntryClose {
+                    entity_name: "陈默".to_string(),
+                    title: "身份".to_string(),
+                    to_chapter: 12,
+                },
+                "chat",
+                "2026-01-01T00:00:00Z",
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(err, AppError::Validation(_)));
+}
+
+#[test]
+fn propose_tool_accepts_entry_interval_and_close() {
+    let (ctx, book_id, _, _) = fixture();
+    let tool = codex_agent_tools(ctx.store())
+        .into_iter()
+        .find(|tool| tool.name() == "propose_codex")
+        .expect("propose_codex 工具");
+
+    // 条目提案带 fromChapter。
+    tool.call(&format!(
+        r#"{{"book_id":"{book_id}","evidence":"他上大学了","type":"entry","entityName":"沈砚","title":"身份","content":"在校大学生","fromChapter":1}}"#
+    ))
+    .expect("条目提案入库");
+
+    // 条目过期提案。
+    tool.call(&format!(
+        r#"{{"book_id":"{book_id}","evidence":"他毕业了","type":"entry_close","entityName":"沈砚","title":"身份","toChapter":11}}"#
+    ))
+    .expect("过期提案入库");
+
+    // snake_case 字段别名同样接受。
+    tool.call(&format!(
+        r#"{{"book_id":"{book_id}","evidence":"换了新工作","type":"entry","entity_name":"沈砚","title":"身份","content":"出版社编辑","from_chapter":12}}"#
+    ))
+    .expect("snake_case 条目提案入库");
+
+    let proposals = ctx.codex_proposals(&book_id).expect("提案列表");
+    assert_eq!(proposals.len(), 3, "三条提案都应入队");
+
+    // 逐条确认，物化不应报错。
+    for proposal in proposals {
+        ctx.decide_codex_proposal(
+            &book_id,
+            &proposal.id,
+            CodexProposalDecision {
+                confirmed: true,
+                patch: None,
+            },
+        )
+        .expect("确认提案");
+    }
+    let entries = ctx.codex_entries(&book_id).expect("条目列表");
+    let expired = entries.iter().find(|e| e.content.contains("大学生")).expect("旧行");
+    assert_eq!(expired.to_chapter, Some(11));
+    let current = entries.iter().find(|e| e.content.contains("编辑")).expect("新行");
+    assert_eq!(current.from_chapter, 12);
+}
+
+#[test]
+fn edit_and_delete_proposals_materialize() {
+    let (ctx, book_id, _, chen_id) = fixture();
+    ctx.save_codex_entry(
+        &book_id,
+        CodexEntryInput {
+            id: None,
+            entity_id: Some(chen_id.clone()),
+            kind: "profile".to_string(),
+            title: "身份".to_string(),
+            content: Some("在校大学生。".to_string()),
+            is_pinned: false,
+            from_chapter: None,
+            to_chapter: None,
+        },
+    )
+    .expect("建条目");
+    ctx.save_codex_event(
+        &book_id,
+        CodexEventInput {
+            id: None,
+            entity_id: chen_id.clone(),
+            kind: "custom".to_string(),
+            title: "雪夜来访".to_string(),
+            detail: Some("陈默夜访沈宅。".to_string()),
+            chapter_index: None,
+            story_time: None,
+            importance: None,
+        },
+    )
+    .expect("建事件");
+    let now = "2026-01-01T00:00:00Z";
+    let run = |payload| {
+        ctx.store()
+            .with_conn(|conn| materialize(conn, &book_id, &payload, "chat", now))
+    };
+
+    // 改实体：改名 + 改简介。
+    run(CodexProposalPayload::EntityEdit {
+        name: "陈默".to_string(),
+        new_name: Some("陈墨".to_string()),
+        category: None,
+        aliases: None,
+        summary: Some("改过简介的旧友".to_string()),
+    })
+    .expect("物化实体编辑");
+    let chen = ctx
+        .codex_entities(&book_id)
+        .expect("实体列表")
+        .into_iter()
+        .find(|entity| entity.name == "陈墨")
+        .expect("改名后的实体");
+    assert!(chen.summary.contains("改过简介"));
+
+    // 改条目：改内容。
+    run(CodexProposalPayload::EntryEdit {
+        entity_name: "陈墨".to_string(),
+        title: "身份".to_string(),
+        new_title: None,
+        kind: None,
+        content: Some("出版社编辑。".to_string()),
+    })
+    .expect("物化条目编辑");
+    let entries = ctx.codex_entries(&book_id).expect("条目列表");
+    assert_eq!(entries.len(), 1, "编辑应原地更新，不新增行");
+    assert!(entries[0].content.contains("编辑"));
+
+    // 改关系：师徒 → 敌对（原地改，不开新行）。
+    run(CodexProposalPayload::RelationEdit {
+        from_name: "沈砚".to_string(),
+        to_name: "陈墨".to_string(),
+        relation: "师徒".to_string(),
+        new_relation: Some("敌对".to_string()),
+        kind: Some("hostile".to_string()),
+        note: None,
+    })
+    .expect("物化关系编辑");
+    let relations = ctx.codex_relations(&book_id).expect("关系列表");
+    assert_eq!(relations.len(), 1, "编辑应原地更新，不开新行");
+    assert_eq!(relations[0].relation, "敌对");
+    assert_eq!(relations[0].kind, "hostile");
+
+    // 改事件：改经过 + 补章号。
+    run(CodexProposalPayload::EventEdit {
+        entity_name: "陈墨".to_string(),
+        title: "雪夜来访".to_string(),
+        new_title: None,
+        kind: None,
+        detail: Some("雨夜来访。".to_string()),
+        chapter_index: Some(Some(2)),
+        story_time: None,
+    })
+    .expect("物化事件编辑");
+    let event = ctx
+        .codex_events(&book_id)
+        .expect("事件列表")
+        .into_iter()
+        .find(|event| event.title == "雪夜来访")
+        .expect("事件");
+    assert!(event.detail.contains("雨夜"));
+    assert_eq!(event.chapter_index, Some(2));
+
+    // 定位失败给明确报错：编辑不存在的事件。
+    let err = run(CodexProposalPayload::EventEdit {
+        entity_name: "陈墨".to_string(),
+        title: "不存在".to_string(),
+        new_title: None,
+        kind: None,
+        detail: None,
+        chapter_index: None,
+        story_time: None,
+    })
+    .unwrap_err();
+    assert!(matches!(err, AppError::Validation(_)));
+
+    // 删事件 / 删条目 / 删关系。
+    run(CodexProposalPayload::EventDelete {
+        entity_name: "陈墨".to_string(),
+        title: "雪夜来访".to_string(),
+    })
+    .expect("物化事件删除");
+    assert!(ctx.codex_events(&book_id).expect("事件列表").is_empty());
+
+    run(CodexProposalPayload::EntryDelete {
+        entity_name: "陈墨".to_string(),
+        title: "身份".to_string(),
+    })
+    .expect("物化条目删除");
+    assert!(ctx.codex_entries(&book_id).expect("条目列表").is_empty());
+
+    run(CodexProposalPayload::RelationDelete {
+        from_name: "沈砚".to_string(),
+        to_name: "陈墨".to_string(),
+        relation: "敌对".to_string(),
+    })
+    .expect("物化关系删除");
+    assert!(ctx.codex_relations(&book_id).expect("关系列表").is_empty());
+
+    // 删实体：级联清掉该实体的条目/关系/事件。
+    run(CodexProposalPayload::EntityDelete {
+        name: "陈墨".to_string(),
+    })
+    .expect("物化实体删除");
+    let entities = ctx.codex_entities(&book_id).expect("实体列表");
+    assert_eq!(entities.len(), 1);
+    assert_eq!(entities[0].name, "沈砚");
+}
+
+#[test]
+fn edit_delete_tools_submit_and_dedupe() {
+    let (ctx, book_id, _, chen_id) = fixture();
+    ctx.save_codex_entry(
+        &book_id,
+        CodexEntryInput {
+            id: None,
+            entity_id: Some(chen_id),
+            kind: "profile".to_string(),
+            title: "身份".to_string(),
+            content: Some("在校大学生。".to_string()),
+            is_pinned: false,
+            from_chapter: None,
+            to_chapter: None,
+        },
+    )
+    .expect("建条目");
+    let tools = codex_agent_tools(ctx.store());
+    let edit = tools
+        .into_iter()
+        .find(|tool| tool.name() == "edit_codex")
+        .expect("edit_codex 工具");
+    let delete = codex_agent_tools(ctx.store())
+        .into_iter()
+        .find(|tool| tool.name() == "delete_codex")
+        .expect("delete_codex 工具");
+
+    // 编辑提案（camelCase）与删除提案。
+    edit.call(&format!(
+        r#"{{"book_id":"{book_id}","evidence":"他毕业了","type":"entry_edit","entityName":"陈默","title":"身份","content":"出版社编辑"}}"#
+    ))
+    .expect("编辑提案入库");
+    delete
+        .call(&format!(
+            r#"{{"book_id":"{book_id}","evidence":"测试冗余实体","type":"entity_delete","name":"沈砚"}}"#
+        ))
+        .expect("删除提案入库");
+
+    // 相同的删除提案再次提交 → 去重回执，不重复入队。
+    let output = delete
+        .call(&format!(
+            r#"{{"book_id":"{book_id}","evidence":"又一次","type":"entity_delete","name":"沈砚"}}"#
+        ))
+        .expect("重复删除提案");
+    assert!(output.contains("duplicate"));
+
+    let proposals = ctx.codex_proposals(&book_id).expect("提案列表");
+    assert_eq!(proposals.len(), 2, "重复提案应被去重");
+
+    // 逐条确认，物化不应报错。
+    for proposal in proposals {
+        ctx.decide_codex_proposal(
+            &book_id,
+            &proposal.id,
+            CodexProposalDecision {
+                confirmed: true,
+                patch: None,
+            },
+        )
+        .expect("确认提案");
+    }
+    let entries = ctx.codex_entries(&book_id).expect("条目列表");
+    assert!(entries[0].content.contains("编辑"), "条目内容应已更新");
+    assert_eq!(ctx.codex_entities(&book_id).expect("实体列表").len(), 1);
 }
 
 #[test]

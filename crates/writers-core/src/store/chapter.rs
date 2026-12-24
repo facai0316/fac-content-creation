@@ -81,6 +81,33 @@ pub fn find(conn: &Connection, id: &str) -> AppResult<Option<ChapterRecord>> {
         .optional()?)
 }
 
+/// 按章号（order_index，从 0 计）取章节；正文工具跨章读取用。
+pub fn find_by_order(
+    conn: &Connection,
+    book_id: &str,
+    order_index: i64,
+) -> AppResult<Option<ChapterRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, book_id, title, order_index, content, word_count, status, created_at, updated_at
+           FROM chapter WHERE book_id = ?1 AND order_index = ?2",
+    )?;
+    Ok(stmt
+        .query_row(params![book_id, order_index], |row| {
+            Ok(ChapterRecord {
+                id: row.get(0)?,
+                book_id: row.get(1)?,
+                title: row.get(2)?,
+                order_index: row.get(3)?,
+                content: row.get(4)?,
+                word_count: row.get(5)?,
+                status: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        })
+        .optional()?)
+}
+
 /// 只更新传入的字段；自动保存时只有 content/word_count 会变。
 pub fn update(
     conn: &Connection,

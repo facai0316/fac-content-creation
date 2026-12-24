@@ -64,6 +64,7 @@ fn probe_genai_stream_delivers_incremental_deltas() {
         temperature: 0.7,
         messages: vec![ChatMessage::user("写一句")],
         tools: Vec::new(),
+        cancel: None,
     };
 
     let started = Instant::now();

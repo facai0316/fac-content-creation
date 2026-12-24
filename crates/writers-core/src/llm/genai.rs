@@ -6,7 +6,9 @@
 //! genai 内置的适配器默认端点；API Key 来自 SQLite 加密存储（BYOK）。
 //! genai 是 async 库，同步业务层通过 [`block_on`] 桥接。
 
+use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use genai::chat::{
     ChatOptions, ChatRequest as GenaiChatRequest, ChatRole, ChatStreamEvent, ContentPart, Tool,
@@ -38,9 +40,13 @@ impl GenaiGateway {
                 .build()
                 .expect("genai client 初始化失败"),
             namespace,
+            // genai 的 openai 适配器用 Url::join 拼 chat/completions——相对路径
+            // 会替换 base 的最后一段，尾斜杠必须保留（补齐而非剪掉），
+            // 否则 ".../api/v3" 会被拼成 ".../api/chat/completions"。
             base_url: base_url
                 .map(|url| url.trim().trim_end_matches('/').to_string())
-                .filter(|url| !url.is_empty()),
+                .filter(|url| !url.is_empty())
+                .map(|url| format!("{url}/")),
             api_key: api_key.trim().to_string(),
         }
     }
@@ -201,33 +207,83 @@ impl ModelGateway for GenaiGateway {
     ) -> AppResult<ChatResponse> {
         let target = self.resolve_target(&request.model)?;
         let genai_request = Self::build_request(&request);
+        // 流超时只兜底真正的断流停摆：header 是连接+响应头预算，read 是
+        // 相邻帧之间的空闲预算（心跳与思考增量都会重置它），不是总时长。
+        const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+        const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
+        // 事件级空闲超时：心跳等原始帧会不断重置传输层读超时，但解析不出
+        // 事件就等于没有进展——空闲超过预算即判为停摆，报错交由前端重试。
+        const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
         let options = ChatOptions::default()
             .with_capture_content(true)
             .with_capture_tool_calls(true)
-            .with_capture_usage(true);
+            .with_capture_usage(true)
+            .with_stream_header_timeout(STREAM_HEADER_TIMEOUT)
+            .with_stream_read_timeout(STREAM_READ_TIMEOUT);
         let response =
             block_on(self.client.exec_chat_stream(target, genai_request, Some(&options)))
                 .map_err(map_error)?;
 
         let mut stream = response.stream;
-        block_on(async {
+        let cancel = request.cancel.clone();
+        let started = std::time::Instant::now();
+        eprintln!("[llm] stream 开始 model={}", request.model);
+        block_on(async move {
             use futures::StreamExt;
-            loop {
-                let event = match stream.next().await {
-                    Some(Ok(event)) => event,
-                    Some(Err(error)) => return Err(map_error(error)),
-                    None => break,
+            let mut first_logged = false;
+            let mut reasoning_count = 0u32;
+            let mut chunk_count = 0u32;
+            let mut tool_count = 0u32;
+            // 取消轮询：事件间隙每 300ms 查一次标记，断流停摆时 stop 也能生效。
+            let mut cancel_check = tokio::time::interval(Duration::from_millis(300));
+            cancel_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            cancel_check.tick().await;
+            let mut cancelled = false;
+            let outcome: Option<AppResult<ChatResponse>> = loop {
+                let event = tokio::select! {
+                    _ = cancel_check.tick() => {
+                        if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            cancelled = true;
+                            break None;
+                        }
+                        continue;
+                    }
+                    event = tokio::time::timeout(EVENT_IDLE_TIMEOUT, stream.next()) => match event {
+                        Ok(Some(Ok(event))) => event,
+                        Ok(Some(Err(error))) => break Some(Err(map_error(error))),
+                        Ok(None) => break None,
+                        Err(_) => {
+                            eprintln!(
+                                "[llm] stream 事件空闲超 {}s，判为停摆中断",
+                                EVENT_IDLE_TIMEOUT.as_secs()
+                            );
+                            break Some(Err(AppError::Network(format!(
+                                "流超过 {} 秒没有收到任何事件，连接已停摆",
+                                EVENT_IDLE_TIMEOUT.as_secs()
+                            ))));
+                        }
+                    },
                 };
+                if !first_logged {
+                    first_logged = true;
+                    eprintln!("[llm] stream 首事件 {}ms", started.elapsed().as_millis());
+                }
                 match event {
                     ChatStreamEvent::Chunk(chunk) => {
+                        chunk_count += 1;
                         if !on_delta(&chunk.content) {
                             // 上层要求中断：停止读取，保留已累积内容
-                            break;
+                            cancelled = true;
+                            break None;
                         }
                     }
                     ChatStreamEvent::End(end) => {
                         let usage = end.captured_usage.as_ref();
-                        return Ok(ChatResponse {
+                        eprintln!(
+                            "[llm] stream 正常结束 {}ms reasoning={reasoning_count} content={chunk_count} tool={tool_count}",
+                            started.elapsed().as_millis()
+                        );
+                        break Some(Ok(ChatResponse {
                             content: end
                                 .captured_first_text()
                                 .unwrap_or_default()
@@ -246,23 +302,37 @@ impl ModelGateway for GenaiGateway {
                                 .map(|v| v.max(0) as u32),
                             completion_tokens: usage.and_then(|u| u.completion_tokens)
                                 .map(|v| v.max(0) as u32),
-                        });
+                        }));
                     }
                     ChatStreamEvent::ReasoningChunk(chunk) => {
+                        reasoning_count += 1;
                         // 推理模型的思考增量走独立回调，不进正文。
                         on_reasoning(&chunk.content);
                     }
-                    // Start / ThoughtSignatureChunk / ToolCallChunk / Heartbeat：忽略
+                    ChatStreamEvent::ToolCallChunk(_) => {
+                        tool_count += 1;
+                    }
+                    // Start / ThoughtSignatureChunk / Heartbeat：忽略
                     _ => {}
                 }
+            };
+            match outcome {
+                Some(result) => result,
+                // 无 End 事件（取消或流异常结束）：内容以外层聚合为准，空占位。
+                None => {
+                    eprintln!(
+                        "[llm] stream {} 结束 {}ms reasoning={reasoning_count} content={chunk_count} tool={tool_count}",
+                        if cancelled { "取消" } else { "提前断流" },
+                        started.elapsed().as_millis()
+                    );
+                    Ok(ChatResponse {
+                        content: String::new(),
+                        tool_calls: Vec::new(),
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                    })
+                }
             }
-            // 无 End 事件（中断或流异常结束）：内容以外层聚合为准，这里返回空占位
-            Ok(ChatResponse {
-                content: String::new(),
-                tool_calls: Vec::new(),
-                prompt_tokens: None,
-                completion_tokens: None,
-            })
         })
     }
 
@@ -313,6 +383,7 @@ mod tests {
                 ChatMessage::user("写一句开场"),
             ],
             tools: Vec::new(),
+            cancel: None,
         };
         let genai_request = GenaiGateway::build_request(&request);
         assert_eq!(genai_request.messages.len(), 2);

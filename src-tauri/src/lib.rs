@@ -73,6 +73,22 @@ fn delete_model(state: State<'_, AppState>, id: String) -> Result<(), AppError> 
 }
 
 #[tauri::command]
+fn get_model_preferences(
+    state: State<'_, AppState>,
+) -> Result<ModelPreferencesDto, AppError> {
+    state.ctx.model_preferences()
+}
+
+#[tauri::command]
+fn set_model_preference(
+    state: State<'_, AppState>,
+    slot: ModelSlot,
+    model_id: Option<String>,
+) -> Result<(), AppError> {
+    state.ctx.set_model_preference(slot, model_id)
+}
+
+#[tauri::command]
 fn fetch_remote_models(
     state: State<'_, AppState>,
     provider_id: String,
@@ -313,18 +329,12 @@ async fn extract_codex(
     book_id: String,
     chapter_id: String,
     chapter_content: Option<String>,
-    model_id: Option<String>,
 ) -> Result<Vec<CodexProposalDto>, AppError> {
     let ctx = Arc::clone(&state.ctx);
     let emitter = app;
     let emit_chapter_id = chapter_id.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        ctx.extract_codex(
-            &book_id,
-            &chapter_id,
-            chapter_content.as_deref().unwrap_or(""),
-            model_id.as_deref(),
-        )
+        ctx.extract_codex(&book_id, &chapter_id, chapter_content.as_deref().unwrap_or(""))
     })
     .await
     .map_err(|error| AppError::Internal(format!("提取任务异常：{error}")))?;
@@ -340,14 +350,6 @@ fn codex_preview(
     tail_text: String,
 ) -> Result<CodexPreviewDto, AppError> {
     state.ctx.codex_preview(&book_id, &chapter_id, &tail_text)
-}
-
-#[tauri::command]
-fn generate_text(
-    state: State<'_, AppState>,
-    request: AgentRequest,
-) -> Result<AgentResponse, AppError> {
-    state.ctx.generate(request)
 }
 
 /// 流式生成：阻塞读取放在线程池里，正文增量走 `ai://chunk`，react 工具过程走 `ai://step`。
@@ -419,6 +421,8 @@ pub fn run() {
             delete_provider,
             save_model,
             delete_model,
+            get_model_preferences,
+            set_model_preference,
             fetch_remote_models,
             list_books,
             create_book,
@@ -443,7 +447,6 @@ pub fn run() {
             decide_codex_proposal,
             extract_codex,
             codex_preview,
-            generate_text,
             generate_stream,
             cancel_generation,
             list_usage

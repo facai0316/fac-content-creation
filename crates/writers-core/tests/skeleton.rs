@@ -7,9 +7,7 @@ use writers_core::agent::{AgentService, AgentTask, AgentTool};
 use writers_core::commands::AppContext;
 use writers_core::llm::secrets::{MemorySecretStore, SecretStore};
 use writers_core::llm::{ChatRequest, ChatResponse, ModelGateway};
-use writers_core::shared::dto::{
-    AgentMode, AgentRequest, BookInput, ChapterUpdate, ModelInput, ProviderInput,
-};
+use writers_core::shared::dto::{BookInput, ChapterUpdate, ModelInput, ProviderInput};
 use writers_core::shared::error::AppError;
 use writers_core::store::Store;
 
@@ -50,7 +48,7 @@ fn migration_creates_tables_and_enables_wal() {
 
     assert_eq!(tables, 4, "四张基础表应全部创建");
     assert_eq!(usage_table, 1, "0002 迁移应创建 usage_log");
-    assert_eq!(version, 4, "迁移版本应为 4");
+    assert_eq!(version, 6, "迁移版本应为 6");
     assert_eq!(journal.to_lowercase(), "wal", "磁盘库应开启 WAL");
     assert!(dir.path().join("writers.db").exists());
 }
@@ -331,9 +329,6 @@ impl MockGateway {
         }
     }
 
-    fn call_count(&self) -> usize {
-        self.calls.lock().unwrap().len()
-    }
 }
 
 impl ModelGateway for MockGateway {
@@ -395,7 +390,7 @@ impl AgentTool for EchoTool {
     }
 }
 
-fn task(mode: AgentMode) -> AgentTask {
+fn task() -> AgentTask {
     AgentTask {
         model: "mock".to_string(),
         temperature: 0.7,
@@ -403,19 +398,7 @@ fn task(mode: AgentMode) -> AgentTask {
         system: None,
         prompt: "写一句开头".to_string(),
         history: Vec::new(),
-        mode,
     }
-}
-
-#[test]
-fn direct_mode_makes_exactly_one_call() {
-    let gateway = MockGateway::new(vec!["夜色像墨一样压下来。"]);
-    let service = AgentService::new(gateway.clone());
-    let outcome = service.run(task(AgentMode::Direct)).expect("direct 生成");
-    assert_eq!(outcome.steps, 1);
-    assert_eq!(outcome.mode, AgentMode::Direct);
-    assert_eq!(outcome.content, "夜色像墨一样压下来。");
-    assert_eq!(gateway.call_count(), 1, "direct 模式只应调用一次模型");
 }
 
 #[test]
@@ -441,7 +424,9 @@ fn react_mode_executes_tool_then_finishes() {
     let service = AgentService::new(gateway)
         .with_tools(vec![Box::new(CountingTool(calls.clone()))])
         .with_max_steps(3);
-    let outcome = service.run(task(AgentMode::React)).expect("react 生成");
+    let outcome = service
+        .run_stream(task(), None, &mut |_| {})
+        .expect("react 生成");
     assert_eq!(outcome.steps, 2);
     assert_eq!(outcome.content, "雨夜里，他推开了门。");
     assert_eq!(*calls.lock().unwrap(), 1, "工具应被调用一次");
@@ -451,7 +436,9 @@ fn react_mode_executes_tool_then_finishes() {
 fn react_mode_requires_tools_and_respects_max_steps() {
     let gateway = MockGateway::new(vec!["tool:1|echo|\"a\""]);
     let service = AgentService::new(gateway).with_max_steps(2);
-    let err = service.run(task(AgentMode::React)).unwrap_err();
+    let err = service
+        .run_stream(task(), None, &mut |_| {})
+        .unwrap_err();
     assert!(matches!(err, AppError::Validation(_)));
 
     let gateway = MockGateway::new(vec![
@@ -462,8 +449,11 @@ fn react_mode_requires_tools_and_respects_max_steps() {
     let service = AgentService::new(gateway)
         .with_tools(vec![Box::new(EchoTool)])
         .with_max_steps(2);
-    let outcome = service.run(task(AgentMode::React)).expect("步数用尽仍返回");
+    let outcome = service
+        .run_stream(task(), None, &mut |_| {})
+        .expect("步数用尽仍返回");
     assert_eq!(outcome.steps, 2);
+    assert!(outcome.exhausted);
 }
 
 #[test]
@@ -485,17 +475,4 @@ fn context_trimming_keeps_system_and_latest() {
     assert!(fitted.len() < 4);
 }
 
-#[test]
-fn generate_requires_configured_model() {
-    let (ctx, _) = ctx_in_memory();
-    let err = ctx
-        .generate(AgentRequest {
-            provider_id: None,
-            model_id: None,
-            prompt: "写点东西".to_string(),
-            system: None,
-            mode: AgentMode::Direct,
-        })
-        .unwrap_err();
-    assert!(matches!(err, AppError::MissingModel(_)));
-}
+
