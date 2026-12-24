@@ -44,13 +44,8 @@ type CodexState = {
     confirmed: boolean,
     patch?: CodexProposalPayload,
   ) => Promise<void>;
-  /** 扫描本章提取设定提案，返回提案数量。 */
-  extract: (
-    bookId: string,
-    chapterId: string,
-    chapterContent: string,
-    modelId?: string | null,
-  ) => Promise<number>;
+  /** 扫描本章提取设定提案（走 extract 槽位默认模型），返回提案数量。 */
+  extract: (bookId: string, chapterId: string, chapterContent: string) => Promise<number>;
 };
 
 function resetBooks() {
@@ -178,15 +173,10 @@ export const useCodexStore = create<CodexState>()((set, get) => {
       await reload(bookId);
     },
 
-    extract: async (bookId, chapterId, chapterContent, modelId) => {
+    extract: async (bookId, chapterId, chapterContent) => {
       set({ isExtracting: true });
       try {
-        const proposals = await api.extractCodex(
-          bookId,
-          chapterId,
-          chapterContent,
-          modelId ?? null,
-        );
+        const proposals = await api.extractCodex(bookId, chapterId, chapterContent);
         await reload(bookId);
         return proposals.length;
       } finally {

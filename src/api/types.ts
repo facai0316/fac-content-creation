@@ -43,6 +43,16 @@ export interface ProviderWithModels {
   models: Model[];
 }
 
+/** 管线模型槽位：不同职能的管线各自配置默认模型。 */
+export type ModelSlot = 'discuss' | 'write' | 'extract' | 'omni';
+
+export interface ModelPreferences {
+  discuss: string | null;
+  write: string | null;
+  extract: string | null;
+  omni: string | null;
+}
+
 export interface Book {
   id: string;
   title: string;
@@ -95,6 +105,7 @@ export type GenerationAction =
   | 'consistency'
   | 'polish'
   | 'setup'
+  | 'omni'
   | 'extract';
 
 export interface ChatTurn {
@@ -133,8 +144,6 @@ export interface GenerationRequest {
   bookId: string;
   chapterId: string;
   action: GenerationAction;
-  /** direct 单次调用；react 走流式工具循环（讨论/搭设）。 */
-  mode?: 'direct' | 'react';
   prompt: string;
   selection?: string | null;
   chapterContent?: string | null;
@@ -211,6 +220,10 @@ export interface CodexEntry {
   title: string;
   content: string;
   isPinned: boolean;
+  /** 起始生效章号（含），0 = 从头生效。 */
+  fromChapter: number;
+  /** 最后生效章号（含）；NULL = 一直生效。 */
+  toChapter: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -222,6 +235,8 @@ export interface CodexEntryInput {
   title: string;
   content?: string | null;
   isPinned?: boolean;
+  fromChapter?: number | null;
+  toChapter?: number | null;
 }
 
 export interface CodexRelation {
@@ -288,7 +303,16 @@ export interface CodexBundle {
 /** AI 提案载荷：实体引用一律用名字，确认物化时解析为 id。 */
 export type CodexProposalPayload =
   | { type: 'entity'; category: CodexCategory; name: string; aliases: string[]; summary: string }
-  | { type: 'entry'; entityName: string; kind: string; title: string; content: string }
+  | {
+      type: 'entry';
+      entityName: string;
+      kind: string;
+      title: string;
+      content: string;
+      fromChapter: number;
+    }
+  /** 过期既有条目：toChapter 为最后生效章号（含）。 */
+  | { type: 'entry_close'; entityName: string; title: string; toChapter: number }
   | {
       type: 'relation';
       fromName: string;
@@ -306,7 +330,48 @@ export type CodexProposalPayload =
       detail: string;
       chapterIndex: number | null;
       storyTime: string;
-    };
+    }
+  /** 编辑既有设定：只提交要改的字段，null = 保持不变。 */
+  | {
+      type: 'entity_edit';
+      name: string;
+      newName?: string | null;
+      category?: string | null;
+      aliases?: string[] | null;
+      summary?: string | null;
+    }
+  /** 删除实体：条目/关系/事件随级联删除。 */
+  | { type: 'entity_delete'; name: string }
+  | {
+      type: 'entry_edit';
+      entityName: string;
+      title: string;
+      newTitle?: string | null;
+      kind?: string | null;
+      content?: string | null;
+    }
+  | { type: 'entry_delete'; entityName: string; title: string }
+  | {
+      type: 'relation_edit';
+      fromName: string;
+      toName: string;
+      relation: string;
+      newRelation?: string | null;
+      kind?: string | null;
+      note?: string | null;
+    }
+  | { type: 'relation_delete'; fromName: string; toName: string; relation: string }
+  | {
+      type: 'event_edit';
+      entityName: string;
+      title: string;
+      newTitle?: string | null;
+      kind?: string | null;
+      detail?: string | null;
+      chapterIndex?: number | null;
+      storyTime?: string | null;
+    }
+  | { type: 'event_delete'; entityName: string; title: string };
 
 export interface CodexProposal {
   id: string;

@@ -41,6 +41,15 @@ import type {
 
 const CATEGORIES = Object.entries(CATEGORY_LABEL) as [CodexCategory, string][];
 
+/** 条目生效区间 → 展示行：无区间约束时不显示。 */
+function entryIntervalLine(entry: CodexEntry): string {
+  const { fromChapter, toChapter } = entry;
+  if (fromChapter > 0 && toChapter != null) return `第 ${fromChapter}–${toChapter} 章生效`;
+  if (fromChapter > 0) return `第 ${fromChapter} 章起生效`;
+  if (toChapter != null) return `生效至第 ${toChapter} 章（含）`;
+  return '';
+}
+
 const ENTRY_KIND_LABEL: Record<string, string> = {
   profile: '描述',
   rule: '规则',
@@ -516,6 +525,7 @@ export function CodexPage() {
                       lines={[
                         entry.content,
                         entry.isPinned ? '常驻 · 每次生成必注入' : '',
+                        entryIntervalLine(entry),
                       ]}
                       onOpen={() =>
                         setCardDetail({ type: 'entry', item: entry })
@@ -544,6 +554,7 @@ export function CodexPage() {
                     lines={[
                       entry.content,
                       entry.isPinned ? '常驻 · 每次生成必注入' : '',
+                      entryIntervalLine(entry),
                     ]}
                     onOpen={() => setCardDetail({ type: 'entry', item: entry })}
                     onDelete={() => void deleteEntry(entry.id)}

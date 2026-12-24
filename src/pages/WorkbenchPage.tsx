@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useState } from 'react';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Card } from '@astryxdesign/core/Card';
 import { Button } from '@astryxdesign/core/Button';
@@ -7,6 +8,7 @@ import { Icon } from '@astryxdesign/core/Icon';
 import { PanelRight } from 'lucide-react';
 import {
   BookOpenIcon,
+  LinkIcon,
   PencilSquareIcon,
   PlusIcon,
 } from '@heroicons/react/24/outline';
@@ -20,6 +22,7 @@ import { countWords, useEditorStore } from '../stores/editorStore';
 import { useUiStore } from '../stores/uiStore';
 import { ListPane } from '../layout/ListPane';
 import { StatusBadge } from '../components/StatusBadge';
+import { caretRect } from '../lib/caretRect';
 
 function formatSavedAt(iso: string | null): string {
   if (!iso) return '已保存';
@@ -29,6 +32,11 @@ function formatSavedAt(iso: string | null): string {
     date.getMinutes(),
   ).padStart(2, '0')}`;
 }
+
+/* 引用浮层的横向钳制预留宽度：按按钮「引用位置到正文」一行文字估算。 */
+const QUOTE_POP_WIDTH = 150;
+/* 引用浮层的垂直安全高度：行高之下要留出按钮自身高度。 */
+const QUOTE_POP_SAFE = 48;
 
 /** 空态卡片：图标 + 标题 + 说明 + 操作按钮（+ 可选提示）。 */
 function EmptyCard({
@@ -74,6 +82,7 @@ export function WorkbenchPage() {
   const savedAt = useEditorStore((state) => state.savedAt);
   const update = useEditorStore((state) => state.update);
   const updateSelection = useEditorStore((state) => state.updateSelection);
+  const quoteSelection = useEditorStore((state) => state.quoteSelection);
   const flush = useEditorStore((state) => state.flush);
   const wordCount = useEditorStore((state) =>
     countWords(state.content),
@@ -83,6 +92,10 @@ export function WorkbenchPage() {
   const isListCollapsed = useUiStore((state) => state.isListCollapsed);
   const toggleListCollapse = useUiStore((state) => state.toggleListCollapse);
   const openChapterDialog = useUiStore((state) => state.openChapterDialog);
+  /* 选区浮层位置：跟随选区末尾所在行，仅在有选区时非空。 */
+  const [quotePop, setQuotePop] = useState<{ top: number; left: number } | null>(
+    null,
+  );
 
   const listLabel = isListCollapsed ? '展开列表' : '收起列表';
 
@@ -198,9 +211,28 @@ export function WorkbenchPage() {
     );
   } else {
     const syncSelection = (element: HTMLTextAreaElement) => {
+      const { selectionStart, selectionEnd } = element;
       updateSelection(
-        element.value.slice(element.selectionStart, element.selectionEnd),
+        element.value.slice(selectionStart, selectionEnd),
+        selectionStart,
+        selectionEnd,
       );
+      if (selectionEnd <= selectionStart) {
+        setQuotePop(null);
+        return;
+      }
+      const caret = caretRect(element, selectionEnd);
+      const lineHeight =
+        Number.parseFloat(getComputedStyle(element).lineHeight) || 30;
+      const top = caret.top - element.scrollTop + lineHeight + 4;
+      const left = Math.max(
+        0,
+        Math.min(caret.left, element.clientWidth - QUOTE_POP_WIDTH),
+      );
+      setQuotePop({
+        top: Math.max(0, Math.min(top, element.clientHeight - QUOTE_POP_SAFE)),
+        left,
+      });
     };
 
     body = (
@@ -216,17 +248,48 @@ export function WorkbenchPage() {
             </Text>
           </Stack>
 
-          <textarea
-            className="prose-input"
-            aria-label="章节正文"
-            value={content}
-            placeholder="从第一句开始写。也可以先跟右边说你想写什么。"
-            onChange={(event) => update(event.target.value)}
-            onSelect={(event) => syncSelection(event.currentTarget)}
-            onKeyUp={(event) => syncSelection(event.currentTarget)}
-            onMouseUp={(event) => syncSelection(event.currentTarget)}
-            onBlur={() => void flush()}
-          />
+          <Stack className="prose-wrap" direction="vertical">
+            <textarea
+              className="prose-input"
+              aria-label="章节正文"
+              value={content}
+              placeholder="从第一句开始写。也可以先跟右边说你想写什么。"
+              onChange={(event) => update(event.target.value)}
+              onSelect={(event) => syncSelection(event.currentTarget)}
+              onKeyUp={(event) => syncSelection(event.currentTarget)}
+              onMouseUp={(event) => syncSelection(event.currentTarget)}
+              onScroll={() => setQuotePop(null)}
+              /* 失焦收起浮层：浮层按钮已用 mousedown preventDefault 保焦点，不受影响。 */
+              onBlur={() => {
+                setQuotePop(null);
+                void flush();
+              }}
+            />
+            {quotePop ? (
+              <Stack
+                className="quote-pop"
+                direction="horizontal"
+                style={{ top: quotePop.top, left: quotePop.left }}
+              >
+                <Button
+                  label="引用位置到正文"
+                  size="sm"
+                  variant="primary"
+                  tooltip="把选中片段作为引用附到对话输入框"
+                  icon={<Icon icon={LinkIcon} size="xsm" color="inherit" />}
+                  /* mousedown 不夺走正文焦点，选区高亮在点击瞬间仍然完整。 */
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    quoteSelection({
+                      id: chapter.id,
+                      orderIndex: chapter.orderIndex,
+                    });
+                    setQuotePop(null);
+                  }}
+                />
+              </Stack>
+            ) : null}
+          </Stack>
         </Stack>
       </Stack>
     </Stack>

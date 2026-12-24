@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { useCodexStore } from '../stores/codexStore';
+import type { ChapterQuote } from '../stores/editorStore';
 import type {
   AgentStep,
   Book,
@@ -78,11 +79,13 @@ export interface ChatMessage {
   content: string;
   /** 快捷动作的展示标签；自由对话时为空。 */
   action?: GenerationAction;
+  /** 用户消息附带的正文引用：气泡上显示徽标，上下文里拼引用块。 */
+  quote?: ChapterQuote;
   streaming?: boolean;
   cancelled?: boolean;
   /** react 工具轮次耗尽被截断：消息下方挂「轮次耗尽」提示与继续入口。 */
   exhausted?: boolean;
-  /** 续写/改写提交卡：模型通过工具（或码字动作）提交的正文，等作者确认。 */
+  /** 续写/改写提交卡：模型通过卡片工具提交的正文，等作者确认。 */
   cards?: GenerationCard[];
   /** 提取结果消息：只显示说明文字，不出现候选卡。 */
   extracted?: boolean;
@@ -157,8 +160,17 @@ export const ACTION_LABEL: Record<GenerationAction, string> = {
   consistency: '审核',
   polish: '修订',
   setup: '搭设',
+  omni: '全能',
   extract: '取设定',
 };
+
+/** 引用块：拼在用户输入之前进入 Agent 上下文，也在后续轮次的历史里原样保留。 */
+export function composeQuoteBlock(quote: ChapterQuote): string {
+  return (
+    `用户引用了 第${quote.chapterNo}章，第${quote.startLine}行 ～ 第${quote.endLine}行的内容，` +
+    `原始文本如下：\n\n\`\`\`\n${quote.text}\n\`\`\`\n\n`
+  );
+}
 
 /** 自动提取兜底开关的 localStorage 键；值 'off' 表示关闭，默认开启。 */
 const AUTO_EXTRACT_KEY = 'writers-studio.autoExtract';
@@ -346,10 +358,20 @@ export function useChat({
   }, [messagesKey, messages, book?.id, chapter?.id]);
 
   const send = useCallback(
-    async (action: GenerationAction, prompt: string, modelId?: string | null) => {
+    async (
+      action: GenerationAction,
+      prompt: string,
+      modelId?: string | null,
+      quote?: ChapterQuote | null,
+    ) => {
       if (!book || !chapter || isStreaming) return;
       const trimmed = prompt.trim();
-      if ((action === 'chat' || action === 'setup') && !trimmed) return;
+      if (
+        (action === 'chat' || action === 'setup' || action === 'omni') &&
+        !trimmed &&
+        !(quote && quote.text.trim())
+      )
+        return;
 
       const assistantId = newId();
       const generationId = newId();
@@ -363,12 +385,7 @@ export function useChat({
         ]);
         setIsStreaming(true);
         try {
-          const proposals = await api.extractCodex(
-            book.id,
-            chapter.id,
-            chapterContent,
-            modelId ?? null,
-          );
+          const proposals = await api.extractCodex(book.id, chapter.id, chapterContent);
           // 提案已入队，刷新设定集数据（右栏候选与注入预览跟手）。
           await useCodexStore.getState().loadBook(book.id);
           setMessages((prev) =>
@@ -408,14 +425,35 @@ export function useChat({
 
       // 用户气泡显示输入内容；纯动作发送（无输入）时显示动作标签。
       const label = trimmed || ACTION_LABEL[action];
+      // 引用块只进 Agent 上下文（本轮 prompt 与后续轮次的历史），
+      // 气泡正文保持用户原文，引用以徽标形式单独展示。
+      const quotedPrompt = quote
+        ? `${composeQuoteBlock(quote)}${trimmed}`
+        : trimmed;
+      // 被否决的提交卡进历史：让模型知道这段内容作者没有采纳，不要原样重提。
       const history: ChatTurn[] = messagesRef.current
         .filter((message) => !message.errorText && !message.streaming)
         .slice(-6)
-        .map((message) => ({ role: message.role, content: message.content }));
+        .map((message) => {
+          const rejected = (message.cards ?? [])
+            .filter((card) => card.status === 'discarded' && card.text.trim())
+            .map((card) => {
+              const kind = card.kind === 'rewrite' ? '改写卡' : '续写卡';
+              return `【被否决的${kind}】（作者未采纳，不要原样重复提交）\n${card.text.trim()}`;
+            })
+            .join('\n\n');
+          const base = message.quote
+            ? `${composeQuoteBlock(message.quote)}${message.content}`
+            : message.content;
+          return {
+            role: message.role,
+            content: rejected ? `${base}\n\n${rejected}` : base,
+          };
+        });
 
       setMessages((prev) => [
         ...prev,
-        { id: newId(), role: 'user', content: label, action },
+        { id: newId(), role: 'user', content: label, action, quote: quote ?? undefined },
         {
           id: assistantId,
           role: 'assistant',
@@ -428,8 +466,8 @@ export function useChat({
       setIsStreaming(true);
       generationRef.current = generationId;
 
-      // 讨论/搭设走流式 react 工具循环，其余保持 direct 单次调用。
-      const isReact = action === 'chat' || action === 'setup';
+      // 全部动作统一走流式 react 工具循环：讨论/搭设/审核挂设定集工具，
+      // 码字挂续写卡/改写卡工具，差别只在后端装配。
       try {
         const result = await api.generateStream(
           generationId,
@@ -437,10 +475,9 @@ export function useChat({
             bookId: book.id,
             chapterId: chapter.id,
             action,
-            mode: isReact ? 'react' : 'direct',
             modelId: modelId ?? null,
             // 码字的补充要求与审核的检查重点都走 prompt，后端装配进任务指令。
-            prompt: trimmed,
+            prompt: quotedPrompt,
             selection: action === 'polish' ? selection.trim() || null : null,
             chapterContent,
             history,
@@ -472,22 +509,10 @@ export function useChat({
                 note = '\n\n这次没有提出新提案。';
               }
             }
-            // 码字的续写/改写结果直接映射成提交卡：确认后追加或替换正文。
-            const card: GenerationCard | null =
-              action === 'continue'
-                ? { kind: 'continue', text: result.content, anchor: null, status: 'pending' }
-                : action === 'polish'
-                  ? {
-                      kind: 'rewrite',
-                      text: result.content,
-                      anchor: selection.trim() || null,
-                      status: 'pending',
-                    }
-                  : null;
-            // 流式增量已把正文累计在前端气泡里：结束时不能回写成
-            // result.content——react 循环里它只是最后一轮的正文，工具轮会
-            // 清空累计文本（表现为「流式正常、结束时页面一闪内容消失」，
-            // 落盘的也是空内容）。仅在没收到任何增量时用 result 兜底。
+            // 码字的续写/改写正文通过卡片工具提交（ai://step 的 card 事件），
+            // 这里不再由 action 映射卡片。流式增量已累计在气泡里：结束时不能
+            // 回写成 result.content——react 循环里它只是最后一轮的正文，仅在
+            // 没收到任何增量时用 result 兜底。
             return {
               ...message,
               content: (message.content || result.content) + note,
@@ -495,7 +520,7 @@ export function useChat({
               steps: message.steps?.map((item) =>
                 item.kind === 'thinking' ? { ...item, running: false } : item,
               ),
-              cards: card ? [...(message.cards ?? []), card] : message.cards,
+              cards: message.cards,
               streaming: false,
               cancelled: result.cancelled,
               exhausted: result.exhausted || message.exhausted,
@@ -504,22 +529,24 @@ export function useChat({
             };
           }),
         );
-        // 回复后自动提取兜底：不阻塞 UI，失败静默；续写不在列（正文未落库）。
-        if (
-          autoExtractEnabled() &&
-          (action === 'chat' || action === 'polish' || action === 'consistency')
-        ) {
-          void api
-            .extractCodex(
-              book.id,
-              chapter.id,
-              `${chapterContent}\n\n${result.content}`,
-              modelId ?? null,
-            )
-            .then(() => useCodexStore.getState().loadBook(book.id))
-            .catch(() => {
-              // 静默：兜底提取失败不打扰对话。
-            });
+        // 轮次结束统一刷一次提案列表：讨论/审核挂设定集工具，轮内可能提交了提案。
+        // 关闭自动提取时立即拉；开着时先兜底提取，再把工具提案与提取提案一次拉回
+        // （提取失败也照样拉，不丢工具提案）。每种情况一轮恰好拉取一次，不重复拉。
+        // 续写/修订挂卡片工具、轮内不产生提案；修订的提案只可能来自兜底提取，
+        // 提取完成后自带这一次拉取。
+        // 全能模式自带提案工具，轮内可能提交了提案，结束后刷一次即可（无需兜底提取）。
+        if (action === 'omni') {
+          void useCodexStore.getState().loadBook(book.id);
+        }
+        if (action === 'chat' || action === 'consistency' || action === 'polish') {
+          const refreshProposals = () => useCodexStore.getState().loadBook(book.id);
+          if (autoExtractEnabled()) {
+            void api
+              .extractCodex(book.id, chapter.id, `${chapterContent}\n\n${result.content}`)
+              .then(refreshProposals, refreshProposals);
+          } else if (action !== 'polish') {
+            void refreshProposals();
+          }
         }
       } catch (error) {
         // 出错路径同样先清缓冲，已生成内容完整保留后再挂错误信息。
@@ -592,18 +619,20 @@ export function useChat({
     [onInsert, replaceText, selection],
   );
 
-  /** 丢弃提交卡；码字消息（正文只在卡里）随之整体移除。 */
+  /** 丢弃提交卡：卡片保留在消息里标记为已否决（灰显），
+      并在下一轮上下文里以「被否决」身份出现，避免模型原样重提。 */
   const discardCard = useCallback((messageId: string, cardIndex: number) => {
     setMessages((prev) =>
-      prev.flatMap((message) => {
-        if (message.id !== messageId) return [message];
-        const cards = (message.cards ?? []).filter((_, index) => index !== cardIndex);
-        // 码字的续写/改写消息正文与卡片同文，卡片丢完消息就没有可展示的内容了。
-        const cardOnly =
-          message.action === 'continue' || message.action === 'polish';
-        if (cardOnly && cards.length === 0 && !message.errorText) return [];
-        return [{ ...message, cards }];
-      }),
+      prev.map((message) =>
+        message.id !== messageId
+          ? message
+          : {
+              ...message,
+              cards: message.cards?.map((item, index) =>
+                index === cardIndex ? { ...item, status: 'discarded' as const } : item,
+              ),
+            },
+      ),
     );
   }, []);
 

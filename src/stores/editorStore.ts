@@ -21,6 +21,16 @@ function clockLabel(date: Date): string {
   return `${hh}:${mm}`;
 }
 
+/** 一次「引用位置到正文」：引用发出后随消息持久化并进入 Agent 上下文。 */
+export interface ChapterQuote {
+  chapterId: string;
+  /** 第几章（orderIndex + 1，与界面展示一致）。 */
+  chapterNo: number;
+  startLine: number;
+  endLine: number;
+  text: string;
+}
+
 type EditorState = {
   loadedId: string | null;
   content: string;
@@ -30,6 +40,11 @@ type EditorState = {
   error: string | null;
   /** 正文中选中的片段，供「润色这段」使用。 */
   selection: string;
+  /** 选区在正文中的偏移，供引用时换算行号。 */
+  selectionStart: number;
+  selectionEnd: number;
+  /** 待随下一条消息发送的正文引用；发送后由 chat 栏清除。 */
+  quote: ChapterQuote | null;
   timer: number | null;
   /**
    * 跟随选中的章节加载正文；切章前先把旧章 flush，避免丢字。
@@ -37,7 +52,10 @@ type EditorState = {
    */
   open: (chapter: Chapter | null) => Promise<void>;
   update: (text: string) => void;
-  updateSelection: (text: string) => void;
+  updateSelection: (text: string, start: number, end: number) => void;
+  /** 把当前选中片段登记为引用（带章号与行号）；无选中时不动作。 */
+  quoteSelection: (chapter: { id: string; orderIndex: number }) => void;
+  clearQuote: () => void;
   insertText: (text: string) => void;
   replaceText: (anchor: string, text: string) => void;
   flush: () => Promise<void>;
@@ -81,6 +99,9 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     savedAt: null,
     error: null,
     selection: '',
+    selectionStart: 0,
+    selectionEnd: 0,
+    quote: null,
     timer: null,
 
     open: async (chapter) => {
@@ -95,6 +116,9 @@ export const useEditorStore = create<EditorState>()((set, get) => {
           savedAt: null,
           error: null,
           selection: '',
+          selectionStart: 0,
+          selectionEnd: 0,
+          quote: null,
         });
         return;
       }
@@ -108,6 +132,9 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         savedAt: null,
         error: null,
         selection: '',
+        selectionStart: 0,
+        selectionEnd: 0,
+        quote: null,
       });
     },
 
@@ -122,7 +149,29 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       });
     },
 
-    updateSelection: (text) => set({ selection: text }),
+    updateSelection: (text, start, end) =>
+      set({ selection: text, selectionStart: start, selectionEnd: end }),
+
+    quoteSelection: (chapter) => {
+      const { selection, selectionStart, selectionEnd, content } = get();
+      const text = selection.trim();
+      if (!text) return;
+      // 行号按正文换行计：第 N 行 = 前 offset 个字符里的第 N 段。
+      const lineAt = (offset: number) => content.slice(0, offset).split('\n').length;
+      // 选区末尾恰好停在换行符上时，该符属于上一行的收尾，行号回退一行。
+      const endsAtNewline = content.slice(selectionEnd - 1, selectionEnd) === '\n';
+      set({
+        quote: {
+          chapterId: chapter.id,
+          chapterNo: chapter.orderIndex + 1,
+          startLine: lineAt(selectionStart),
+          endLine: lineAt(selectionEnd) - (endsAtNewline ? 1 : 0),
+          text,
+        },
+      });
+    },
+
+    clearQuote: () => set({ quote: null }),
 
     /** 把生成结果接到正文末尾；是否采纳由用户点「插入正文」决定。 */
     insertText: (text) => {

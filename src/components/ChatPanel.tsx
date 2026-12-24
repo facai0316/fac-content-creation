@@ -24,10 +24,12 @@ import {
   ChatBubbleLeftRightIcon,
   CpuChipIcon,
   SparklesIcon,
+  XMarkIcon,
 } from '@heroicons/react/24/outline';
 import type { Book, Chapter, GenerationAction, Model } from '../api/types';
 import { api } from '../api/client';
 import { useEditorStore } from '../stores/editorStore';
+import type { ChapterQuote } from '../stores/editorStore';
 import { useUiStore } from '../stores/uiStore';
 import { useCodexStore } from '../stores/codexStore';
 import { normalizeMarkdown } from '../lib/markdownText';
@@ -40,13 +42,16 @@ import {
 } from '../hooks/useChat';
 import { GenerationCardView } from './GenerationCardView';
 
-/* composer 模式：讨论走 react 工具循环；码字按有无选区自动路由为修订或续写。
+/* composer 模式：讨论/码字/全能统一走 react 工具循环，差别在后端装配
+   （讨论/审核=设定集与正文只读查询，码字=续写卡+改写卡，全能=全部工具）。
+   码字按有无选区自动路由为修订或续写，最终提哪种卡由模型选工具。
    搭设/审核是 header 快捷方式（幽灵按钮、最小尺寸），取设定由自动提取兜底。 */
-type ComposerMode = 'discuss' | 'write';
+type ComposerMode = 'discuss' | 'write' | 'omni';
 
 const COMPOSER_MODES: { value: ComposerMode; label: string }[] = [
   { value: 'discuss', label: '讨论' },
   { value: 'write', label: '码字' },
+  { value: 'omni', label: '全能' },
 ];
 
 /* 自动提取兜底开关的持久化键；与 useChat 的读取保持一致。 */
@@ -122,6 +127,34 @@ function summarizeSteps(
 function tailChars(text: string, max: number): string {
   const compact = text.replace(/\s+/g, ' ');
   return compact.length <= max ? compact : `…${compact.slice(-max)}`;
+}
+
+/** 引用徽标：composer 输入框上方与用户气泡里共用；带 onRemove 的仅是 composer 那份。 */
+function QuoteChip({
+  quote,
+  onRemove,
+}: {
+  quote: ChapterQuote;
+  onRemove?: () => void;
+}) {
+  return (
+    <Stack className="quote-chip" direction="horizontal" gap={1} vAlign="center">
+      <Text type="supporting" color="secondary">
+        引用 · 第{quote.chapterNo}章 第{quote.startLine}～{quote.endLine}行
+      </Text>
+      {onRemove ? (
+        <Button
+          label="移除引用"
+          isIconOnly
+          size="sm"
+          variant="ghost"
+          tooltip="移除引用"
+          icon={<Icon icon={XMarkIcon} size="xsm" color="inherit" />}
+          onClick={onRemove}
+        />
+      ) : null}
+    </Stack>
+  );
 }
 
 /** 助手消息正文：过程条 + 气泡卡片 + 提交卡。
@@ -209,6 +242,8 @@ export function ChatPanel({
 }) {
   const chapterContent = useEditorStore((state) => state.content);
   const selection = useEditorStore((state) => state.selection);
+  const quote = useEditorStore((state) => state.quote);
+  const clearQuote = useEditorStore((state) => state.clearQuote);
   const onInsert = useEditorStore((state) => state.insertText);
   const replaceText = useEditorStore((state) => state.replaceText);
   const {
@@ -331,7 +366,13 @@ export function ChatPanel({
             <ChatComposer
             density="compact"
             style={COMPOSER_RADIUS}
-            input={<ChatComposerInput style={{ minHeight: INPUT_MIN_HEIGHT }} />}
+            input={
+              <Stack direction="vertical" gap={1}>
+                {/* 引用徽标挂在输入框上方；移除后本轮发送不再携带引用。 */}
+                {quote ? <QuoteChip quote={quote} onRemove={clearQuote} /> : null}
+                <ChatComposerInput style={{ minHeight: INPUT_MIN_HEIGHT }} />
+              </Stack>
+            }
             value={input}
             onChange={setInput}
             placeholder={
@@ -340,20 +381,34 @@ export function ChatPanel({
                 : mode === 'write'
                   ? selection.trim()
                     ? '要怎么改选中片段？可留空直接润色…'
-                    : '要接着写成什么样？可留空直接续写…'
-                  : '问点什么，或直接说你想怎么写…'
+                    : '要写成什么样？续写、改写都行，可留空直接续写…'
+                  : mode === 'omni'
+                    ? '续写、改写、提案、查证都能做，直接说需求…'
+                    : '问点什么，或直接说你想怎么写…'
             }
             isDisabled={!chapter}
             isStopShown={isStreaming}
             onStop={stop}
             onSubmit={(value) => {
               const prompt = value.trim();
-              if (!prompt && mode === 'discuss') return;
+              if (
+                !prompt &&
+                (mode === 'discuss' || mode === 'omni') &&
+                !(quote && quote.text.trim())
+              )
+                return;
               setInput('');
+              clearQuote();
               // 码字的路由：有选区改选中片段，无选区从正文末尾续写。
               const action: GenerationAction =
-                mode === 'discuss' ? 'chat' : selection.trim() ? 'polish' : 'continue';
-              void send(action, prompt, modelId);
+                mode === 'omni'
+                  ? 'omni'
+                  : mode === 'discuss'
+                    ? 'chat'
+                    : selection.trim()
+                      ? 'polish'
+                      : 'continue';
+              void send(action, prompt, modelId, quote);
             }}
             /* 快捷方式（搭设/审核/新会话）放输入框上方一行的左上角，outline 描边、最小尺寸；
                模式选择在同一行的右上角；模型选择留在左下角。 */
@@ -451,7 +506,10 @@ export function ChatPanel({
           {messages.map((message) =>
             message.role === 'user' ? (
               <ChatMessage key={message.id} sender="user">
-                <ChatMessageBubble width="100%">
+                {/* 宽度钳制与底色区分走 app.css（astryx-chat-message-bubble[data-sender='user']）：
+                    width prop 会把 max-width 归零并定宽，不适合做「内容自适应 + px 上限」。 */}
+                <ChatMessageBubble>
+                  {message.quote ? <QuoteChip quote={message.quote} /> : null}
                   <Markdown density="compact">
                     {normalizeMarkdown(message.content)}
                   </Markdown>

@@ -9,6 +9,7 @@ import { Selector } from '@astryxdesign/core/Selector';
 import { Switch } from '@astryxdesign/core/Switch';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Spinner } from '@astryxdesign/core/Spinner';
 import { api, errorMessage } from '../api/client';
 import type { Model, Provider, RemoteModel } from '../api/types';
 import { PROVIDER_PRESETS, getPreset } from '../lib/providerPresets';
@@ -323,7 +324,7 @@ export function RemoteModelsDialog({
     <Dialog
       isOpen
       onOpenChange={(open) => !open && onClose()}
-      width={560}
+      width={720}
       padding={4}
       purpose="info">
       <Stack direction="vertical" gap={3}>
@@ -334,9 +335,12 @@ export function RemoteModelsDialog({
           hasDivider
         />
         {isLoading ? (
-          <Text type="supporting" color="secondary">
-            正在请求供应商…
-          </Text>
+          <Stack direction="vertical" gap={2} hAlign="center" padding={6}>
+            <Spinner size="lg" aria-label="正在拉取模型列表" />
+            <Text type="supporting" color="secondary">
+              正在请求供应商…
+            </Text>
+          </Stack>
         ) : error ? (
           <Text type="supporting" color="primary">
             {error}
@@ -344,33 +348,35 @@ export function RemoteModelsDialog({
         ) : models.length === 0 ? (
           <EmptyState title="供应商没有返回模型" isCompact />
         ) : (
-          <List density="compact" hasDividers>
-            {models.map((remoteModel) => {
-              const isExisting = existingNames.includes(remoteModel.id);
-              const isImported = imported.includes(remoteModel.id);
-              return (
-                <ListItem
-                  key={remoteModel.id}
-                  label={remoteModel.id}
-                  description={remoteModel.ownedBy ?? undefined}
-                  endContent={
-                    isExisting || isImported ? (
-                      <Text type="supporting" color="secondary">
-                        已添加
-                      </Text>
-                    ) : (
-                      <Button
-                        label="添加"
-                        size="sm"
-                        isLoading={busy === remoteModel.id}
-                        onClick={() => void add(remoteModel)}
-                      />
-                    )
-                  }
-                />
-              );
-            })}
-          </List>
+          <Stack direction="vertical" gap={0} className="dialog-scroll-body">
+            <List density="compact" hasDividers>
+              {models.map((remoteModel) => {
+                const isExisting = existingNames.includes(remoteModel.id);
+                const isImported = imported.includes(remoteModel.id);
+                return (
+                  <ListItem
+                    key={remoteModel.id}
+                    label={remoteModel.id}
+                    description={remoteModel.ownedBy ?? undefined}
+                    endContent={
+                      isExisting || isImported ? (
+                        <Text type="supporting" color="secondary">
+                          已添加
+                        </Text>
+                      ) : (
+                        <Button
+                          label="添加"
+                          size="sm"
+                          isLoading={busy === remoteModel.id}
+                          onClick={() => void add(remoteModel)}
+                        />
+                      )
+                    }
+                  />
+                );
+              })}
+            </List>
+          </Stack>
         )}
         <Stack direction="horizontal" gap={2} hAlign="end">
           <Button label="关闭" variant="ghost" onClick={onClose} />

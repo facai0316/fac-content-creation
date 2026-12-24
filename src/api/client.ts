@@ -30,6 +30,8 @@ import type {
   GenerationResult,
   Model,
   ModelInput,
+  ModelPreferences,
+  ModelSlot,
   Provider,
   ProviderInput,
   ProviderWithModels,
@@ -55,7 +57,15 @@ interface MockDb {
   codexRelations: Record<string, CodexRelation[]>;
   codexEvents: Record<string, CodexEvent[]>;
   codexProposals: Record<string, CodexProposal[]>;
+  modelPreferences: ModelPreferences;
 }
+
+const EMPTY_PREFERENCES: ModelPreferences = {
+  discuss: null,
+  write: null,
+  extract: null,
+  omni: null,
+};
 
 const MOCK_KEY = 'writers-studio.mock.v1';
 
@@ -73,6 +83,7 @@ function loadMock(): MockDb {
         codexRelations: db.codexRelations ?? {},
         codexEvents: db.codexEvents ?? {},
         codexProposals: db.codexProposals ?? {},
+        modelPreferences: db.modelPreferences ?? EMPTY_PREFERENCES,
       };
     }
   } catch {
@@ -87,6 +98,7 @@ function loadMock(): MockDb {
     codexRelations: {},
     codexEvents: {},
     codexProposals: {},
+    modelPreferences: EMPTY_PREFERENCES,
   };
 }
 
@@ -113,6 +125,9 @@ const tauriApi = {
   deleteProvider: (id: string) => call<void>('delete_provider', { id }),
   saveModel: (input: ModelInput) => call<Model>('save_model', { input }),
   deleteModel: (id: string) => call<void>('delete_model', { id }),
+  getModelPreferences: () => call<ModelPreferences>('get_model_preferences'),
+  setModelPreference: (slot: ModelSlot, modelId: string | null) =>
+    call<void>('set_model_preference', { slot, modelId }),
   fetchRemoteModels: (providerId: string) =>
     call<RemoteModel[]>('fetch_remote_models', { providerId }),
   listBooks: () => call<Book[]>('list_books'),
@@ -151,17 +166,11 @@ const tauriApi = {
     call<CodexProposal[]>('list_codex_proposals', { bookId }),
   decideCodexProposal: (bookId: string, proposalId: string, decision: CodexProposalDecision) =>
     call<void>('decide_codex_proposal', { bookId, proposalId, decision }),
-  extractCodex: (
-    bookId: string,
-    chapterId: string,
-    chapterContent: string,
-    modelId?: string | null,
-  ) =>
+  extractCodex: (bookId: string, chapterId: string, chapterContent: string) =>
     call<CodexProposal[]>('extract_codex', {
       bookId,
       chapterId,
       chapterContent,
-      modelId: modelId ?? null,
     }),
   codexPreview: (bookId: string, chapterId: string, tailText: string) =>
     call<CodexPreview>('codex_preview', { bookId, chapterId, tailText }),
@@ -249,6 +258,118 @@ function mockFindEntity(db: MockDb, bookId: string, name: string): CodexEntity |
 }
 
 function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['payload']) {
+  if (payload.type === 'entity_edit') {
+    const entity = mockFindEntity(db, bookId, payload.name);
+    if (!entity) throw { code: 'validation', message: `实体「${payload.name}」不存在` };
+    const aliases = payload.aliases?.filter((alias) => alias.trim()) ?? null;
+    const updated: CodexEntity = {
+      ...entity,
+      name: payload.newName?.trim() || entity.name,
+      category: payload.category ?? entity.category,
+      aliases: aliases ?? entity.aliases,
+      summary: payload.summary?.trim() ?? entity.summary,
+      updatedAt: now(),
+    };
+    db.codexEntities[bookId] = mockEntityList(db, bookId).map((item) =>
+      item.id === entity.id ? updated : item,
+    );
+    return;
+  }
+  if (payload.type === 'entity_delete') {
+    const entity = mockFindEntity(db, bookId, payload.name);
+    if (!entity) throw { code: 'validation', message: `实体「${payload.name}」不存在` };
+    db.codexEntities[bookId] = mockEntityList(db, bookId).filter((item) => item.id !== entity.id);
+    for (const key of ['codexEntries', 'codexRelations', 'codexEvents'] as const) {
+      db[key][bookId] = (db[key][bookId] ?? []).filter(
+        (item: { entityId?: string | null; fromId?: string; toId?: string }) =>
+          item.entityId !== entity.id && item.fromId !== entity.id && item.toId !== entity.id,
+      );
+    }
+    return;
+  }
+  if (payload.type === 'entry_edit' || payload.type === 'entry_delete') {
+    const entity = mockFindEntity(db, bookId, payload.entityName);
+    if (!entity) throw { code: 'validation', message: `实体「${payload.entityName}」不存在` };
+    const list = db.codexEntries[bookId] ?? [];
+    const targets = list.filter(
+      (entry) => entry.entityId === entity.id && entry.title === payload.title && entry.toChapter === null,
+    );
+    if (targets.length === 0) {
+      throw { code: 'validation', message: `实体「${payload.entityName}」没有未过期的「${payload.title}」条目` };
+    }
+    db.codexEntries[bookId] =
+      payload.type === 'entry_delete'
+        ? list.filter((entry) => !targets.some((target) => target.id === entry.id))
+        : list.map((entry) =>
+            targets.some((target) => target.id === entry.id)
+              ? {
+                  ...entry,
+                  title: payload.newTitle?.trim() || entry.title,
+                  kind: payload.kind ?? entry.kind,
+                  content: payload.content?.trim() ?? entry.content,
+                  updatedAt: now(),
+                }
+              : entry,
+          );
+    return;
+  }
+  if (payload.type === 'relation_edit' || payload.type === 'relation_delete') {
+    const from = mockFindEntity(db, bookId, payload.fromName);
+    const to = mockFindEntity(db, bookId, payload.toName);
+    if (!from || !to) throw { code: 'validation', message: '关系两端实体不存在' };
+    const list = db.codexRelations[bookId] ?? [];
+    const targets = list.filter(
+      (relation) =>
+        relation.toChapter === null &&
+        relation.relation === payload.relation &&
+        ((relation.fromId === from.id && relation.toId === to.id) ||
+          (relation.fromId === to.id && relation.toId === from.id)),
+    );
+    if (targets.length === 0) {
+      throw { code: 'validation', message: `两实体之间没有「${payload.relation}」的有效关系` };
+    }
+    db.codexRelations[bookId] =
+      payload.type === 'relation_delete'
+        ? list.filter((relation) => !targets.some((target) => target.id === relation.id))
+        : list.map((relation) =>
+            targets.some((target) => target.id === relation.id)
+              ? {
+                  ...relation,
+                  relation: payload.newRelation?.trim() || relation.relation,
+                  kind: payload.kind ?? relation.kind,
+                  note: payload.note?.trim() ?? relation.note,
+                  updatedAt: now(),
+                }
+              : relation,
+          );
+    return;
+  }
+  if (payload.type === 'event_edit' || payload.type === 'event_delete') {
+    const entity = mockFindEntity(db, bookId, payload.entityName);
+    if (!entity) throw { code: 'validation', message: `实体「${payload.entityName}」不存在` };
+    const list = db.codexEvents[bookId] ?? [];
+    const targets = list.filter((event) => event.entityId === entity.id && event.title === payload.title);
+    if (targets.length === 0) {
+      throw { code: 'validation', message: `实体「${payload.entityName}」没有「${payload.title}」事件` };
+    }
+    db.codexEvents[bookId] =
+      payload.type === 'event_delete'
+        ? list.filter((event) => !targets.some((target) => target.id === event.id))
+        : list.map((event) =>
+            targets.some((target) => target.id === event.id)
+              ? {
+                  ...event,
+                  title: payload.newTitle?.trim() || event.title,
+                  kind: payload.kind ?? event.kind,
+                  detail: payload.detail?.trim() ?? event.detail,
+                  chapterIndex: payload.chapterIndex ?? event.chapterIndex,
+                  storyTime: payload.storyTime?.trim() ?? event.storyTime,
+                  updatedAt: now(),
+                }
+              : event,
+          );
+    return;
+  }
   if (payload.type === 'entity') {
     const entity: CodexEntity = {
       id: newId(),
@@ -279,6 +400,8 @@ function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['pay
         title: payload.title,
         content: payload.content ?? '',
         isPinned: false,
+        fromChapter: payload.fromChapter ?? 0,
+        toChapter: null,
         createdAt: now(),
         updatedAt: now(),
       },
@@ -316,6 +439,16 @@ function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['pay
         updatedAt: now(),
       },
     ];
+    return;
+  }
+  if (payload.type === 'entry_close') {
+    const entity = mockFindEntity(db, bookId, payload.entityName);
+    if (!entity) throw { code: 'validation', message: `实体「${payload.entityName}」不存在` };
+    db.codexEntries[bookId] = (db.codexEntries[bookId] ?? []).map((entry) =>
+      entry.entityId === entity.id && entry.title === payload.title && entry.toChapter === null
+        ? { ...entry, toChapter: payload.toChapter, updatedAt: now() }
+        : entry,
+    );
     return;
   }
   // event
@@ -481,6 +614,25 @@ const mockApi: typeof tauriApi = {
       ...group,
       models: group.models.filter((model) => model.id !== id),
     }));
+    // 清理指向已删模型的管线默认配置。
+    db.modelPreferences = Object.fromEntries(
+      Object.entries(db.modelPreferences).map(([slot, modelId]) => [
+        slot,
+        modelId === id ? null : modelId,
+      ]),
+    ) as ModelPreferences;
+    saveMock(db);
+  },
+  getModelPreferences: async () => loadMock().modelPreferences,
+  setModelPreference: async (slot, modelId) => {
+    const db = loadMock();
+    if (modelId) {
+      const exists = db.providers.some((group) =>
+        group.models.some((model) => model.id === modelId),
+      );
+      if (!exists) throw { code: 'not_found', message: `模型 ${modelId}` };
+    }
+    db.modelPreferences = { ...db.modelPreferences, [slot]: modelId };
     saveMock(db);
   },
   fetchRemoteModels: async () => {
@@ -706,6 +858,8 @@ const mockApi: typeof tauriApi = {
       title: input.title.trim(),
       content: input.content ?? '',
       isPinned: input.isPinned ?? false,
+      fromChapter: input.fromChapter ?? 0,
+      toChapter: input.toChapter ?? null,
       createdAt: now(),
       updatedAt: now(),
     };
@@ -855,9 +1009,12 @@ const mockApi: typeof tauriApi = {
     );
     saveMock(db);
   },
-  extractCodex: async (bookId, chapterId, chapterContent, modelId) => {
+  extractCodex: async (bookId, chapterId, chapterContent) => {
     const db = loadMock();
-    const picked = pickMockModel(db, modelId);
+    // 提取走自己的槽位默认模型，不跟随聊天面板的手动选择。
+    const slotModelId = db.modelPreferences.extract;
+    const picked =
+      pickMockModel(db, slotModelId) ?? pickMockModel(db, null);
     if (!picked) {
       throw { code: 'missing_model', message: '还没有配置模型，请先到设置页添加' };
     }
@@ -959,14 +1116,15 @@ const mockApi: typeof tauriApi = {
       };
     }
 
-    // react 模式（讨论/搭设）：先模拟几步工具事件，再流出正文。
-    const isReact = request.mode === 'react';
+    // 统一管线：所有动作都模拟工具过程；码字动作提交续写/改写卡。
     if (request.action === 'setup') {
       mockProposeSetup(db, request.bookId);
     }
-    if (isReact && onStep) {
-      const steps: Pick<AgentStep, 'kind' | 'label'>[] =
-        request.action === 'setup'
+    if (onStep) {
+      const isWrite = request.action === 'continue' || request.action === 'polish';
+      const steps: Pick<AgentStep, 'kind' | 'label'>[] = isWrite
+        ? []
+        : request.action === 'setup'
           ? [
               { kind: 'tool_call', label: '查询设定集：已有设定' },
               { kind: 'tool_result', label: '暂无重复实体' },
@@ -981,9 +1139,24 @@ const mockApi: typeof tauriApi = {
         await sleep(120);
         onStep({ ...step, generationId });
       }
+      if (isWrite) {
+        await sleep(120);
+        onStep({
+          generationId,
+          kind: 'card',
+          label: request.action === 'polish' ? '改写卡' : '续写卡',
+          card: {
+            kind: request.action === 'polish' ? 'rewrite' : 'continue',
+            text: mockReply(request),
+            anchor: request.action === 'polish' ? request.selection?.trim() || null : null,
+          },
+        });
+      }
     }
 
-    const text = mockReply(request);
+    // 码字的正文只在卡里，气泡里流一句简短回执；其余动作流正文。
+    const isWriteAction = request.action === 'continue' || request.action === 'polish';
+    const text = isWriteAction ? '已提交到卡片，确认后写入正文。' : mockReply(request);
     const started = Date.now();
     mockStreams.set(generationId, { cancelled: false });
     let content = '';

@@ -24,6 +24,7 @@ import {
   ProviderFormDialog,
   RemoteModelsDialog,
 } from '../components/SettingsDialogs';
+import { ModelPreferencesCard } from '../components/ModelPreferencesCard';
 import { PageCard } from '../layout/PageCard';
 
 export function SettingsPage() {
@@ -96,6 +97,8 @@ export function SettingsPage() {
           </p>
         </Stack>
         <Stack direction="vertical" gap={4} maxWidth={960}>
+              <ModelPreferencesCard groups={groups} />
+
               <Stack direction="horizontal" hAlign="between" vAlign="center">
                 <Text type="label">供应商</Text>
                 <Button

@@ -24,18 +24,26 @@ export function GenerationCardView({
   const meta = CARD_META[card.kind];
   const confirmLabel =
     card.kind === 'rewrite' && card.anchor?.trim() ? '替换进正文' : '插入正文';
+  const statusText =
+    card.status === 'discarded'
+      ? '已否决，不会进入正文。'
+      : card.status === 'inserted'
+        ? card.kind === 'rewrite'
+          ? '已替换进正文。'
+          : '已插入正文末尾。'
+        : meta.hint;
 
   return (
-    <div className={`gen-card gen-card--${card.kind}`}>
+    <div
+      className={`gen-card gen-card--${card.kind}${
+        card.status === 'discarded' ? ' gen-card--discarded' : ''
+      }`}
+    >
       <Stack direction="vertical" gap={1.5}>
         <Stack direction="horizontal" gap={1.5} vAlign="center">
           <span className="gen-card-badge">{meta.badge}</span>
           <Text type="supporting" color="secondary">
-            {card.status === 'inserted'
-              ? card.kind === 'rewrite'
-                ? '已替换进正文。'
-                : '已插入正文末尾。'
-              : meta.hint}
+            {statusText}
           </Text>
         </Stack>
         {card.text ? <Markdown density="compact">{normalizeMarkdown(card.text)}</Markdown> : null}

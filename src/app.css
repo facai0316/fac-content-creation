@@ -770,6 +770,19 @@ body {
   color: var(--color-text-disabled);
 }
 
+/* 正文编辑器包裹层：引用浮层的定位容器，textarea 在其中撑满。 */
+.prose-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* 选区浮层：贴在选区末尾行下方的「引用位置到正文」按钮，坐标由 JS 测量写入。 */
+.quote-pop {
+  position: absolute;
+  z-index: 5;
+}
+
 /* ---------- 通用页面（设置/占位） ---------- */
 .page {
   width: 100%;
@@ -840,6 +853,14 @@ body {
   border-radius: 9px;
   border: 1px solid var(--color-border);
   background: var(--color-background-muted);
+}
+
+/* 弹窗内的长列表（拉取模型列表等）：限制高度在弹窗体内滚动，
+   不撑破 Dialog 的 75dvh 上限。 */
+.dialog-scroll-body {
+  min-height: 0;
+  max-height: 48dvh;
+  overflow-y: auto;
 }
 
 /* ---------- 设定集 ---------- */
@@ -1151,6 +1172,27 @@ body {
   min-width: 0;
 }
 
+/* 用户气泡：底色在中性底上叠浅蓝 tint 与助手气泡区分；宽度钳在 chat.size - 200
+   （--chat-w 由 ChatPane 注入，已是 chat.size - 50，再减 150 补齐）。
+   不走组件 width prop——它会定宽并把 max-width 归零，气泡需内容自适应。 */
+.chat-scroll .astryx-chat-message-bubble[data-sender='user'] {
+  max-width: calc(var(--chat-w, 100%) - 150px);
+  background: color-mix(in srgb, rgba(var(--semi-blue-5), 0.12), var(--color-neutral));
+}
+
+/* 引用徽标：composer 输入框上方与用户气泡内共用；muted 底与行内代码 chip 同语言。 */
+.quote-chip {
+  padding: 0.1em 0.5em;
+  border-radius: var(--radius-inner);
+  background: var(--color-background-muted);
+  width: fit-content;
+}
+
+/* 气泡内的引用徽标与正文拉开间距；composer 里那份由输入框 gap 控制不需要。 */
+.chat-scroll .astryx-chat-message-bubble .quote-chip {
+  margin-block-end: var(--spacing-2);
+}
+
 /* 气泡内行内代码 chip：浅色底 + 圆角，文件名/函数名在叙述里一眼可辨
    （块级代码 pre>code 不受影响）。 */
 .chat-scroll .astryx-chat-message :is(p, li, h1, h2, h3, h4) > code {
@@ -1176,27 +1218,34 @@ body {
 }
 
 /* ---------- 续写/改写提交卡 ---------- */
-/* 透明毛玻璃气泡：底色取 semi 色卡（src/styles/semi-tokens.css），
-   续写 = blue，改写 = violet；阴影、圆角与其他卡片同口径。 */
+/* 淡粉气泡：写法与用户气泡（.astryx-chat-message-bubble[data-sender='user']）
+   完全一致——tint 单条 color-mix 混进 --color-neutral（半透明淡墨底，
+   透感来自这个基底本身）；续写 = pink，改写 = violet；无边框无阴影。 */
 .gen-card {
-  --_gen-hue-5: var(--semi-blue-5);
-  --_gen-hue-6: var(--semi-blue-6);
+  --_gen-hue-5: var(--semi-pink-5);
+  --_gen-hue-6: var(--semi-pink-6);
   width: 100%;
   box-sizing: border-box;
   padding: var(--spacing-2) var(--spacing-3);
   border-radius: var(--radius-container);
-  border: 1px solid color-mix(in srgb, rgba(var(--_gen-hue-6), 0.28), transparent);
-  background:
-    color-mix(in srgb, rgba(var(--_gen-hue-5), 0.12), transparent),
-    color-mix(in srgb, var(--color-background-card) 62%, transparent);
-  backdrop-filter: blur(20px) saturate(1.15);
-  -webkit-backdrop-filter: blur(20px) saturate(1.15);
-  box-shadow: var(--shadow-low);
+  background: color-mix(in srgb, rgba(var(--_gen-hue-5), 0.12), var(--color-neutral));
 }
 
 .gen-card--rewrite {
   --_gen-hue-5: var(--semi-violet-5);
   --_gen-hue-6: var(--semi-violet-6);
+}
+
+/* 已否决卡：灰显去色，保留在对话里作为「作者不采纳」的可见记录。 */
+.gen-card--discarded {
+  background: var(--color-neutral);
+  opacity: 0.6;
+}
+
+.gen-card--discarded .gen-card-badge {
+  color: var(--color-text-secondary);
+  background: color-mix(in srgb, var(--color-text-secondary), transparent 88%);
+  border-color: color-mix(in srgb, var(--color-text-secondary), transparent 70%);
 }
 
 /* 卡片类型徽标：色卡主色的淡底胶囊。 */
