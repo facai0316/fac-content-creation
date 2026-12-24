@@ -118,19 +118,28 @@ export interface GenerationCardPayload {
   /** continue 追加到正文末尾；rewrite 替换锚点片段。 */
   kind: 'continue' | 'rewrite';
   text: string;
-  /** 改写锚点：正文里被替换的原文片段；续写与无锚改写为空。 */
+  /** 改写锚点：正文里被替换的原文片段；按行/整章定位时为空。 */
   anchor?: string | null;
+  /** 按行定位替换的起始行（含，从 1 计，口径与引用块/grep 一致）。 */
+  startLine?: number | null;
+  /** 按行定位替换的结束行（含）；缺省与 startLine 相同。 */
+  endLine?: number | null;
+  /** 整章替换：text 为整章新正文，确认后覆盖当前草稿。 */
+  wholeChapter?: boolean;
 }
 
-/** 前端侧卡片：带确认状态，随消息持久化。 */
+/** 前端侧卡片：带确认状态，随消息持久化。
+    streaming = 卡片正文仍在流式生成（text 是部分正文，确认按钮隐藏）。 */
 export interface GenerationCard extends GenerationCardPayload {
   status: 'pending' | 'inserted' | 'discarded';
+  streaming?: boolean;
 }
 
-/** react 工具循环里的一次思考/工具调用/卡片，展示为消息内过程条或提交卡。 */
+/** react 工具循环里的一次思考/工具调用/卡片，展示为消息内过程条或提交卡。
+    card_delta 是卡片正文的流式预览（card.text 为累计部分正文，原地替换）。 */
 export interface AgentStep {
   generationId: string;
-  kind: 'thinking' | 'tool_call' | 'tool_result' | 'card';
+  kind: 'thinking' | 'tool_call' | 'tool_result' | 'card' | 'card_delta';
   label: string;
   /** thinking 步骤的累计思考文本（全量下发，前端原地替换）。 */
   detail?: string | null;

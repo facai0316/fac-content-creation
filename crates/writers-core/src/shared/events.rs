@@ -36,18 +36,28 @@ pub struct GenerationCard {
     pub kind: String,
     /// 模型给出的正文。
     pub text: String,
-    /// 改写锚点：正文里被替换的原文片段；续写与无锚改写为空。
+    /// 改写锚点：正文里被替换的原文片段；按行/整章定位时为空。
     #[serde(default)]
     pub anchor: Option<String>,
+    /// 行号定位替换的起始行（含，从 1 计，口径与 grep_text / 引用块一致）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u64>,
+    /// 行号定位替换的结束行（含）；缺省与 start_line 相同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u64>,
+    /// 整章替换：text 为整章新正文，覆盖当前草稿。
+    #[serde(default)]
+    pub whole_chapter: bool,
 }
 
 /// react 循环里的一次思考/工具调用/结果，前端展示为消息内的状态行；
-/// `kind = "card"` 时携带卡片载荷。
+/// `kind = "card"` / `"card_delta"` 时携带卡片载荷（card_delta 为卡片正文
+/// 流式预览，text 是截至目前累计的部分正文，前端原地替换）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStep {
     pub generation_id: String,
-    /// `thinking`、`tool_call`、`tool_result` 或 `card`。
+    /// `thinking`、`tool_call`、`tool_result`、`card` 或 `card_delta`。
     pub kind: String,
     pub label: String,
     /// thinking 步骤的累计思考文本（每次全量下发，前端原地替换）。

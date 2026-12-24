@@ -18,11 +18,13 @@ export const studioTheme = defineTheme({
     '--color-selected': ['#e3efff', '#243b57'],
     '--color-user': ['#f3e3ff', '#3d2a49'],
     // 外壳：磨砂底板由原生窗口（tauri.conf.json 的 windowEffects）提供，
-    // AppBar 跟随 butter 风格：奶油暖色而非黑色。
-    '--color-appbar': ['#f7f0de', '#2e2921'],
-    '--color-appbar-icon': ['#4f4638', '#f1e9d6'],
-    '--color-appbar-icon-muted': ['#4f46389f', '#f1e9d68f'],
-    '--color-appbar-selected': ['#4f463817', '#f1e9d621'],
+    // AppBar 用 Semi 色卡的强对比重点色：light 深紫（violet-9 底 + violet-0 图标），
+    // dark 奶橘（orange-3 底 + orange-9 图标）。
+    // 值为 semi 基础色原值（src/styles/semi-tokens.css）的 hex 写法。
+    '--color-appbar': ['#281475', '#fdc165'], // semi-violet-9 / semi-orange-3
+    '--color-appbar-icon': ['#f3edf9', '#541d00'], // semi-violet-0 / semi-orange-9
+    '--color-appbar-icon-muted': ['#f3edf99e', '#541d009e'],
+    '--color-appbar-selected': ['#f3edf92e', '#541d0024'],
     /* 发丝线/分隔线：奶油色，深色下降低透明度避免刺眼。 */
     '--color-line': ['#f7f0decc', '#f1e9d64d'],
     '--size-appbar': '40px',

@@ -47,10 +47,13 @@ pub struct AgentOutcome {
 }
 
 /// 流式 react 循环的事件：`Thinking` 是推理模型的思考增量（独立于正文），
-/// `Content` 是正文增量（原生通道，与工具调用天然分离）。
+/// `Content` 是正文增量（原生通道，与工具调用天然分离）；
+/// `ToolCallDelta` 是工具入参的流式累计增量（仅展示用，完整入参仍以
+/// 轮末 `ToolCall` 为准；name 在首个含名增量前可能为空串）。
 pub enum AgentStreamEvent<'a> {
     Thinking(&'a str),
     ToolCall { name: &'a str, input: &'a str },
+    ToolCallDelta { name: &'a str, args: &'a str },
     ToolResult { name: &'a str, summary: &'a str, is_error: bool },
     Content(&'a str),
 }
@@ -127,8 +130,12 @@ impl<G: ModelGateway> AgentService<G> {
                 self.max_steps, task.model
             );
             let round_started = std::time::Instant::now();
-            // 两个回调都要触发 on_event，用 RefCell 共享可变借用。
+            // 三个回调都要触发 on_event，用 RefCell 共享可变借用。
             let sink = std::cell::RefCell::new(&mut *on_event);
+            // 入参流式增量按 call_id 聚合：供应商的首个增量可能不带工具名，
+            // 以累计口径转发（name 更新为最新已知值）。
+            let mut streaming_calls: std::collections::HashMap<String, (String, String)> =
+                std::collections::HashMap::new();
             let response = self.gateway.chat_stream(
                 ChatRequest {
                     model: task.model.clone(),
@@ -146,6 +153,21 @@ impl<G: ModelGateway> AgentService<G> {
                 },
                 &mut |reasoning| {
                     sink.borrow_mut()(AgentStreamEvent::Thinking(reasoning));
+                },
+                &mut |call_id, name, args| {
+                    let entry = streaming_calls
+                        .entry(call_id.to_string())
+                        .or_insert_with(|| (String::new(), String::new()));
+                    if !name.is_empty() {
+                        entry.0 = name.to_string();
+                    }
+                    entry.1 = args.to_string();
+                    if !entry.0.is_empty() {
+                        sink.borrow_mut()(AgentStreamEvent::ToolCallDelta {
+                            name: &entry.0,
+                            args: &entry.1,
+                        });
+                    }
                 },
             )?;
             eprintln!(
@@ -491,6 +513,8 @@ mod tests {
     struct MockRound {
         deltas: Vec<String>,
         reasoning: Vec<String>,
+        /// 入参流式增量：(call_id, name, 累计入参)，在轮末 tool_calls 之前触发。
+        tool_arg_deltas: Vec<(String, String, String)>,
         tool_calls: Vec<ToolCallOut>,
     }
 
@@ -505,6 +529,7 @@ mod tests {
             MockRound {
                 deltas: deltas.into_iter().map(str::to_string).collect(),
                 reasoning: Vec::new(),
+                tool_arg_deltas: Vec::new(),
                 tool_calls: Vec::new(),
             }
         }
@@ -520,6 +545,7 @@ mod tests {
             _request: ChatRequest,
             on_delta: &mut dyn FnMut(&str) -> bool,
             on_reasoning: &mut dyn FnMut(&str),
+            on_tool_args: &mut dyn FnMut(&str, &str, &str),
         ) -> AppResult<ChatResponse> {
             let round = self
                 .rounds
@@ -529,10 +555,14 @@ mod tests {
                 .unwrap_or(MockRound {
                     deltas: Vec::new(),
                     reasoning: Vec::new(),
+                    tool_arg_deltas: Vec::new(),
                     tool_calls: Vec::new(),
                 });
             for delta in &round.reasoning {
                 on_reasoning(delta);
+            }
+            for (call_id, name, args) in &round.tool_arg_deltas {
+                on_tool_args(call_id, name, args);
             }
             let mut content = String::new();
             for delta in &round.deltas {
@@ -614,6 +644,7 @@ mod tests {
             MockRound {
                 deltas: vec![],
                 reasoning: vec!["用户想写开头，先取设定。".to_string()],
+                tool_arg_deltas: Vec::new(),
                 tool_calls: vec![ToolCallOut {
                     id: "call-1".to_string(),
                     name: "echo".to_string(),
@@ -639,6 +670,9 @@ mod tests {
                     AgentStreamEvent::ToolCall { name, input } => {
                         log.push(("call".into(), format!("{name}:{input}")))
                     }
+                    AgentStreamEvent::ToolCallDelta { name, args } => {
+                        log.push(("tool_delta".into(), format!("{name}:{args}")))
+                    }
                     AgentStreamEvent::ToolResult { name, summary, .. } => {
                         log.push(("result".into(), format!("{name}:{summary}")))
                     }
@@ -663,6 +697,44 @@ mod tests {
             .iter()
             .any(|(_, d)| d == "echo:回声：{\"query\":\"雨夜\"}"));
         assert!(log.iter().any(|(kind, d)| kind == "content" && d == "雨夜里，"));
+    }
+
+    #[test]
+    fn run_stream_aggregates_tool_arg_deltas_by_call_id() {
+        // 入参流式：首个增量不带工具名（空串），后续带名——事件按 call_id
+        // 聚合，name 用最新已知值，args 为累计口径原样转发。
+        let gateway = StreamMockGateway::new(vec![MockRound {
+            deltas: vec![],
+            reasoning: vec![],
+            tool_arg_deltas: vec![
+                ("call-1".to_string(), String::new(), "{\"text\":\"雨\"".to_string()),
+                (
+                    "call-1".to_string(),
+                    "rewrite_text".to_string(),
+                    "{\"text\":\"雨夜\"".to_string(),
+                ),
+            ],
+            tool_calls: vec![ToolCallOut {
+                id: "call-1".to_string(),
+                name: "rewrite_text".to_string(),
+                arguments: serde_json::json!({"text": "雨夜"}),
+            }],
+        }]);
+        let service = AgentService::new(gateway).with_tools(vec![Box::new(EchoTool)]);
+        let mut deltas = Vec::new();
+        service
+            .run_stream(stream_task(), None, &mut |event| {
+                if let AgentStreamEvent::ToolCallDelta { name, args } = event {
+                    deltas.push((name.to_string(), args.to_string()));
+                }
+            })
+            .expect("流式 react 完成");
+        // 首个增量无工具名被丢弃（commands 层无从判断是不是卡片工具），
+        // 具名后的增量原样转发。
+        assert_eq!(
+            deltas,
+            vec![("rewrite_text".to_string(), "{\"text\":\"雨夜\"".to_string())]
+        );
     }
 
     #[test]
@@ -709,6 +781,7 @@ mod tests {
             MockRound {
                 deltas: vec![],
                 reasoning: vec![],
+                tool_arg_deltas: Vec::new(),
                 tool_calls: vec![
                     ToolCallOut {
                         id: "call-1".to_string(),

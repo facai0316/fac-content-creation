@@ -3,6 +3,20 @@ import { create } from 'zustand';
 /** 右侧副栏（章节/设定/提案）当前 tab：跨页面可切换（如对话里的「去查看」）。 */
 export type SideTab = 'outline' | 'codex' | 'proposals';
 
+/** 外观模式：写入 <Theme mode>，root Theme 会同步 data-theme 到 <html>。 */
+export type ThemeMode = 'light' | 'dark';
+
+const THEME_MODE_KEY = 'studio-theme-mode';
+
+/** 首次启动没有存档时跟随系统偏好；之后用户切换的值持久化在 localStorage。 */
+function initialThemeMode(): ThemeMode {
+  const saved = localStorage.getItem(THEME_MODE_KEY);
+  if (saved === 'light' || saved === 'dark') return saved;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches
+    ? 'dark'
+    : 'light';
+}
+
 type UiState = {
   isBookDropOpen: boolean;
   isNewBookOpen: boolean;
@@ -13,6 +27,7 @@ type UiState = {
   isListCollapsed: boolean;
   isChatOpen: boolean;
   sideTab: SideTab;
+  themeMode: ThemeMode;
   toggleBookDrop: () => void;
   closeBookDrop: () => void;
   openNewBook: () => void;
@@ -28,6 +43,7 @@ type UiState = {
   openList: () => void;
   toggleChat: () => void;
   setSideTab: (tab: SideTab) => void;
+  toggleThemeMode: () => void;
 };
 
 /** 壳层浮层/对话框的开关：从轨道、页面任意位置都能触发。 */
@@ -40,6 +56,7 @@ export const useUiStore = create<UiState>()((set) => ({
   isListCollapsed: true,
   isChatOpen: true,
   sideTab: 'outline',
+  themeMode: initialThemeMode(),
   toggleBookDrop: () =>
     set((state) => ({ isBookDropOpen: !state.isBookDropOpen })),
   closeBookDrop: () => set({ isBookDropOpen: false }),
@@ -56,4 +73,11 @@ export const useUiStore = create<UiState>()((set) => ({
   openList: () => set({ isListCollapsed: false }),
   toggleChat: () => set((state) => ({ isChatOpen: !state.isChatOpen })),
   setSideTab: (tab) => set({ sideTab: tab }),
+  toggleThemeMode: () =>
+    set((state) => {
+      const themeMode: ThemeMode =
+        state.themeMode === 'dark' ? 'light' : 'dark';
+      localStorage.setItem(THEME_MODE_KEY, themeMode);
+      return { themeMode };
+    }),
 }));

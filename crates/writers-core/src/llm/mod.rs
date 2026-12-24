@@ -128,13 +128,17 @@ pub trait ModelGateway: Send + Sync {
     fn chat(&self, request: ChatRequest) -> AppResult<ChatResponse>;
 
     /// 流式调用：正文增量走 `on_delta`（返回 `false` 表示上层要求中断，
-    /// 实现应停止读取并返回已累积的内容）；推理增量走 `on_reasoning`。
-    /// 原生工具调用在返回的 `ChatResponse.tool_calls` 里，不经过正文通道。
+    /// 实现应停止读取并返回已累积的内容）；推理增量走 `on_reasoning`；
+    /// 工具入参流式增量走 `on_tool_args`（call_id / 工具名 / 截至目前的
+    /// 累计入参 JSON——供应商支持入参流式时逐段触发，name 在首个含名增量
+    /// 前可能为空）。原生工具调用的完整入参仍在返回的
+    /// `ChatResponse.tool_calls` 里，`on_tool_args` 只用于展示侧流式预览。
     fn chat_stream(
         &self,
         request: ChatRequest,
         on_delta: &mut dyn FnMut(&str) -> bool,
         _on_reasoning: &mut dyn FnMut(&str),
+        _on_tool_args: &mut dyn FnMut(&str, &str, &str),
     ) -> AppResult<ChatResponse> {
         let response = self.chat(request)?;
         on_delta(&response.content);

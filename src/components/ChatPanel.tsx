@@ -62,8 +62,6 @@ const AUTO_EXTRACT_KEY = 'writers-studio.autoExtract';
 const COMPOSER_RADIUS = { '--_chat-composer-radius': 'var(--radius-container)' } as CSSProperties;
 /* 输入框高度：默认单行 22px 的六倍。 */
 const INPUT_MIN_HEIGHT = 132;
-/* 「正在生成…」占位气泡的定宽（px）：不铺满整栏，首个内容增量到达后再切回全宽。 */
-const STREAMING_BUBBLE_WIDTH = 280;
 
 /** 过程条：思考与工具调用映射成 ChatToolCalls，多条折叠、点击展开。
     思考行单行滚动最新片段，展开看全文；工具行「动词：目标」拆开展示。
@@ -129,6 +127,32 @@ function tailChars(text: string, max: number): string {
   return compact.length <= max ? compact : `…${compact.slice(-max)}`;
 }
 
+/* From Uiverse.io by mahdisad19 - https://uiverse.io/mahdisad19/young-fish-14
+   MIT License, Copyright (c) mobinkakei (Mobeen), mahdisad19 */
+/** 「正在生成」的几何形 loading（圆/三角/方 + 游走圆点）：SVG 动画装饰，
+    原样用原生元素还原，不走 astryx 布局组件；样式见 app.css 的 .shape-loader-*。 */
+function ShapeLoader() {
+  return (
+    <div className="shape-loader-group" role="status" aria-label="正在生成">
+      <div className="shape-loader">
+        <svg viewBox="0 0 80 80">
+          <circle r="32" cy="40" cx="40" />
+        </svg>
+      </div>
+      <div className="shape-loader shape-loader--triangle">
+        <svg viewBox="0 0 86 80">
+          <polygon points="43 8 79 72 7 72" />
+        </svg>
+      </div>
+      <div className="shape-loader">
+        <svg viewBox="0 0 80 80">
+          <rect height="64" width="64" y="8" x="8" />
+        </svg>
+      </div>
+    </div>
+  );
+}
+
 /** 引用徽标：composer 输入框上方与用户气泡里共用；带 onRemove 的仅是 composer 那份。 */
 function QuoteChip({
   quote,
@@ -182,15 +206,15 @@ function AssistantBody({
 
       {showBubble ? (
         message.content ? (
-          <ChatMessageBubble width="100%">
+          // 气泡宽度走 app.css（.astryx-chat-message-bubble[data-sender='assistant']）：
+          // 与过程条统一钳在 --chat-w，这里的 width prop 是内联样式会压过 CSS。
+          <ChatMessageBubble>
             <Markdown density="compact">{normalizeMarkdown(message.content)}</Markdown>
           </ChatMessageBubble>
         ) : message.streaming ? (
-          <ChatMessageBubble width={STREAMING_BUBBLE_WIDTH}>
-            <Text type="supporting" color="secondary">
-              正在生成…
-            </Text>
-          </ChatMessageBubble>
+          <Stack className="chat-generating" direction="horizontal" vAlign="center">
+            <ShapeLoader />
+          </Stack>
         ) : null
       ) : null}
 
@@ -246,6 +270,8 @@ export function ChatPanel({
   const clearQuote = useEditorStore((state) => state.clearQuote);
   const onInsert = useEditorStore((state) => state.insertText);
   const replaceText = useEditorStore((state) => state.replaceText);
+  const replaceLines = useEditorStore((state) => state.replaceLines);
+  const replaceContent = useEditorStore((state) => state.replaceContent);
   const {
     messages,
     isStreaming,
@@ -261,6 +287,8 @@ export function ChatPanel({
     selection,
     onInsert,
     replaceText,
+    replaceLines,
+    replaceContent,
   });
   const [input, setInput] = useState('');
   const [mode, setMode] = useState<ComposerMode>('discuss');

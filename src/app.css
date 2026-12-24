@@ -58,13 +58,13 @@ body {
   min-height: 0;
 }
 
-/* AppBar：叠在底板上的图标栏，底色与内容卡同色（light 模式白色），
-   占满窗口全高。 */
+/* AppBar：叠在底板上的图标栏，底色走主题的重点色 token（light 品牌深蓝 /
+   dark 琥珀黄，见 studioTheme.ts），占满窗口全高。 */
 .appbar {
   flex: 0 0 var(--size-appbar);
   width: var(--size-appbar);
   border-radius: var(--radius-container);
-  background: var(--color-background-card);
+  background: var(--color-appbar);
   box-shadow: var(--shadow-low);
 }
 
@@ -1134,15 +1134,13 @@ body {
 /* 过程条锁宽：折叠态用 grid-template-rows: 0fr 收起内容，但被收起的
    内容层仍参与布局——思考行的 nowrap 截断片段（48 字）在 WKWebView 下
    按 min-content 把整条撑出栏外（实测折叠态溢出、展开态正常）。
-   整条钳在栏宽内并裁剪溢出，同时抹掉它对消息列的 min-content 贡献。 */
+   整条定宽钳在栏宽内（--chat-w 由 ChatPane 注入，已减 100px）并裁剪
+   溢出；px 定宽会压过 min-width:auto 的内容下限，是任何引擎都必须
+   遵守的硬约束。 */
 .chat-agent-steps {
-  width: 100%;
+  width: var(--chat-w, 100%);
   min-width: 0;
   overflow: hidden;
-  /* 栏宽 px 硬钳（--chat-w 由 ChatPane 注入）：WKWebView 下 flex 收缩与
-     min-width:0 对固有宽度的收敛都不可靠（Chromium 实测正常），px 上限
-     会压过 min-width:auto 的内容下限，是任何引擎都必须遵守的硬约束。 */
-  max-width: var(--chat-w, 100%);
 }
 
 /* WKWebView 兜底：截断 span 的 flex 收缩在 WebKit 下不可靠（Chromium 实测
@@ -1172,11 +1170,20 @@ body {
   min-width: 0;
 }
 
+/* 回复气泡与过程条同宽（--chat-w 由 ChatPane 注入，已减 100px）：内容列
+   已锚定为栏宽，气泡再定宽到同一 px 基准，WKWebView 下不再随长内容溢出。
+   组件自带 max-width: max(80%, 280px) 的宽度上限，会把定宽压到 80%，
+   这里一并解除。 */
+.chat-scroll .astryx-chat-message-bubble[data-sender='assistant'] {
+  width: var(--chat-w, 100%);
+  max-width: none;
+}
+
 /* 用户气泡：底色在中性底上叠浅蓝 tint 与助手气泡区分；宽度钳在 chat.size - 200
-   （--chat-w 由 ChatPane 注入，已是 chat.size - 50，再减 150 补齐）。
+   （--chat-w 由 ChatPane 注入，已是 chat.size - 100，再减 100 补齐）。
    不走组件 width prop——它会定宽并把 max-width 归零，气泡需内容自适应。 */
 .chat-scroll .astryx-chat-message-bubble[data-sender='user'] {
-  max-width: calc(var(--chat-w, 100%) - 150px);
+  max-width: calc(var(--chat-w, 100%) - 100px);
   background: color-mix(in srgb, rgba(var(--semi-blue-5), 0.12), var(--color-neutral));
 }
 
@@ -1217,6 +1224,174 @@ body {
   min-width: 0;
 }
 
+/* 正在生成的几何形 loading：贴左、定宽（随内容的自然宽度），不居中。 */
+.chat-generating {
+  width: fit-content;
+}
+
+/* ---------- 正在生成：几何形 loading ---------- */
+/* From Uiverse.io by mahdisad19 - https://uiverse.io/mahdisad19/young-fish-14
+   MIT License, Copyright (c) mobinkakei (Mobeen), mahdisad19
+   移植说明：类名加 shape-loader- 前缀防撞；原硬编码色换成 semi 色卡
+   （描边≈orange-4、圆点≈green-5），尺寸/动画参数保持原样
+   （动画几何用 px 表达，不走 spacing token）。 */
+.shape-loader-group {
+  display: flex;
+  align-items: center;
+}
+
+.shape-loader {
+  /* 描边与圆点随深浅模式切换：light 黑描边 + violet 圆点，
+     dark 白描边 + orange 圆点（黑/白用 grey-9/grey-0 色卡，不写死 hex）。 */
+  --shape-path: light-dark(
+    rgba(var(--semi-grey-9), 1),
+    rgba(var(--semi-grey-0), 1)
+  );
+  --shape-dot: light-dark(
+    rgba(var(--semi-violet-5), 1),
+    rgba(var(--semi-orange-4), 1)
+  );
+  --shape-duration: 3s;
+  /* 原版 44/48px 整体缩小一倍：22/24px，圆点与位移同比例减半。 */
+  width: 22px;
+  height: 22px;
+  position: relative;
+  display: inline-block;
+  margin: 0 8px;
+}
+
+.shape-loader:before {
+  content: '';
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  position: absolute;
+  display: block;
+  background: var(--shape-dot);
+  top: 18.5px;
+  left: 9.5px;
+  transform: translate(-9px, -9px);
+  animation: shape-dot-rect var(--shape-duration)
+    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
+}
+
+.shape-loader svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.shape-loader svg rect,
+.shape-loader svg polygon,
+.shape-loader svg circle {
+  fill: none;
+  stroke: var(--shape-path);
+  stroke-width: 10px;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.shape-loader svg polygon {
+  stroke-dasharray: 145 76 145 76;
+  stroke-dashoffset: 0;
+  animation: shape-path-triangle var(--shape-duration)
+    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
+}
+
+.shape-loader svg rect {
+  stroke-dasharray: 192 64 192 64;
+  stroke-dashoffset: 0;
+  animation: shape-path-rect var(--shape-duration)
+    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
+}
+
+.shape-loader svg circle {
+  stroke-dasharray: 150 50 150 50;
+  stroke-dashoffset: 75;
+  animation: shape-path-circle var(--shape-duration)
+    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
+}
+
+.shape-loader--triangle {
+  width: 24px;
+}
+
+.shape-loader--triangle:before {
+  left: 10.5px;
+  transform: translate(-5px, -9px);
+  animation: shape-dot-triangle var(--shape-duration)
+    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
+}
+
+@keyframes shape-path-triangle {
+  33% {
+    stroke-dashoffset: 74;
+  }
+  66% {
+    stroke-dashoffset: 147;
+  }
+  100% {
+    stroke-dashoffset: 221;
+  }
+}
+
+@keyframes shape-dot-triangle {
+  33% {
+    transform: translate(0, 0);
+  }
+  66% {
+    transform: translate(5px, -9px);
+  }
+  100% {
+    transform: translate(-5px, -9px);
+  }
+}
+
+@keyframes shape-path-rect {
+  25% {
+    stroke-dashoffset: 64;
+  }
+  50% {
+    stroke-dashoffset: 128;
+  }
+  75% {
+    stroke-dashoffset: 192;
+  }
+  100% {
+    stroke-dashoffset: 256;
+  }
+}
+
+@keyframes shape-dot-rect {
+  25% {
+    transform: translate(0, 0);
+  }
+  50% {
+    transform: translate(9px, -9px);
+  }
+  75% {
+    transform: translate(0, -18px);
+  }
+  100% {
+    transform: translate(-9px, -9px);
+  }
+}
+
+@keyframes shape-path-circle {
+  25% {
+    stroke-dashoffset: 125;
+  }
+  50% {
+    stroke-dashoffset: 175;
+  }
+  75% {
+    stroke-dashoffset: 225;
+  }
+  100% {
+    stroke-dashoffset: 275;
+  }
+}
+
 /* ---------- 续写/改写提交卡 ---------- */
 /* 淡粉气泡：写法与用户气泡（.astryx-chat-message-bubble[data-sender='user']）
    完全一致——tint 单条 color-mix 混进 --color-neutral（半透明淡墨底，
@@ -1234,6 +1409,21 @@ body {
 .gen-card--rewrite {
   --_gen-hue-5: var(--semi-violet-5);
   --_gen-hue-6: var(--semi-violet-6);
+}
+
+/* 流式生成中的卡片：徽标呼吸闪烁，提示正文还在增长、按钮未出现是常态。 */
+.gen-card--streaming .gen-card-badge {
+  animation: gen-card-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes gen-card-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
 }
 
 /* 已否决卡：灰显去色，保留在对话里作为「作者不采纳」的可见记录。 */

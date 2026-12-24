@@ -1141,13 +1141,28 @@ const mockApi: typeof tauriApi = {
       }
       if (isWrite) {
         await sleep(120);
+        const cardKind = request.action === 'polish' ? 'rewrite' : 'continue';
+        const label = request.action === 'polish' ? '改写卡' : '续写卡';
+        const cardText = mockReply(request);
+        // 模拟真实链路的卡片流式：card_delta 分段累计，末尾终卡定型。
+        const stepSize = Math.max(4, Math.ceil(cardText.length / 3));
+        for (let end = stepSize; end < cardText.length; end += stepSize) {
+          await sleep(150);
+          onStep({
+            generationId,
+            kind: 'card_delta',
+            label,
+            card: { kind: cardKind, text: cardText.slice(0, end) },
+          });
+        }
+        await sleep(150);
         onStep({
           generationId,
           kind: 'card',
-          label: request.action === 'polish' ? '改写卡' : '续写卡',
+          label,
           card: {
-            kind: request.action === 'polish' ? 'rewrite' : 'continue',
-            text: mockReply(request),
+            kind: cardKind,
+            text: cardText,
             anchor: request.action === 'polish' ? request.selection?.trim() || null : null,
           },
         });

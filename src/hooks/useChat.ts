@@ -140,6 +140,7 @@ function loadStoredMessages(key: string | null): ChatMessage[] {
     if (!Array.isArray(parsed)) return [];
     // 旧版 steps 是 string[]：归一成结构化 ChatStep；旧坏数据里字面 \n
     // （模型不守协议时漏出的转义序列）清洗成真实换行，Markdown 才能分段。
+    // 流式中断留下的 streaming 卡：清掉标记恢复按钮（部分正文可确认/丢弃）。
     return (parsed as ChatMessage[]).map((message) => ({
       ...message,
       content: message.content?.replace(/\\n/g, '\n'),
@@ -148,6 +149,9 @@ function loadStoredMessages(key: string | null): ChatMessage[] {
             typeof step === 'string' ? { kind: 'tool' as const, label: step } : step,
           )
         : undefined,
+      cards: message.cards?.map((card) =>
+        card.streaming ? { ...card, streaming: false } : card,
+      ),
     }));
   } catch {
     return [];
@@ -185,8 +189,33 @@ export function autoExtractEnabled(): boolean {
 
 /** 把一步过程事件应用到消息上（纯函数，供批量刷新循环使用）。 */
 function applyStep(message: ChatMessage, step: AgentStep): ChatMessage {
+  // 卡片正文流式预览：text 是截至目前累计的部分正文，原地替换最后一张
+  // streaming 卡；尚未出现流式卡（或已定型）时新开一张。
+  if (step.kind === 'card_delta' && step.card) {
+    const cards = message.cards ?? [];
+    const last = cards[cards.length - 1];
+    if (last?.streaming && last.kind === step.card.kind) {
+      return {
+        ...message,
+        cards: [...cards.slice(0, -1), { ...last, text: step.card.text }],
+      };
+    }
+    return {
+      ...message,
+      cards: [...cards, { ...step.card, status: 'pending' as const, streaming: true }],
+    };
+  }
   // 续写/改写提交卡：工具调用直接变成卡片，作者点确认才进正文。
+  // 同类流式卡还在的话原地定型，避免「半截卡 + 全卡」重复展示。
   if (step.kind === 'card' && step.card) {
+    const cards = message.cards ?? [];
+    const last = cards[cards.length - 1];
+    if (last?.streaming && last.kind === step.card.kind) {
+      return {
+        ...message,
+        cards: [...cards.slice(0, -1), { ...step.card, status: 'pending' as const }],
+      };
+    }
     return {
       ...message,
       cards: [...(message.cards ?? []), { ...step.card, status: 'pending' as const }],
@@ -253,6 +282,8 @@ export function useChat({
   selection,
   onInsert,
   replaceText,
+  replaceLines,
+  replaceContent,
 }: {
   book: Book | null;
   chapter: Chapter | null;
@@ -260,6 +291,8 @@ export function useChat({
   selection: string;
   onInsert: (text: string) => void;
   replaceText: (anchor: string, text: string) => void;
+  replaceLines: (startLine: number, endLine: number, text: string) => void;
+  replaceContent: (text: string) => void;
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>(() =>
     loadStoredMessages(chatStorageKey(book?.id ?? null, chapter?.id ?? null)),
@@ -520,7 +553,11 @@ export function useChat({
               steps: message.steps?.map((item) =>
                 item.kind === 'thinking' ? { ...item, running: false } : item,
               ),
-              cards: message.cards,
+              // 流结束：流式卡片全部定型（终卡事件已就位；异常中断时保留
+              // 部分正文但恢复按钮，作者可确认或丢弃）。
+              cards: message.cards?.map((card) =>
+                card.streaming ? { ...card, streaming: false } : card,
+              ),
               streaming: false,
               cancelled: result.cancelled,
               exhausted: result.exhausted || message.exhausted,
@@ -558,6 +595,9 @@ export function useChat({
               ? {
                   ...message,
                   streaming: false,
+                  cards: message.cards?.map((card) =>
+                    card.streaming ? { ...card, streaming: false } : card,
+                  ),
                   errorCode: info.code,
                   errorTitle: info.title,
                   errorText: info.message,
@@ -589,7 +629,8 @@ export function useChat({
     setMessages([]);
   }, [book, chapter, isStreaming, messagesKey]);
 
-  /** 确认提交卡：续写追加到正文末尾；改写按锚点替换，找不到锚点退化追加。 */
+  /** 确认提交卡：续写追加到正文末尾；改写按卡的定位方式分流——整章覆盖、
+      行号区间替换、锚点替换，锚点找不到退化追加。 */
   const confirmCard = useCallback(
     (messageId: string, cardIndex: number) => {
       const target = messagesRef.current.find(
@@ -597,11 +638,17 @@ export function useChat({
       );
       const card = target?.cards?.[cardIndex];
       if (!card || card.status !== 'pending' || !card.text.trim()) return;
-      const anchor = card.kind === 'rewrite' ? card.anchor?.trim() || selection.trim() : '';
-      if (anchor) {
-        replaceText(anchor, card.text);
+      if (card.kind === 'rewrite' && card.wholeChapter) {
+        replaceContent(card.text);
+      } else if (card.kind === 'rewrite' && (card.startLine ?? 0) >= 1) {
+        replaceLines(card.startLine!, card.endLine ?? card.startLine!, card.text);
       } else {
-        onInsert(card.text);
+        const anchor = card.kind === 'rewrite' ? card.anchor?.trim() || selection.trim() : '';
+        if (anchor) {
+          replaceText(anchor, card.text);
+        } else {
+          onInsert(card.text);
+        }
       }
       setMessages((prev) =>
         prev.map((message) =>
@@ -616,7 +663,7 @@ export function useChat({
         ),
       );
     },
-    [onInsert, replaceText, selection],
+    [onInsert, replaceText, replaceLines, replaceContent, selection],
   );
 
   /** 丢弃提交卡：卡片保留在消息里标记为已否决（灰显），

@@ -77,6 +77,7 @@ fn probe_genai_stream_delivers_incremental_deltas() {
                 true
             },
             &mut |_| {},
+            &mut |_, _, _| {},
         )
         .expect("chat_stream 完成");
     let elapsed = started.elapsed();

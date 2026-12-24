@@ -43,8 +43,8 @@ const OMNI_SYSTEM: &str = "你是中文小说写作助手，具备本应用的�
 const WRITE_SYSTEM: &str = "你是中文小说写作助手，专注正文产出。只提交可直接使用的正文，\
 不要寒暄、不要复述任务、不要解释思路；保持既定人称、语气与节奏，不擅自引入新设定。\
 作者要接在正文末尾的新内容时调用 continue_writing；\
-要修改已有文字——改写、重写、年轻化、换风格、调整某段——一律调用 rewrite_text 并用 anchor 给出被替换的原文片段，\
-绝不用 continue_writing 交改写结果。\
+要修改已有文字——改写、重写、年轻化、换风格、调整某段、整章重写——一律调用 rewrite_text，绝不用 continue_writing 交改写结果；\
+定位方式三选一：anchor 给被替换的原文片段，或 start_line/end_line 按行定位（口径与 grep_text 一致），整章替换用 whole_chapter=true。\
 一轮只提交一张卡：续写卡或改写卡提交成功即本轮完成，立即结束回答，\
 不要再调用任何工具，也不要重复提交或在回答里复述正文。\
 动笔前可用 search_codex / get_entity / graph_snapshot 查询设定集核实事实，\
@@ -804,6 +804,12 @@ impl AppContext {
         // 工具事件标志轮次边界，新一轮重新累计。
         const THINKING_STEP_CHARS: usize = 4_000;
         let mut thinking_buf = String::new();
+        // 卡片正文流式节流：入参增量很密，逐条外发会让前端高频重渲染
+        // 大文本——每 24 字或 150ms 才发一次（终卡以轮末 ToolCall 为准，无损）。
+        const CARD_DELTA_CHARS: usize = 24;
+        const CARD_DELTA_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+        let mut card_last_len = 0usize;
+        let mut card_last_emit = std::time::Instant::now();
         let outcome = service.run_stream(
             task,
             Some(token),
@@ -822,10 +828,42 @@ impl AppContext {
                     });
                 }
                 AgentStreamEvent::Content(delta) => on_delta(delta),
+                AgentStreamEvent::ToolCallDelta { name, args } => {
+                    // 只对卡片工具做正文流式预览；检索类工具的入参增量忽略。
+                    if let Some(card_kind) = card_tool_kind(name) {
+                        thinking_buf.clear();
+                        if let Some(text) = extract_partial_string(args, "text") {
+                            let now = std::time::Instant::now();
+                            let len = text.chars().count();
+                            if len >= card_last_len + CARD_DELTA_CHARS
+                                || now.duration_since(card_last_emit) >= CARD_DELTA_INTERVAL
+                            {
+                                card_last_len = len;
+                                card_last_emit = now;
+                                on_step(AgentStep {
+                                    generation_id: generation_id.clone(),
+                                    kind: "card_delta".to_string(),
+                                    label: if card_kind == "rewrite" { "改写卡" } else { "续写卡" }
+                                        .to_string(),
+                                    detail: None,
+                                    failed: false,
+                                    card: Some(GenerationCard {
+                                        kind: card_kind.to_string(),
+                                        text,
+                                        anchor: None,
+                                        start_line: None,
+                                        end_line: None,
+                                        whole_chapter: false,
+                                    }),
+                                });
+                            }
+                        }
+                    }
+                }
                 AgentStreamEvent::ToolCall { name, input } => {
                     thinking_buf.clear();
                     if let Some(card_kind) = card_tool_kind(&name) {
-                        let (text, anchor) = parse_card_input(&name, input);
+                        let card_input = parse_card_input(&name, input);
                         on_step(AgentStep {
                             generation_id: generation_id.clone(),
                             kind: "card".to_string(),
@@ -834,8 +872,11 @@ impl AppContext {
                             failed: false,
                             card: Some(GenerationCard {
                                 kind: card_kind.to_string(),
-                                text,
-                                anchor,
+                                text: card_input.text,
+                                anchor: card_input.anchor,
+                                start_line: card_input.start_line,
+                                end_line: card_input.end_line,
+                                whole_chapter: card_input.whole_chapter,
                             }),
                         });
                     } else {
@@ -976,7 +1017,10 @@ impl AgentTool for CardTool {
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "anchor": {"type": "string", "description": "正文中被替换的原文片段"},
+                    "anchor": {"type": "string", "description": "正文中被替换的原文片段（文本定位）"},
+                    "start_line": {"type": "integer", "description": "被替换范围的起始行号（含，从 1 计，口径与 grep_text 一致）；与 anchor 二选一"},
+                    "end_line": {"type": "integer", "description": "被替换范围的结束行号（含），缺省同 start_line"},
+                    "whole_chapter": {"type": "boolean", "description": "整章替换时为 true，text 给整章新正文；与 anchor / start_line 互斥"},
                     "text": {"type": "string", "description": "改写后的完整正文"}
                 },
                 "required": ["text"]
@@ -1048,8 +1092,9 @@ fn assemble_tools(
                 }),
                 Box::new(CardTool {
                     name: "rewrite_text",
-                    description: "改写正文：作者想修改、替换或重写已有文字（年轻化、换风格、调整某段等）时调用；\
-用 anchor 定位被替换的原文片段，text 给改写后的完整正文。\
+                    description: "改写正文：作者想修改、替换或重写已有文字（年轻化、换风格、调整某段、整章重写等）时调用；\
+定位方式三选一：anchor 给被替换的原文片段，或 start_line/end_line 按行定位（口径与 grep_text 一致），\
+整章替换用 whole_chapter=true 且 text 给整章新正文。\
 一轮只调用一次，提交即本轮完成。",
                 }),
             ];
@@ -1073,8 +1118,9 @@ fn assemble_tools(
                 }),
                 Box::new(CardTool {
                     name: "rewrite_text",
-                    description: "改写正文：作者想修改、替换或重写已有文字（年轻化、换风格、调整某段等）时调用；\
-用 anchor 定位被替换的原文片段，text 给改写后的完整正文。\
+                    description: "改写正文：作者想修改、替换或重写已有文字（年轻化、换风格、调整某段、整章重写等）时调用；\
+定位方式三选一：anchor 给被替换的原文片段，或 start_line/end_line 按行定位（口径与 grep_text 一致），\
+整章替换用 whole_chapter=true 且 text 给整章新正文。\
 一轮只调用一次，提交即本轮完成。",
                 }),
             ];
@@ -1328,16 +1374,85 @@ impl AgentTool for ReadChapterTool {
     }
 }
 
-fn parse_card_input(tool: &str, input: &str) -> (String, Option<String>) {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(input.trim()) {
-        if let Some(text) = value["text"].as_str() {
-            let anchor = (tool == "rewrite_text")
-                .then(|| value["anchor"].as_str().map(str::to_string))
-                .flatten();
-            return (text.to_string(), anchor);
+/// 提交卡工具入参：text 必带；定位参数仅 rewrite_text 语义有效
+/// （anchor 文本匹配 / start_line+end_line 行号定位 / whole_chapter 整章替换）。
+struct CardInput {
+    text: String,
+    anchor: Option<String>,
+    start_line: Option<u64>,
+    end_line: Option<u64>,
+    whole_chapter: bool,
+}
+
+fn parse_card_input(tool: &str, input: &str) -> CardInput {
+    let fallback = || CardInput {
+        text: input.trim().to_string(),
+        anchor: None,
+        start_line: None,
+        end_line: None,
+        whole_chapter: false,
+    };
+    serde_json::from_str::<serde_json::Value>(input.trim())
+        .ok()
+        .and_then(|value| {
+            value["text"].as_str().map(|text| {
+                let rewrite = tool == "rewrite_text";
+                CardInput {
+                    text: text.to_string(),
+                    anchor: rewrite
+                        .then(|| value["anchor"].as_str().map(str::to_string))
+                        .flatten(),
+                    start_line: rewrite.then(|| value["start_line"].as_u64()).flatten(),
+                    end_line: rewrite.then(|| value["end_line"].as_u64()).flatten(),
+                    whole_chapter: rewrite && value["whole_chapter"].as_bool().unwrap_or(false),
+                }
+            })
+        })
+        .unwrap_or_else(fallback)
+}
+
+/// 从流式到达的半截工具入参 JSON 里增量抽取字符串字段的已解码内容。
+/// 只用于卡片正文的流式预览：首个 `"key"` 匹配处起读（正文值在入参 JSON 里
+/// 通常靠前，内容中再出现同名字面量的概率可忽略），完整入参仍以轮末
+/// ToolCall 的 JSON 为准。
+fn extract_partial_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let key_pos = json.find(&needle)?;
+    let rest = &json[key_pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                // \uXXXX：不足 4 位十六进制（截断）时丢弃残段，等下一段补全。
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() == 4 {
+                        if let Some(c) = u32::from_str_radix(&hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                        {
+                            out.push(c);
+                        }
+                    }
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
         }
     }
-    (input.trim().to_string(), None)
+    // 没有闭合引号：字符串还在生成中，返回已解码部分。
+    Some(out)
 }
 
 /// 把工具调用转成前端状态行标签：动词 + 入参里的关键名字。
@@ -1416,6 +1531,42 @@ fn to_chapter_dto(record: chapter::ChapterRecord) -> ChapterDto {
 /// 与原型一致的口径：去掉所有空白字符后的字符数。
 fn count_words(text: &str) -> i64 {
     text.chars().filter(|c| !c.is_whitespace()).count() as i64
+}
+
+#[cfg(test)]
+mod partial_string_tests {
+    use super::extract_partial_string;
+
+    #[test]
+    fn extracts_closed_and_partial_strings() {
+        // 完整 JSON：闭合引号截断。
+        assert_eq!(
+            extract_partial_string(r#"{"text":"雨夜","anchor":"雨"}"#, "text"),
+            Some("雨夜".to_string())
+        );
+        // 半截 JSON：返回已解码部分。
+        assert_eq!(
+            extract_partial_string(r#"{"text":"雨夜里的灯"#, "text"),
+            Some("雨夜里的灯".to_string())
+        );
+        // 转义与未闭合转义：解码已完整部分，残段丢弃。
+        assert_eq!(
+            extract_partial_string(r#"{"text":"他说\"好\"\n然后"#, "text"),
+            Some("他说\"好\"\n然后".to_string())
+        );
+        assert_eq!(
+            extract_partial_string(r#"{"text":"雨夜\u4e2d在灯下"#, "text"),
+            Some("雨夜中在灯下".to_string())
+        );
+        // \u 残段在结尾：丢弃，等下一段累计补全。
+        assert_eq!(
+            extract_partial_string(r#"{"text":"雨夜\u4e"#, "text"),
+            Some("雨夜".to_string())
+        );
+        // 键不存在或值非字符串：None。
+        assert_eq!(extract_partial_string(r#"{"anchor":"雨"}"#, "text"), None);
+        assert_eq!(extract_partial_string(r#"{"text":123"#, "text"), None);
+    }
 }
 
 #[cfg(test)]

@@ -204,6 +204,7 @@ impl ModelGateway for GenaiGateway {
         request: ChatRequest,
         on_delta: &mut dyn FnMut(&str) -> bool,
         on_reasoning: &mut dyn FnMut(&str),
+        on_tool_args: &mut dyn FnMut(&str, &str, &str),
     ) -> AppResult<ChatResponse> {
         let target = self.resolve_target(&request.model)?;
         let genai_request = Self::build_request(&request);
@@ -309,8 +310,18 @@ impl ModelGateway for GenaiGateway {
                         // 推理模型的思考增量走独立回调，不进正文。
                         on_reasoning(&chunk.content);
                     }
-                    ChatStreamEvent::ToolCallChunk(_) => {
+                    ChatStreamEvent::ToolCallChunk(chunk) => {
                         tool_count += 1;
+                        // capture_tool_calls 开启时 chunk.fn_arguments 是截至目前的
+                        // 累计入参 JSON 字符串（供应商支持入参流式才逐段触发）。
+                        // name 在首个含名增量前可能为空串，原样上交由上层聚合。
+                        if let Some(args) = chunk.tool_call.fn_arguments.as_str() {
+                            on_tool_args(
+                                &chunk.tool_call.call_id,
+                                &chunk.tool_call.fn_name,
+                                args,
+                            );
+                        }
                     }
                     // Start / ThoughtSignatureChunk / Heartbeat：忽略
                     _ => {}

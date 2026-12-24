@@ -58,6 +58,10 @@ type EditorState = {
   clearQuote: () => void;
   insertText: (text: string) => void;
   replaceText: (anchor: string, text: string) => void;
+  /** 替换第 startLine～endLine 行（含，从 1 计）；越界部分钳回正文行数。 */
+  replaceLines: (startLine: number, endLine: number, text: string) => void;
+  /** 整章替换：以新正文覆盖当前草稿。 */
+  replaceContent: (text: string) => void;
   flush: () => Promise<void>;
   applyMeta: (input: ChapterUpdate) => Promise<void>;
 };
@@ -197,6 +201,26 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       get().update(
         current.slice(0, start) + replacement + current.slice(start + target.length),
       );
+    },
+
+    /** 用改写结果替换行区间：行号口径与引用块/grep 一致（按 \n 拆行、从 1 计）。
+        行号是生成时刻的快照，作者若已编辑过正文，越界部分钳回现有行数。 */
+    replaceLines: (startLine, endLine, text) => {
+      const replacement = text.trim();
+      if (!replacement) return;
+      const lines = get().content.split('\n');
+      const start = Math.max(0, Math.min(startLine, lines.length) - 1);
+      const end = Math.max(start, Math.min(endLine, lines.length) - 1);
+      get().update(
+        [...lines.slice(0, start), replacement, ...lines.slice(end + 1)].join('\n'),
+      );
+    },
+
+    /** 整章替换：直接以新正文覆盖草稿。 */
+    replaceContent: (text) => {
+      const next = text.trim();
+      if (!next) return;
+      get().update(next);
     },
 
     flush,
