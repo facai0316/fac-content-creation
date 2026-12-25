@@ -1,8 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Stack } from '@astryxdesign/core/Layout';
-import { Button } from '@astryxdesign/core/Button';
 import { Icon } from '@astryxdesign/core/Icon';
-import { Bot } from 'lucide-react';
 import {
   ArrowsPointingInIcon,
   ChevronDownIcon,
@@ -75,8 +73,6 @@ export function Topbar() {
   const book = useWorkspaceStore(selectSelectedBook);
   const isBookDropOpen = useUiStore((state) => state.isBookDropOpen);
   const toggleBookDrop = useUiStore((state) => state.toggleBookDrop);
-  const isChatOpen = useUiStore((state) => state.isChatOpen);
-  const toggleChat = useUiStore((state) => state.toggleChat);
 
   return (
     <header className="topbar" data-tauri-drag-region>
@@ -96,18 +92,6 @@ export function Topbar() {
           <span className="topbar-book-title">{book ? book.title : '选书'}</span>
           <Icon icon={ChevronDownIcon} size="xsm" color="inherit" />
         </button>
-        <HeaderDivider />
-        <Button
-          className={`topbar-chat${isChatOpen ? ' is-active' : ''}`}
-          label="对话"
-          isIconOnly
-          size="sm"
-          variant="ghost"
-          tooltip="对话"
-          aria-expanded={isChatOpen}
-          icon={<Icon icon={Bot} size="xsm" color="inherit" />}
-          onClick={toggleChat}
-        />
       </Stack>
     </header>
   );

@@ -11,8 +11,8 @@ import { useUiStore } from '../stores/uiStore';
 import { ChatPanel } from '../components/ChatPanel';
 
 /**
- * 左侧对话栏：bot 按钮开合（与 wb-side 同款滑合动画），
- * 右缘拖拽把手可调宽度；宽度偏好持久化。
+ * 右侧对话栏：bot 按钮开合（与 wb-side 同款滑合动画），
+ * 左缘拖拽把手可调宽度；宽度偏好持久化。
  */
 export function ChatPane() {
   const isOpen = useUiStore((state) => state.isChatOpen);
@@ -30,6 +30,17 @@ export function ChatPane() {
 
   return (
     <>
+      {isOpen ? (
+        <ResizeHandle
+          direction="horizontal"
+          isReversed
+          hasDivider
+          resizable={chat}
+          label="调整对话栏宽度"
+          pillPlacement="center"
+          className="chat-side-handle"
+        />
+      ) : null}
       <Stack
         className={`chat-side${isOpen ? '' : ' is-collapsed'}`}
         direction="vertical"
@@ -53,16 +64,6 @@ export function ChatPane() {
           </Stack>
         )}
       </Stack>
-      {isOpen ? (
-        <ResizeHandle
-          direction="horizontal"
-          hasDivider
-          resizable={chat}
-          label="调整对话栏宽度"
-          pillPlacement="center"
-          className="chat-side-handle"
-        />
-      ) : null}
     </>
   );
 }

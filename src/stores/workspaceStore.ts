@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { api, errorMessage } from '../api/client';
 import type { Book, BookInput, Chapter, ChapterUpdate } from '../api/types';
+import { useCodexStore } from './codexStore';
+import { useProposalStore } from './proposalStore';
 
 const SELECTED_KEY = 'writers-studio.selectedBook';
 const chapterKey = (bookId: string) => `writers-studio.chapter.${bookId}`;
@@ -140,12 +142,30 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => {
     },
 
     updateChapter: async (id, input) => {
+      const previous = get().chapters.find((chapter) => chapter.id === id);
       const updated = await api.updateChapter(id, input);
       set((state) => ({
         chapters: state.chapters.map((chapter) =>
           chapter.id === updated.id ? updated : chapter,
         ),
       }));
+      // 章节状态改为 final：保存成功后触发定稿抽取（新增类自动入账，例外三类进待确认）。
+      if (
+        input.status === 'final' &&
+        previous &&
+        previous.status !== 'final' &&
+        updated.content.trim()
+      ) {
+        void api
+          .extractCodex(updated.bookId, updated.id)
+          .then(() => {
+            void useProposalStore.getState().loadBook(updated.bookId);
+            void useCodexStore.getState().loadBook(updated.bookId);
+          })
+          .catch(() => {
+            // 抽取失败不阻塞定稿；作者可从右栏手动重试。
+          });
+      }
       return updated;
     },
 

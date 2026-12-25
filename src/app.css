@@ -244,21 +244,20 @@ body {
   white-space: nowrap;
 }
 
-/* 图标按钮选中态（工作台折叠按钮 / 顶栏 bot 按钮）：跟随 butter 选中态口径，
+/* 工作台折叠按钮选中态：跟随 butter 选中态口径，
    只加 overlay 底色，不改图标颜色（保持 accent：浅色品牌蓝 / 深色奶油黄）。 */
-.wb-toggle.is-active,
-.topbar-chat.is-active {
+.wb-toggle.is-active {
   background: var(--color-overlay-pressed);
 }
 
-/* 内容行：左侧对话栏 + 页面。 */
+/* 内容行：页面 + 右侧对话栏。 */
 .content-row {
   flex: 1;
   min-width: 0;
   min-height: 0;
 }
 
-/* 左侧对话栏：无卡片底，对话记录直接铺在底板上；宽度由拖拽把手驱动
+/* 右侧对话栏：无卡片底，对话记录直接铺在底板上；宽度由拖拽把手驱动
    （内联 flex-basis），拖拽中关闭过渡避免动画跟不上光标。与内容的间距用
    margin，收起时 margin 归零，边不留残缝。transform 提供固定定位包含块，
    让 ChatLayout 的 fixed dock 悬浮在栏底，composer 阴影可溢出栏边铺到
@@ -267,7 +266,7 @@ body {
   flex: 0 0 auto;
   min-width: 0;
   transform: translateZ(0);
-  margin-right: var(--spacing-2);
+  margin-left: var(--spacing-2);
   opacity: 1;
   visibility: visible;
   transition: flex-basis var(--duration-medium) var(--ease-standard),
@@ -277,14 +276,15 @@ body {
     visibility 0s linear;
 }
 
-.chat-side:has(+ [data-resizing]) {
+/* 把手在本栏之前（左侧缘），拖拽中按把手状态关掉本栏过渡。 */
+.chat-side-handle[data-resizing] + .chat-side {
   transition: none;
 }
 
 .chat-side.is-collapsed {
   /* 收起动画期间恢复裁剪，避免内容在宽度收缩时溢出到内容区上。 */
   overflow: hidden;
-  margin-right: 0;
+  margin-left: 0;
   opacity: 0;
   pointer-events: none;
   /* visibility:hidden 把侧栏移出 Tab 焦点序列；延迟等淡出播完。 */
@@ -295,9 +295,9 @@ body {
     visibility 0s var(--duration-fast);
 }
 
-/* 对话栏拖拽把手：与右侧内容拉开间距；divider 与 pill 用奶油色线 token。 */
+/* 对话栏拖拽把手：与左侧内容拉开间距；divider 与 pill 用奶油色线 token。 */
 .chat-side-handle {
-  margin-right: var(--spacing-2);
+  margin-left: var(--spacing-2);
   background: var(--color-line);
 }
 
@@ -996,6 +996,43 @@ body {
 /* 卡片底栏：删除按钮钉在右下角（grid 等高时对齐）。 */
 .codex-card-foot {
   margin-top: auto;
+}
+
+/* 紧凑账目行（收件箱 / 事实 / 状态 / 关系 / 卷计划 / 时间线）：
+   复用 .codex-card 的色卡底，行距收紧、字数多时正文可三行截断。 */
+.ledger-row {
+  width: 100%;
+}
+
+/* 行内原句：小一号灰字，最多两行截断。 */
+.ledger-evidence {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+/* 剧情线三列：矛盾 / 伏笔 / 看点，窄窗口退化为单列纵向排。 */
+.thread-columns {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: start;
+}
+
+.thread-col {
+  min-width: 0;
+}
+
+@media (max-width: 980px) {
+  .thread-columns {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 五页签内容区：页签切换后不再有左列，补齐与卡片两缘对齐的留白。 */
+.codex-detail--flat {
+  padding-left: var(--spacing-4);
 }
 
 /* ---------- 设定集图谱 / 时间轴 ---------- */

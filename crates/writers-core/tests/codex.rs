@@ -39,6 +39,12 @@ fn fixture() -> (AppContext, String, String, String) {
                 summary: Some("追查青铜钥匙的主角".to_string()),
                 status: None,
                 is_pinned: true,
+                bio: None,
+                image_ref: None,
+                prototype: None,
+                faction_id: None,
+                locked_fields: None,
+                last_chapter: None,
             },
         )
         .expect("建沈砚");
@@ -53,6 +59,12 @@ fn fixture() -> (AppContext, String, String, String) {
                 summary: Some("雪夜来访的旧友".to_string()),
                 status: None,
                 is_pinned: false,
+                bio: None,
+                image_ref: None,
+                prototype: None,
+                faction_id: None,
+                locked_fields: None,
+                last_chapter: None,
             },
         )
         .expect("建陈默");
@@ -66,6 +78,11 @@ fn fixture() -> (AppContext, String, String, String) {
             kind: "belonging".to_string(),
             note: None,
             from_chapter: Some(1),
+            from_chapter_id: None,
+            to_chapter_id: None,
+            is_secret: false,
+        locked: None,
+            evidence: None,
         },
     )
     .expect("建关系");
@@ -109,6 +126,12 @@ fn entity_crud_round_trips_aliases() {
                 summary: Some("改过的简介".to_string()),
                 status: Some("dead".to_string()),
                 is_pinned: true,
+                bio: None,
+                image_ref: None,
+                prototype: None,
+                faction_id: None,
+                locked_fields: None,
+                last_chapter: None,
             },
         )
         .expect("更新实体");
@@ -146,80 +169,6 @@ fn relation_validity_window_filters_by_chapter() {
 }
 
 #[test]
-fn injection_block_has_pinned_recall_relations_and_events() {
-    let (ctx, book_id, shen_id, chen_id) = fixture();
-
-    // 全书级常驻规则 + 陈默的实体级常驻条目。
-    ctx.save_codex_entry(
-        &book_id,
-        CodexEntryInput {
-            id: None,
-            entity_id: None,
-            kind: "style".to_string(),
-            title: "叙事规则".to_string(),
-            content: Some("全文第三人称限制视角，禁止全知。".to_string()),
-            is_pinned: true,
-            from_chapter: None,
-            to_chapter: None,
-        },
-    )
-    .expect("建规则");
-    ctx.save_codex_entry(
-        &book_id,
-        CodexEntryInput {
-            id: None,
-            entity_id: Some(chen_id.clone()),
-            kind: "profile".to_string(),
-            title: "外貌".to_string(),
-            content: Some("左眉有一道旧疤。".to_string()),
-            is_pinned: true,
-            from_chapter: None,
-            to_chapter: None,
-        },
-    )
-    .expect("建条目");
-    ctx.save_codex_event(
-        &book_id,
-        CodexEventInput {
-            id: None,
-            entity_id: chen_id.clone(),
-            kind: "join".to_string(),
-            title: "进城".to_string(),
-            detail: None,
-            chapter_index: Some(2),
-            story_time: None,
-            importance: None,
-        },
-    )
-    .expect("建事件");
-
-    // tail 提到别名「老陈」→ 召回陈默整包；沈砚是常驻实体也应出现。
-    let (bundles, block) = ctx
-        .build_codex_block(&book_id, 12, "门外传来脚步声，老陈推门进来。")
-        .expect("装配注入块");
-    assert_eq!(bundles.len(), 2, "常驻沈砚 + 召回陈默");
-
-    assert!(block.contains("【全书】叙事规则"), "全书级常驻条目应在最前");
-    assert!(block.contains("沈砚（角色）"), "常驻实体应注入");
-    assert!(block.contains("陈默（角色），别名：老陈"), "召回实体应带别名");
-    assert!(block.contains("关系：沈砚=师徒"), "有效关系应注入");
-    assert!(block.contains("近事：第2章 进城"), "近事应注入");
-    assert!(block.chars().count() <= 1600, "注入块不应超出预算");
-    let _ = shen_id;
-}
-
-#[test]
-fn injection_block_skips_unrelated_entities() {
-    let (ctx, book_id, _, _) = fixture();
-    let (_, block) = ctx
-        .build_codex_block(&book_id, 12, "一段与设定人物无关的风景描写。")
-        .expect("装配注入块");
-    // 沈砚是常驻实体，仍会出现；陈默未被点名则不出现。
-    assert!(block.contains("沈砚"));
-    assert!(!block.contains("陈默（角色）"));
-}
-
-#[test]
 fn materialize_entity_relation_change_event_and_entry() {
     let (ctx, book_id, _, chen_id) = fixture();
     let now = "2026-01-01T00:00:00Z";
@@ -234,6 +183,8 @@ fn materialize_entity_relation_change_event_and_entry() {
         name: "听风楼".to_string(),
         aliases: vec![],
         summary: "江南情报组织".to_string(),
+        bio: String::new(),
+        chapter: 0,
     })
     .expect("物化实体");
     let tower = ctx
@@ -252,6 +203,8 @@ fn materialize_entity_relation_change_event_and_entry() {
         kind: "hostile".to_string(),
         note: String::new(),
         from_chapter: 12,
+        is_secret: false,
+        evidence: String::new(),
     })
     .expect("物化关系变更");
     let relations = ctx.codex_relations(&book_id).expect("关系列表");
@@ -300,6 +253,8 @@ fn decide_proposal_confirms_and_discards() {
         name: "青铜钥匙".to_string(),
         aliases: vec![],
         summary: "贯穿全书的信物".to_string(),
+        bio: String::new(),
+        chapter: 0,
     })
     .expect("序列化");
     ctx.store()
@@ -314,6 +269,7 @@ fn decide_proposal_confirms_and_discards() {
                     duplicate_of: None,
                     status: "pending".to_string(),
                     source: "extract".to_string(),
+                    dedup_key: None,
                     created_at: "now".to_string(),
                     updated_at: "now".to_string(),
                 },
@@ -354,7 +310,7 @@ fn proposal_ingestion_validates_and_normalizes() {
     use writers_core::agent::AgentTool;
 
     let (ctx, book_id, _, _) = fixture();
-    let tool = codex_agent_tools(ctx.store())
+    let tool = codex_agent_tools(ctx.store(), 1)
         .into_iter()
         .find(|tool| tool.name() == "propose_codex")
         .expect("propose_codex 工具");
@@ -410,7 +366,7 @@ fn proposal_ingestion_dedupes_pending_duplicates() {
     use writers_core::agent::AgentTool;
 
     let (ctx, book_id, _, _) = fixture();
-    let tool = codex_agent_tools(ctx.store())
+    let tool = codex_agent_tools(ctx.store(), 1)
         .into_iter()
         .find(|tool| tool.name() == "propose_codex")
         .expect("propose_codex 工具");
@@ -502,12 +458,6 @@ fn entry_validity_window_filters_by_chapter() {
     assert_eq!(valid(1), 1, "生效章（含）应有效");
     assert_eq!(valid(11), 1, "过期章（含）仍应有效");
     assert_eq!(valid(12), 0, "过期后不应有效");
-
-    // 注入块在第 12 章不再包含该条目。
-    let (_, block) = ctx
-        .build_codex_block(&book_id, 12, "老陈推门进来。")
-        .expect("装配注入块");
-    assert!(!block.contains("在校大学生"), "过期条目不应注入");
 }
 
 #[test]
@@ -616,7 +566,7 @@ fn entry_close_proposal_expires_existing_entry() {
 #[test]
 fn propose_tool_accepts_entry_interval_and_close() {
     let (ctx, book_id, _, _) = fixture();
-    let tool = codex_agent_tools(ctx.store())
+    let tool = codex_agent_tools(ctx.store(), 1)
         .into_iter()
         .find(|tool| tool.name() == "propose_codex")
         .expect("propose_codex 工具");
@@ -826,12 +776,12 @@ fn edit_delete_tools_submit_and_dedupe() {
         },
     )
     .expect("建条目");
-    let tools = codex_agent_tools(ctx.store());
+    let tools = codex_agent_tools(ctx.store(), 1);
     let edit = tools
         .into_iter()
         .find(|tool| tool.name() == "edit_codex")
         .expect("edit_codex 工具");
-    let delete = codex_agent_tools(ctx.store())
+    let delete = codex_agent_tools(ctx.store(), 1)
         .into_iter()
         .find(|tool| tool.name() == "delete_codex")
         .expect("delete_codex 工具");
@@ -904,28 +854,15 @@ fn extract_output_parser_is_lenient() {
 }
 
 #[test]
-fn agent_tools_search_get_propose_and_snapshot() {
+fn agent_tools_propose_submits_and_dedupes() {
     let (ctx, book_id, _, _) = fixture();
-    let tools = codex_agent_tools(ctx.store());
+    let tools = codex_agent_tools(ctx.store(), 1);
     let tool = |name: &str| {
         tools
             .iter()
             .find(|candidate| candidate.name() == name)
             .expect("工具应已注册")
     };
-
-    // search_codex：命中别名。
-    let result = tool("search_codex")
-        .call(&format!(r#"{{"book_id":"{book_id}","query":"老陈"}}"#))
-        .expect("搜索");
-    assert!(result.contains("陈默"));
-
-    // get_entity：按别名取整包。
-    let result = tool("get_entity")
-        .call(&format!(r#"{{"book_id":"{book_id}","name":"老陈"}}"#))
-        .expect("取实体");
-    assert!(result.contains("\"name\":\"陈默\""));
-    assert!(result.contains("师徒"));
 
     // propose_codex：入队 + 别名去重（陈默已存在，duplicate_of 指向它）。
     let result = tool("propose_codex")
@@ -947,11 +884,31 @@ fn agent_tools_search_get_propose_and_snapshot() {
         Some(chen.id.as_str()),
         "重名提案应标记 duplicate_of"
     );
+}
 
-    // graph_snapshot：第 12 章快照包含实体与有效关系。
-    let result = tool("graph_snapshot")
-        .call(&format!(r#"{{"book_id":"{book_id}","chapter":12}}"#))
-        .expect("快照");
-    assert!(result.contains("沈砚"));
-    assert!(result.contains("师徒"));
+#[test]
+fn agent_tools_propose_rejects_invalid_data_at_submit_time() {
+    let (ctx, book_id, _, _) = fixture();
+    let tools = codex_agent_tools(ctx.store(), 1);
+    let tool = tools
+        .iter()
+        .find(|candidate| candidate.name() == "propose_codex")
+        .expect("工具应已注册");
+
+    // 检验前置：超长简介在工具提交时即被拒绝，报错返回给模型，而非入库物化时才炸。
+    let summary = "一".repeat(42);
+    let error = tool
+        .call(&format!(
+            r#"{{"book_id":"{book_id}","type":"entity","category":"character","name":"沈易真","aliases":[],"summary":"{summary}","evidence":"依据"}}"#
+        ))
+        .expect_err("超长简介应提交失败");
+    assert!(error.to_string().contains("实体简介不能超过 30 字"));
+
+    // 合格提案正常入队。
+    let result = tool
+        .call(&format!(
+            r#"{{"book_id":"{book_id}","type":"entity","category":"character","name":"沈易真","aliases":[],"summary":"败家子","evidence":"依据"}}"#
+        ))
+        .expect("合格提案");
+    assert!(result.contains("proposal_id"));
 }

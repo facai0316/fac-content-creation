@@ -20,6 +20,9 @@ import {
 import { HeaderDivider } from '../components/HeaderDivider';
 import { countWords, useEditorStore } from '../stores/editorStore';
 import { useUiStore } from '../stores/uiStore';
+import { useStyleStore } from '../stores/styleStore';
+import { errorMessage } from '../api/client';
+import { useToast } from '@astryxdesign/core/Toast';
 import { ListPane } from '../layout/ListPane';
 import { StatusBadge } from '../components/StatusBadge';
 import { caretRect } from '../lib/caretRect';
@@ -31,6 +34,47 @@ function formatSavedAt(iso: string | null): string {
   return `已保存 ${String(date.getHours()).padStart(2, '0')}:${String(
     date.getMinutes(),
   ).padStart(2, '0')}`;
+}
+
+/** 「存为样章」：把编辑器选中片段存为本书样章（默认不启用，文风页里开启）。 */
+function SaveSampleButton({
+  bookId,
+  chapterId,
+  onDone,
+}: {
+  bookId: string;
+  chapterId: string;
+  onDone: () => void;
+}) {
+  const showToast = useToast();
+  const selection = useEditorStore((state) => state.selection);
+  const saveSample = useStyleStore((state) => state.saveSample);
+
+  if (!selection.trim()) return null;
+
+  return (
+    <Button
+      label="存为样章"
+      size="sm"
+      tooltip="把选中片段存为文风样章"
+      /* mousedown 不夺走正文焦点，与引用按钮一致。 */
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => {
+        void saveSample(bookId, {
+          text: selection.trim(),
+          sourceChapterId: chapterId,
+          active: false,
+        })
+          .then(() =>
+            showToast({ body: '已存为样章，到「文风」页启用', type: 'info', uniqueID: 'style-page' }),
+          )
+          .catch((err: unknown) =>
+            showToast({ body: errorMessage(err), type: 'error', uniqueID: 'style-page' }),
+          );
+        onDone();
+      }}
+    />
+  );
 }
 
 /* 引用浮层的横向钳制预留宽度：按按钮「引用位置到正文」一行文字估算。 */
@@ -269,6 +313,7 @@ export function WorkbenchPage() {
               <Stack
                 className="quote-pop"
                 direction="horizontal"
+                gap={1}
                 style={{ top: quotePop.top, left: quotePop.left }}
               >
                 <Button
@@ -286,6 +331,11 @@ export function WorkbenchPage() {
                     });
                     setQuotePop(null);
                   }}
+                />
+                <SaveSampleButton
+                  bookId={book.id}
+                  chapterId={chapter.id}
+                  onDone={() => setQuotePop(null)}
                 />
               </Stack>
             ) : null}

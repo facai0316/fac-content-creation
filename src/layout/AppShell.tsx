@@ -79,10 +79,10 @@ export function AppShell() {
       <EditorSync />
       <Stack className="main-col" direction="vertical" gap={2}>
         <Topbar />
-        {/* 左侧对话栏 + 页面内容；白色卡片由各页面自己渲染。 */}
+        {/* 页面内容 + 右侧对话栏；白色卡片由各页面自己渲染。 */}
         <Stack className="content-row" direction="horizontal">
-          <ChatPane />
           <Outlet />
+          <ChatPane />
         </Stack>
       </Stack>
 

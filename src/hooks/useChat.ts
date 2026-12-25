@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { useCodexStore } from '../stores/codexStore';
+import { useProposalStore } from '../stores/proposalStore';
 import type { ChapterQuote } from '../stores/editorStore';
 import type {
   AgentStep,
@@ -418,17 +419,24 @@ export function useChat({
         ]);
         setIsStreaming(true);
         try {
-          const proposals = await api.extractCodex(book.id, chapter.id, chapterContent);
-          // 提案已入队，刷新设定集数据（右栏候选与注入预览跟手）。
-          await useCodexStore.getState().loadBook(book.id);
+          const result = await api.extractCodex(book.id, chapter.id);
+          // 新增类已自动入账：刷新提案队列与设定集数据（右栏候选与注入预览跟手）。
+          await useProposalStore.getState().loadBook(book.id);
+          void useCodexStore.getState().loadBook(book.id);
+          const postedNote = result.posted
+            ? `，其中 ${result.posted} 条新增已直接入账（可在收件箱查看与撤销）`
+            : '';
+          const pendingNote = result.pending.length
+            ? `，${result.pending.length} 条待确认`
+            : '';
           setMessages((prev) =>
             prev.map((message) =>
               message.id === assistantId
                 ? {
                     ...message,
-                    content: proposals.length
-                      ? `已提取 ${proposals.length} 条设定提案，到右栏「设定」里确认入库。`
-                      : '本章没有提取到值得记录的新设定。',
+                    content: result.pending.length || result.posted
+                      ? `本章记账完成${postedNote}${pendingNote}。`
+                      : '本章没有提取到值得记录的新变化。',
                     streaming: false,
                     extracted: true,
                   }
@@ -524,9 +532,10 @@ export function useChat({
         );
         // 流结束先清空缓冲：最终回写要基于完整累计内容。
         flushStreamBuffer();
-        // 搭设完成后刷新设定集，右栏候选与注入预览跟手。
+        // 搭设完成后刷新提案队列与设定集，右栏候选与注入预览跟手。
         if (action === 'setup') {
-          await useCodexStore.getState().loadBook(book.id);
+          await useProposalStore.getState().loadBook(book.id);
+          void useCodexStore.getState().loadBook(book.id);
         }
         setMessages((prev) =>
           prev.map((message) => {
@@ -534,7 +543,7 @@ export function useChat({
             // 搭设没有提出新提案时补一句说明；有提案走底部常驻提案 Banner。
             let note = '';
             if (action === 'setup') {
-              const pending = useCodexStore
+              const pending = useProposalStore
                 .getState()
                 .proposals.filter((proposal) => proposal.status === 'pending')
                 .length;
@@ -573,13 +582,13 @@ export function useChat({
         // 提取完成后自带这一次拉取。
         // 全能模式自带提案工具，轮内可能提交了提案，结束后刷一次即可（无需兜底提取）。
         if (action === 'omni') {
-          void useCodexStore.getState().loadBook(book.id);
+          void useProposalStore.getState().loadBook(book.id);
         }
         if (action === 'chat' || action === 'consistency' || action === 'polish') {
-          const refreshProposals = () => useCodexStore.getState().loadBook(book.id);
+          const refreshProposals = () => useProposalStore.getState().loadBook(book.id);
           if (autoExtractEnabled()) {
             void api
-              .extractCodex(book.id, chapter.id, `${chapterContent}\n\n${result.content}`)
+              .extractCodex(book.id, chapter.id)
               .then(refreshProposals, refreshProposals);
           } else if (action !== 'polish') {
             void refreshProposals();

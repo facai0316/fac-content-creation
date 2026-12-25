@@ -298,10 +298,19 @@ pub struct CodexEntityDto {
     pub category: String,
     pub name: String,
     pub aliases: Vec<String>,
+    /// 一句话简介（不超过 30 字）。
     pub summary: String,
     pub status: String,
     pub is_pinned: bool,
     pub source: String,
+    /// 人物/组织小传。
+    pub bio: String,
+    pub image_ref: Option<String>,
+    pub prototype: String,
+    pub faction_id: Option<String>,
+    /// 锁定字段的 JSON 数组（原文 JSON，前端自行解析）。
+    pub locked_fields: String,
+    pub last_chapter: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -321,6 +330,18 @@ pub struct CodexEntityInput {
     pub status: Option<String>,
     #[serde(default)]
     pub is_pinned: bool,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub image_ref: Option<String>,
+    #[serde(default)]
+    pub prototype: Option<String>,
+    #[serde(default)]
+    pub faction_id: Option<String>,
+    #[serde(default)]
+    pub locked_fields: Option<Vec<String>>,
+    #[serde(default)]
+    pub last_chapter: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,6 +404,13 @@ pub struct CodexRelationDto {
     pub note: String,
     pub from_chapter: i64,
     pub to_chapter: Option<i64>,
+    /// 起始生效章节 id（含），NULL = 从头生效。
+    pub from_chapter_id: Option<String>,
+    /// 最后生效章节 id（含）；NULL = 一直生效。
+    pub to_chapter_id: Option<String>,
+    pub is_secret: bool,
+    pub evidence: String,
+    pub locked: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -401,6 +429,18 @@ pub struct CodexRelationInput {
     pub note: Option<String>,
     #[serde(default)]
     pub from_chapter: Option<i64>,
+    /// 章节区间（章节 id 口径）：给了 from 时覆盖旧章号。
+    #[serde(default)]
+    pub from_chapter_id: Option<String>,
+    #[serde(default)]
+    pub to_chapter_id: Option<String>,
+    #[serde(default)]
+    pub is_secret: bool,
+    /// 锁定开关（None = 保持不变）；锁定的关系不能被提案修改或删除。
+    #[serde(default)]
+    pub locked: Option<bool>,
+    #[serde(default)]
+    pub evidence: Option<String>,
 }
 
 fn default_relation_kind() -> String {
@@ -443,16 +483,6 @@ pub struct CodexEventInput {
     pub importance: Option<i64>,
 }
 
-/// 注入/预览用的实体整包：summary + 条目 + 当前有效关系 + 近事。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodexBundle {
-    pub entity: CodexEntityDto,
-    pub entries: Vec<CodexEntryDto>,
-    pub relations: Vec<CodexRelationDto>,
-    pub events: Vec<CodexEventDto>,
-}
-
 /// 提案载荷：AI 一律用实体名引用，物化时解析为 id。
 /// 线上格式统一 camelCase（与前端 TS 类型一致）；alias 兼容库里已存的
 /// snake_case 旧数据与 AI 沿用旧示例的输出。
@@ -470,6 +500,12 @@ pub enum CodexProposalPayload {
         aliases: Vec<String>,
         #[serde(default)]
         summary: String,
+        /// 人物/组织小传。
+        #[serde(default)]
+        bio: String,
+        /// 来源章号（抽取提案带当前章号）：物化时 first_chapter / last_chapter 记为该章顺序号。
+        #[serde(default)]
+        chapter: i64,
     },
     Entry {
         #[serde(alias = "entity_name")]
@@ -507,6 +543,11 @@ pub enum CodexProposalPayload {
             alias = "from_chapter"
         )]
         from_chapter: i64,
+        #[serde(default)]
+        is_secret: bool,
+        /// 原文依据，物化时写进关系的 evidence 列。
+        #[serde(default)]
+        evidence: String,
     },
     Event {
         #[serde(alias = "entity_name")]
@@ -519,6 +560,103 @@ pub enum CodexProposalPayload {
         chapter_index: Option<i64>,
         #[serde(default, alias = "story_time")]
         story_time: String,
+    },
+    /// 新增原子事实：entity_name 为空表示全书级事实；from_chapter 为章号，
+    /// 物化时按该书章节顺序换算成章节 id。
+    Fact {
+        #[serde(default, alias = "entity_name")]
+        entity_name: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        facet: String,
+        /// 同类替换分组；为空不替换。
+        #[serde(default)]
+        slot: Option<String>,
+        #[serde(default, alias = "from_chapter")]
+        from_chapter: i64,
+        #[serde(default)]
+        evidence: String,
+    },
+    /// 关闭既有事实：实体 + 文本定位未关闭的事实，关到 to_chapter（含，章号）。
+    FactClose {
+        #[serde(default, alias = "entity_name")]
+        entity_name: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default, alias = "to_chapter")]
+        to_chapter: i64,
+        #[serde(default)]
+        evidence: String,
+    },
+    /// 状态推进：同实体同 key 的旧记录由物化自动关闭。
+    State {
+        #[serde(default, alias = "entity_name")]
+        entity_name: String,
+        #[serde(default)]
+        key: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default, alias = "from_chapter")]
+        from_chapter: i64,
+        #[serde(default)]
+        evidence: String,
+    },
+    /// 新建剧情线：parties 是实体名列表，物化时解析为 id（匹配不上的丢弃）。
+    Thread {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        parties: Vec<String>,
+        #[serde(default, alias = "planted_chapter")]
+        planted_chapter: i64,
+        #[serde(default)]
+        evidence: String,
+    },
+    /// 剧情线推进：按标题定位线，追加一拍并更新最近推进章与状态。
+    ThreadBeat {
+        #[serde(default)]
+        title: String,
+        /// 推进发生的章号。
+        #[serde(default)]
+        chapter: i64,
+        #[serde(default)]
+        note: String,
+        #[serde(default)]
+        evidence: String,
+    },
+    /// 章摘要（含情绪落点与本章触及的剧情线标题，物化时解析为 id）。
+    Summary {
+        /// 摘要所属的章号。
+        #[serde(default)]
+        chapter: i64,
+        #[serde(default)]
+        summary: String,
+        #[serde(default, alias = "ending_mood")]
+        ending_mood: String,
+        #[serde(default, alias = "threads_touched")]
+        threads_touched: Vec<String>,
+        #[serde(default)]
+        evidence: String,
+    },
+    /// 时间线（每章一行）：故事内时间、事件列表与不可逆变化。
+    Timeline {
+        /// 时间线所属的章号。
+        #[serde(default)]
+        chapter: i64,
+        #[serde(default, alias = "story_time")]
+        story_time: String,
+        #[serde(default)]
+        events: Vec<String>,
+        /// 不可逆变化。
+        #[serde(default)]
+        outcome: String,
+        #[serde(default)]
+        evidence: String,
     },
     /// 编辑既有设定：按名称定位，只更新给出的字段（None = 保持不变）。
     EntityEdit {
@@ -625,10 +763,455 @@ pub struct CodexProposalDecision {
     pub patch: Option<CodexProposalPayload>,
 }
 
-/// 右栏「注入预览」：本章将被注入的实体整包 + 最终拼出的文本块。
+/// 定稿抽取结果：新增类直接入账（收件箱），例外三类留在待确认队列。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractResultDto {
+    pub pending: Vec<CodexProposalDto>,
+    /// 自动入账条数（收件箱记录）。
+    pub posted: usize,
+    /// 原句核对 / 去重 / 屏蔽丢弃的条数。
+    pub dropped: usize,
+}
+
+/// 收件箱单条入账记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CodexPreviewDto {
-    pub bundles: Vec<CodexBundle>,
-    pub block: String,
+pub struct CodexLedgerEntryDto {
+    pub id: String,
+    pub chapter_id: Option<String>,
+    pub kind: String,
+    pub summary: String,
+    /// 提案载荷里的原句（evidence），收件箱展示用。
+    pub evidence: String,
+    pub status: String,
+    pub created_at: String,
+}
+
+/// 收件箱按章分组：超过 10 章未处理标记 stale（待查），不阻塞续写。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexInboxGroupDto {
+    pub chapter_id: String,
+    pub chapter_no: i64,
+    pub stale: bool,
+    pub entries: Vec<CodexLedgerEntryDto>,
+}
+
+/// 一章的维护耗时分项（08 阶段主指标 1：每章维护分钟数）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexMaintenanceRowDto {
+    pub chapter_id: String,
+    pub chapter_no: i64,
+    pub proposal_secs: i64,
+    pub plan_secs: i64,
+    pub timeline_secs: i64,
+    pub style_secs: i64,
+    pub total_secs: i64,
+}
+
+/// 设定集实测指标（08 阶段）：主指标埋点聚合 + 次指标统计。
+/// auto_post_rate = 自动入账条数 / 抽取总条数；undo_rate = 撤销条数 / 自动入账条数；
+/// inbox_backlog = 收件箱未处理条数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexMetricsDto {
+    pub posted_total: i64,
+    pub undone_total: i64,
+    pub pending_extract: i64,
+    pub auto_post_rate: f64,
+    pub undo_rate: f64,
+    pub inbox_backlog: i64,
+    pub maintenance: Vec<CodexMaintenanceRowDto>,
+}
+
+// ---------- 账本（0007）----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAliasDto {
+    pub id: String,
+    pub book_id: String,
+    pub entity_id: String,
+    pub alias: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAliasInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub entity_id: String,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexFactDto {
+    pub id: String,
+    pub book_id: String,
+    /// NULL = 全书级事实。
+    pub entity_id: Option<String>,
+    pub text: String,
+    pub facet: String,
+    /// 同类替换分组；NULL 不替换。
+    pub slot: Option<String>,
+    /// JSON 或 NULL（原文 JSON）。
+    pub limits: Option<String>,
+    pub from_chapter_id: Option<String>,
+    pub to_chapter_id: Option<String>,
+    pub source_chapter_id: Option<String>,
+    pub evidence: String,
+    pub origin: String,
+    pub locked: bool,
+    pub is_pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexFactInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub entity_id: Option<String>,
+    pub text: String,
+    #[serde(default = "default_fact_facet")]
+    pub facet: String,
+    #[serde(default)]
+    pub slot: Option<String>,
+    #[serde(default)]
+    pub limits: Option<String>,
+    #[serde(default)]
+    pub from_chapter_id: Option<String>,
+    #[serde(default)]
+    pub to_chapter_id: Option<String>,
+    #[serde(default)]
+    pub evidence: Option<String>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+}
+
+fn default_fact_facet() -> String {
+    "detail".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexStateDto {
+    pub id: String,
+    pub book_id: String,
+    pub entity_id: String,
+    pub key: String,
+    pub value: String,
+    pub from_chapter_id: Option<String>,
+    pub to_chapter_id: Option<String>,
+    pub evidence: String,
+    pub origin: String,
+    pub locked: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexStateInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub entity_id: String,
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub from_chapter_id: Option<String>,
+    #[serde(default)]
+    pub to_chapter_id: Option<String>,
+    #[serde(default)]
+    pub evidence: Option<String>,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// 剧情线上的一拍：章 id + 一句话推进记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexThreadBeat {
+    pub chapter_id: Option<String>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexThreadDto {
+    pub id: String,
+    pub book_id: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    pub parties: Vec<String>,
+    pub planted_chapter_id: Option<String>,
+    /// 唯一排期字段；NULL = 不排期，只做长期未推进提示。
+    pub due_chapter_id: Option<String>,
+    pub status: String,
+    pub last_beat_chapter_id: Option<String>,
+    pub delivered_chapter_id: Option<String>,
+    pub beats: Vec<CodexThreadBeat>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexThreadInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default = "default_thread_kind")]
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub parties: Option<Vec<String>>,
+    #[serde(default)]
+    pub planted_chapter_id: Option<String>,
+    #[serde(default)]
+    pub due_chapter_id: Option<String>,
+    #[serde(default = "default_thread_status")]
+    pub status: String,
+    #[serde(default)]
+    pub last_beat_chapter_id: Option<String>,
+    #[serde(default)]
+    pub delivered_chapter_id: Option<String>,
+    #[serde(default)]
+    pub beats: Option<Vec<CodexThreadBeat>>,
+}
+
+fn default_thread_kind() -> String {
+    "hook".to_string()
+}
+
+fn default_thread_status() -> String {
+    "open".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexTimelineDto {
+    pub chapter_id: String,
+    pub book_id: String,
+    pub story_time: String,
+    /// JSON 数组原文（事件项结构沿用旧事件字段）。
+    pub events: String,
+    pub outcome: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexTimelineInput {
+    pub chapter_id: String,
+    #[serde(default)]
+    pub story_time: Option<String>,
+    /// JSON 数组原文；为空表示清空或保持（由调用方决定）。
+    #[serde(default)]
+    pub events: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexKnowledgeDto {
+    pub id: String,
+    pub book_id: String,
+    pub knower_id: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub learned_chapter_id: Option<String>,
+    pub how: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexKnowledgeInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub knower_id: String,
+    pub target_type: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub learned_chapter_id: Option<String>,
+    #[serde(default = "default_knowledge_how")]
+    pub how: String,
+}
+
+fn default_knowledge_how() -> String {
+    "seen".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexChapterSummaryDto {
+    pub chapter_id: String,
+    pub book_id: String,
+    pub summary: String,
+    pub ending_mood: String,
+    pub threads_touched: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexChapterSummaryInput {
+    pub chapter_id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub ending_mood: Option<String>,
+    #[serde(default)]
+    pub threads_touched: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexVolumePlanDto {
+    pub id: String,
+    pub book_id: String,
+    pub title: String,
+    pub from_chapter_id: Option<String>,
+    pub to_chapter_id: Option<String>,
+    pub goal: String,
+    pub planned_ending: String,
+    pub tone: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexVolumePlanInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub from_chapter_id: Option<String>,
+    #[serde(default)]
+    pub to_chapter_id: Option<String>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub planned_ending: Option<String>,
+    #[serde(default)]
+    pub tone: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexChapterPlanDto {
+    pub chapter_id: String,
+    pub book_id: String,
+    pub intent: String,
+    pub goal: String,
+    pub cast: Vec<String>,
+    pub location_id: Option<String>,
+    pub threads: Vec<String>,
+    pub ending_mood: String,
+    /// 写前检查结果（JSON 数组原文）。
+    pub conflicts: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexChapterPlanInput {
+    pub chapter_id: String,
+    #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub cast: Option<Vec<String>>,
+    #[serde(default)]
+    pub location_id: Option<String>,
+    #[serde(default)]
+    pub threads: Option<Vec<String>>,
+    #[serde(default)]
+    pub ending_mood: Option<String>,
+    #[serde(default)]
+    pub conflicts: Option<String>,
+}
+
+/// 角色语音：文风档案里每个角色的语气与口头禅。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexCharacterVoice {
+    #[serde(default)]
+    pub entity_id: Option<String>,
+    #[serde(default)]
+    pub style: String,
+    #[serde(default)]
+    pub catchphrase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexStyleProfileDto {
+    pub book_id: String,
+    pub banned_words: Vec<String>,
+    pub must_keep: Vec<String>,
+    pub character_voice: Vec<CodexCharacterVoice>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexStyleProfileInput {
+    #[serde(default)]
+    pub banned_words: Option<Vec<String>>,
+    #[serde(default)]
+    pub must_keep: Option<Vec<String>>,
+    #[serde(default)]
+    pub character_voice: Option<Vec<CodexCharacterVoice>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexStyleSampleDto {
+    pub id: String,
+    pub book_id: String,
+    pub text: String,
+    pub source_chapter_id: Option<String>,
+    pub active: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexStyleSampleInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub source_chapter_id: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// 书级设定集选项（book.codex_options 的投影）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexOptionsDto {
+    pub knowledge_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexOptionsInput {
+    pub knowledge_enabled: bool,
 }

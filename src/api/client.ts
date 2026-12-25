@@ -15,17 +15,45 @@ import type {
   BookInput,
   Chapter,
   ChapterUpdate,
+  CodexAlias,
+  CodexAliasInput,
+  CodexChapterPlan,
+  CodexChapterPlanInput,
+  CodexChapterSummary,
+  CodexChapterSummaryInput,
   CodexEntity,
   CodexEntityInput,
   CodexEntry,
   CodexEntryInput,
   CodexEvent,
   CodexEventInput,
+  CodexExtractResult,
+  CodexFact,
+  CodexFactInput,
+  CodexInboxGroup,
+  CodexKnowledge,
+  CodexKnowledgeInput,
+  CodexMaintenanceSurface,
+  CodexMetrics,
+  CodexOptions,
+  CodexOptionsInput,
   CodexPreview,
   CodexProposal,
   CodexProposalDecision,
   CodexRelation,
   CodexRelationInput,
+  CodexState,
+  CodexStateInput,
+  CodexStyleProfile,
+  CodexStyleProfileInput,
+  CodexStyleSample,
+  CodexStyleSampleInput,
+  CodexThread,
+  CodexThreadInput,
+  CodexTimeline,
+  CodexTimelineInput,
+  CodexVolumePlan,
+  CodexVolumePlanInput,
   GenerationRequest,
   GenerationResult,
   Model,
@@ -57,6 +85,18 @@ interface MockDb {
   codexRelations: Record<string, CodexRelation[]>;
   codexEvents: Record<string, CodexEvent[]>;
   codexProposals: Record<string, CodexProposal[]>;
+  codexAliases: Record<string, CodexAlias[]>;
+  codexFacts: Record<string, CodexFact[]>;
+  codexStates: Record<string, CodexState[]>;
+  codexThreads: Record<string, CodexThread[]>;
+  codexTimeline: Record<string, CodexTimeline[]>;
+  codexKnowledge: Record<string, CodexKnowledge[]>;
+  codexSummaries: Record<string, CodexChapterSummary[]>;
+  codexVolumePlans: Record<string, CodexVolumePlan[]>;
+  codexChapterPlans: Record<string, CodexChapterPlan[]>;
+  codexStyleProfile: Record<string, CodexStyleProfile>;
+  codexStyleSamples: Record<string, CodexStyleSample[]>;
+  codexOptions: Record<string, CodexOptions>;
   modelPreferences: ModelPreferences;
 }
 
@@ -83,6 +123,18 @@ function loadMock(): MockDb {
         codexRelations: db.codexRelations ?? {},
         codexEvents: db.codexEvents ?? {},
         codexProposals: db.codexProposals ?? {},
+        codexAliases: db.codexAliases ?? {},
+        codexFacts: db.codexFacts ?? {},
+        codexStates: db.codexStates ?? {},
+        codexThreads: db.codexThreads ?? {},
+        codexTimeline: db.codexTimeline ?? {},
+        codexKnowledge: db.codexKnowledge ?? {},
+        codexSummaries: db.codexSummaries ?? {},
+        codexVolumePlans: db.codexVolumePlans ?? {},
+        codexChapterPlans: db.codexChapterPlans ?? {},
+        codexStyleProfile: db.codexStyleProfile ?? {},
+        codexStyleSamples: db.codexStyleSamples ?? {},
+        codexOptions: db.codexOptions ?? {},
         modelPreferences: db.modelPreferences ?? EMPTY_PREFERENCES,
       };
     }
@@ -98,6 +150,18 @@ function loadMock(): MockDb {
     codexRelations: {},
     codexEvents: {},
     codexProposals: {},
+    codexAliases: {},
+    codexFacts: {},
+    codexStates: {},
+    codexThreads: {},
+    codexTimeline: {},
+    codexKnowledge: {},
+    codexSummaries: {},
+    codexVolumePlans: {},
+    codexChapterPlans: {},
+    codexStyleProfile: {},
+    codexStyleSamples: {},
+    codexOptions: {},
     modelPreferences: EMPTY_PREFERENCES,
   };
 }
@@ -166,14 +230,87 @@ const tauriApi = {
     call<CodexProposal[]>('list_codex_proposals', { bookId }),
   decideCodexProposal: (bookId: string, proposalId: string, decision: CodexProposalDecision) =>
     call<void>('decide_codex_proposal', { bookId, proposalId, decision }),
-  extractCodex: (bookId: string, chapterId: string, chapterContent: string) =>
-    call<CodexProposal[]>('extract_codex', {
-      bookId,
-      chapterId,
-      chapterContent,
-    }),
+  /** 定稿抽取：后端读取定稿正文；新增类自动入账，返回入账/丢弃/待确认统计。 */
+  extractCodex: (bookId: string, chapterId: string) =>
+    call<CodexExtractResult>('extract_codex', { bookId, chapterId }),
+  generateChapterPlan: (bookId: string, chapterId: string, intent: string | null) =>
+    call<CodexChapterPlan>('generate_chapter_plan', { bookId, chapterId, intent }),
+  codexInbox: (bookId: string) => call<CodexInboxGroup[]>('codex_inbox', { bookId }),
+  undoCodexLedger: (entryId: string) => call<void>('undo_codex_ledger', { entryId }),
+  undoCodexChapter: (bookId: string, chapterId: string) =>
+    call<number>('undo_codex_chapter', { bookId, chapterId }),
+  keepCodexChapter: (bookId: string, chapterId: string) =>
+    call<number>('keep_codex_chapter', { bookId, chapterId }),
+  suppressCodexProposal: (bookId: string, proposalId: string) =>
+    call<void>('suppress_codex_proposal', { bookId, proposalId }),
   codexPreview: (bookId: string, chapterId: string, tailText: string) =>
     call<CodexPreview>('codex_preview', { bookId, chapterId, tailText }),
+  codexAliases: (bookId: string) => call<CodexAlias[]>('codex_aliases', { bookId }),
+  saveCodexAlias: (bookId: string, input: CodexAliasInput) =>
+    call<CodexAlias>('save_codex_alias', { bookId, input }),
+  deleteCodexAlias: (id: string) => call<void>('delete_codex_alias', { id }),
+  codexFacts: (bookId: string) => call<CodexFact[]>('codex_facts', { bookId }),
+  saveCodexFact: (bookId: string, input: CodexFactInput) =>
+    call<CodexFact>('save_codex_fact', { bookId, input }),
+  deleteCodexFact: (id: string) => call<void>('delete_codex_fact', { id }),
+  codexStates: (bookId: string) => call<CodexState[]>('codex_states', { bookId }),
+  saveCodexState: (bookId: string, input: CodexStateInput) =>
+    call<CodexState>('save_codex_state', { bookId, input }),
+  deleteCodexState: (id: string) => call<void>('delete_codex_state', { id }),
+  codexThreads: (bookId: string) => call<CodexThread[]>('codex_threads', { bookId }),
+  saveCodexThread: (bookId: string, input: CodexThreadInput) =>
+    call<CodexThread>('save_codex_thread', { bookId, input }),
+  deleteCodexThread: (id: string) => call<void>('delete_codex_thread', { id }),
+  codexTimeline: (bookId: string) => call<CodexTimeline[]>('codex_timeline', { bookId }),
+  saveCodexTimeline: (bookId: string, input: CodexTimelineInput) =>
+    call<CodexTimeline>('save_codex_timeline', { bookId, input }),
+  codexKnowledge: (bookId: string) => call<CodexKnowledge[]>('codex_knowledge', { bookId }),
+  saveCodexKnowledge: (bookId: string, input: CodexKnowledgeInput) =>
+    call<CodexKnowledge>('save_codex_knowledge', { bookId, input }),
+  deleteCodexKnowledge: (id: string) => call<void>('delete_codex_knowledge', { id }),
+  codexChapterSummary: (chapterId: string) =>
+    call<CodexChapterSummary | null>('codex_chapter_summary', { chapterId }),
+  codexChapterSummaries: (bookId: string) =>
+    call<CodexChapterSummary[]>('codex_chapter_summaries', { bookId }),
+  saveCodexChapterSummary: (bookId: string, input: CodexChapterSummaryInput) =>
+    call<CodexChapterSummary>('save_codex_chapter_summary', { bookId, input }),
+  codexVolumePlans: (bookId: string) =>
+    call<CodexVolumePlan[]>('codex_volume_plans', { bookId }),
+  saveCodexVolumePlan: (bookId: string, input: CodexVolumePlanInput) =>
+    call<CodexVolumePlan>('save_codex_volume_plan', { bookId, input }),
+  deleteCodexVolumePlan: (id: string) => call<void>('delete_codex_volume_plan', { id }),
+  codexChapterPlan: (chapterId: string) =>
+    call<CodexChapterPlan | null>('codex_chapter_plan', { chapterId }),
+  saveCodexChapterPlan: (bookId: string, input: CodexChapterPlanInput) =>
+    call<CodexChapterPlan>('save_codex_chapter_plan', { bookId, input }),
+  codexStyleProfile: (bookId: string) =>
+    call<CodexStyleProfile | null>('codex_style_profile', { bookId }),
+  saveCodexStyleProfile: (bookId: string, input: CodexStyleProfileInput) =>
+    call<CodexStyleProfile>('save_codex_style_profile', { bookId, input }),
+  codexStyleSamples: (bookId: string) =>
+    call<CodexStyleSample[]>('codex_style_samples', { bookId }),
+  saveCodexStyleSample: (bookId: string, input: CodexStyleSampleInput) =>
+    call<CodexStyleSample>('save_codex_style_sample', { bookId, input }),
+  deleteCodexStyleSample: (id: string) => call<void>('delete_codex_style_sample', { id }),
+  codexOptions: (bookId: string) => call<CodexOptions>('codex_options', { bookId }),
+  saveCodexOptions: (bookId: string, input: CodexOptionsInput) =>
+    call<CodexOptions>('save_codex_options', { bookId, input }),
+  codexLegacyStyleEntries: (bookId: string) =>
+    call<CodexEntry[]>('codex_legacy_style_entries', { bookId }),
+  /** 维护耗时埋点：面板可见期间累计秒数（08 阶段主指标）。 */
+  logCodexMaintenance: (
+    bookId: string,
+    chapterId: string | null,
+    surface: CodexMaintenanceSurface,
+    seconds: number,
+  ) =>
+    call<void>('log_codex_maintenance', {
+      bookId,
+      chapterId: chapterId ?? null,
+      surface,
+      seconds,
+    }),
+  codexMetrics: (bookId: string) => call<CodexMetrics>('codex_metrics', { bookId }),
   generateStream: async (
     generationId: string,
     request: GenerationRequest,
@@ -265,7 +402,7 @@ function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['pay
     const updated: CodexEntity = {
       ...entity,
       name: payload.newName?.trim() || entity.name,
-      category: payload.category ?? entity.category,
+      category: (payload.category as CodexEntity['category']) ?? entity.category,
       aliases: aliases ?? entity.aliases,
       summary: payload.summary?.trim() ?? entity.summary,
       updatedAt: now(),
@@ -279,12 +416,28 @@ function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['pay
     const entity = mockFindEntity(db, bookId, payload.name);
     if (!entity) throw { code: 'validation', message: `实体「${payload.name}」不存在` };
     db.codexEntities[bookId] = mockEntityList(db, bookId).filter((item) => item.id !== entity.id);
-    for (const key of ['codexEntries', 'codexRelations', 'codexEvents'] as const) {
-      db[key][bookId] = (db[key][bookId] ?? []).filter(
-        (item: { entityId?: string | null; fromId?: string; toId?: string }) =>
-          item.entityId !== entity.id && item.fromId !== entity.id && item.toId !== entity.id,
-      );
-    }
+    db.codexEntries[bookId] = (db.codexEntries[bookId] ?? []).filter(
+      (item) => item.entityId !== entity.id,
+    );
+    db.codexRelations[bookId] = (db.codexRelations[bookId] ?? []).filter(
+      (item) => item.fromId !== entity.id && item.toId !== entity.id,
+    );
+    db.codexEvents[bookId] = (db.codexEvents[bookId] ?? []).filter(
+      (item) => item.entityId !== entity.id,
+    );
+    db.codexFacts[bookId] = (db.codexFacts[bookId] ?? []).filter(
+      (item) => item.entityId !== entity.id,
+    );
+    db.codexStates[bookId] = (db.codexStates[bookId] ?? []).filter(
+      (item) => item.entityId !== entity.id,
+    );
+    db.codexAliases[bookId] = (db.codexAliases[bookId] ?? []).filter(
+      (item) => item.entityId !== entity.id,
+    );
+    db.codexThreads[bookId] = (db.codexThreads[bookId] ?? []).map((item) => ({
+      ...item,
+      parties: item.parties.filter((party) => party !== entity.id),
+    }));
     return;
   }
   if (payload.type === 'entry_edit' || payload.type === 'entry_delete') {
@@ -381,6 +534,12 @@ function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['pay
       status: 'active',
       isPinned: false,
       source: 'ai_extract',
+      bio: payload.bio ?? '',
+      imageRef: null,
+      prototype: '',
+      factionId: null,
+      lockedFields: '[]',
+      lastChapter: null,
       createdAt: now(),
       updatedAt: now(),
     };
@@ -435,6 +594,11 @@ function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['pay
         note: payload.note ?? '',
         fromChapter: payload.fromChapter,
         toChapter: null,
+        fromChapterId: null,
+        toChapterId: null,
+        isSecret: payload.isSecret ?? false,
+        evidence: payload.evidence ?? '',
+        locked: false,
         createdAt: now(),
         updatedAt: now(),
       },
@@ -451,9 +615,133 @@ function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['pay
     );
     return;
   }
+  if (payload.type === 'fact') {
+    const entity = payload.entityName ? mockFindEntity(db, bookId, payload.entityName) : undefined;
+    if (payload.entityName && !entity) {
+      throw { code: 'validation', message: `实体「${payload.entityName}」不存在` };
+    }
+    const text = payload.text.trim();
+    if (!text) throw { code: 'validation', message: '事实内容不能为空' };
+    db.codexFacts[bookId] = [
+      ...(db.codexFacts[bookId] ?? []),
+      {
+        id: newId(),
+        bookId,
+        entityId: entity?.id ?? null,
+        text,
+        facet: payload.facet || 'detail',
+        slot: payload.slot ?? null,
+        limits: null,
+        fromChapterId: null,
+        toChapterId: null,
+        sourceChapterId: null,
+        evidence: payload.evidence ?? '',
+        origin: 'ai',
+        locked: false,
+        isPinned: false,
+        createdAt: now(),
+        updatedAt: now(),
+      },
+    ];
+    return;
+  }
+  if (payload.type === 'fact_close') {
+    const text = payload.text.trim();
+    db.codexFacts[bookId] = (db.codexFacts[bookId] ?? []).map((item) =>
+      (!payload.entityName ||
+        item.entityId === mockFindEntity(db, bookId, payload.entityName)?.id) &&
+      item.text === text
+        ? { ...item, toChapterId: null, updatedAt: now() }
+        : item,
+    );
+    return;
+  }
+  if (payload.type === 'state') {
+    const entity = mockFindEntity(db, bookId, payload.entityName);
+    if (!entity) throw { code: 'validation', message: `实体「${payload.entityName}」不存在` };
+    db.codexStates[bookId] = [
+      ...(db.codexStates[bookId] ?? []),
+      {
+        id: newId(),
+        bookId,
+        entityId: entity.id,
+        key: payload.key,
+        value: payload.value ?? '',
+        fromChapterId: null,
+        toChapterId: null,
+        evidence: payload.evidence ?? '',
+        origin: 'ai',
+        locked: false,
+        createdAt: now(),
+        updatedAt: now(),
+      },
+    ];
+    return;
+  }
+  if (payload.type === 'thread') {
+    const parties = (payload.parties ?? [])
+      .map((name) => mockFindEntity(db, bookId, name)?.id)
+      .filter((id): id is string => Boolean(id));
+    db.codexThreads[bookId] = [
+      ...(db.codexThreads[bookId] ?? []),
+      {
+        id: newId(),
+        bookId,
+        kind: payload.kind || 'hook',
+        title: payload.title.trim(),
+        summary: payload.summary ?? '',
+        parties,
+        plantedChapterId: null,
+        dueChapterId: null,
+        status: 'open',
+        lastBeatChapterId: null,
+        deliveredChapterId: null,
+        beats: [],
+        createdAt: now(),
+        updatedAt: now(),
+      },
+    ];
+    return;
+  }
+  if (payload.type === 'thread_beat') {
+    const list = db.codexThreads[bookId] ?? [];
+    const thread = list.find((item) => item.title === payload.title.trim());
+    if (!thread) throw { code: 'validation', message: `剧情线「${payload.title}」不存在` };
+    db.codexThreads[bookId] = list.map((item) =>
+      item.id === thread.id
+        ? {
+            ...item,
+            status: item.status === 'open' ? 'advancing' : item.status,
+            beats: [...item.beats, { chapterId: null, note: payload.note }],
+            updatedAt: now(),
+          }
+        : item,
+    );
+    return;
+  }
+  if (payload.type === 'summary') {
+    const list = db.codexSummaries[bookId] ?? [];
+    const record: CodexChapterSummary = {
+      chapterId: String(payload.chapter),
+      bookId,
+      summary: payload.summary ?? '',
+      endingMood: payload.endingMood ?? '',
+      threadsTouched: (payload.threadsTouched ?? []).map(
+        (title) =>
+          (db.codexThreads[bookId] ?? []).find((item) => item.title === title)?.id ?? title,
+      ),
+      updatedAt: now(),
+    };
+    db.codexSummaries[bookId] = [
+      ...list.filter((item) => item.chapterId !== record.chapterId),
+      record,
+    ];
+    return;
+  }
   // event
-  const entity = mockFindEntity(db, bookId, payload.entityName);
-  if (!entity) throw { code: 'validation', message: `实体「${payload.entityName}」不存在` };
+  const eventPayload = payload as Extract<CodexProposal['payload'], { type: 'event' }>;
+  const entity = mockFindEntity(db, bookId, eventPayload.entityName);
+  if (!entity) throw { code: 'validation', message: `实体「${eventPayload.entityName}」不存在` };
   db.codexEvents[bookId] = [
     ...(db.codexEvents[bookId] ?? []),
     {
@@ -461,20 +749,24 @@ function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['pay
       bookId,
       entityId: entity.id,
       entityName: entity.name,
-      kind: payload.kind,
-      title: payload.title,
-      detail: payload.detail ?? '',
-      chapterIndex: payload.chapterIndex,
-      storyTime: payload.storyTime ?? '',
+      kind: eventPayload.kind,
+      title: eventPayload.title,
+      detail: eventPayload.detail ?? '',
+      chapterIndex: eventPayload.chapterIndex,
+      storyTime: eventPayload.storyTime ?? '',
       importance: 0,
       createdAt: now(),
       updatedAt: now(),
     },
   ];
-  if (payload.kind === 'death' || payload.kind === 'fall') {
+  if (eventPayload.kind === 'death' || eventPayload.kind === 'fall') {
     db.codexEntities[bookId] = mockEntityList(db, bookId).map((item) =>
       item.id === entity.id
-        ? { ...item, status: payload.kind === 'death' ? 'dead' : 'destroyed', updatedAt: now() }
+        ? {
+            ...item,
+            status: eventPayload.kind === 'death' ? 'dead' : 'destroyed',
+            updatedAt: now(),
+          }
         : item,
     );
   }
@@ -798,6 +1090,12 @@ const mockApi: typeof tauriApi = {
       status: input.status ?? 'active',
       isPinned: input.isPinned ?? false,
       source: 'manual',
+      bio: input.bio ?? '',
+      imageRef: input.imageRef ?? null,
+      prototype: input.prototype ?? '',
+      factionId: input.factionId ?? null,
+      lockedFields: JSON.stringify(input.lockedFields ?? []),
+      lastChapter: input.lastChapter ?? null,
       createdAt: now(),
       updatedAt: now(),
     };
@@ -916,6 +1214,11 @@ const mockApi: typeof tauriApi = {
       note: input.note ?? '',
       fromChapter: input.fromChapter ?? 0,
       toChapter: null,
+      fromChapterId: input.fromChapterId ?? null,
+      toChapterId: input.toChapterId ?? null,
+      isSecret: input.isSecret ?? false,
+      evidence: input.evidence ?? '',
+      locked: false,
       createdAt: now(),
       updatedAt: now(),
     };
@@ -1009,100 +1312,525 @@ const mockApi: typeof tauriApi = {
     );
     saveMock(db);
   },
-  extractCodex: async (bookId, chapterId, chapterContent) => {
+  extractCodex: async (bookId, chapterId) => {
     const db = loadMock();
-    // 提取走自己的槽位默认模型，不跟随聊天面板的手动选择。
-    const slotModelId = db.modelPreferences.extract;
-    const picked =
-      pickMockModel(db, slotModelId) ?? pickMockModel(db, null);
-    if (!picked) {
-      throw { code: 'missing_model', message: '还没有配置模型，请先到设置页添加' };
-    }
-    if (!picked.group.provider.hasApiKey) {
-      throw {
-        code: 'invalid_key',
-        message: `供应商「${picked.group.provider.name}」没有可用的 API Key`,
-      };
-    }
-    if (!chapterContent.trim()) {
+    const chapter = Object.values(db.chapters)
+      .flat()
+      .find((item) => item.id === chapterId);
+    if (!chapter?.content?.trim()) {
       throw { code: 'validation', message: '本章还没有正文，无法提取设定' };
     }
-    const chapter = Object.values(db.chapters)
-      .flat()
-      .find((item) => item.id === chapterId);
-    const chapterNumber = (chapter?.orderIndex ?? 0) + 1;
-    const drafts: CodexProposal['payload'][] = [
+    // 预览环境没有真实模型：模拟「新实体进待确认、摘要自动入账」的行为。
+    const pending: CodexProposal[] = [
       {
-        type: 'entity',
-        category: 'character',
-        name: '雪夜来客',
-        aliases: [],
-        summary: '本章门口出现的新人物，身份未明',
-      },
-      {
-        type: 'event',
-        entityName: '雪夜来客',
-        kind: 'join',
-        title: '首次登场',
-        detail: '在雪夜抵达主角住处',
-        chapterIndex: chapterNumber,
-        storyTime: '',
+        id: newId(),
+        bookId,
+        payload: {
+          type: 'entity',
+          category: 'character',
+          name: '雪夜来客',
+          aliases: [],
+          summary: '本章门口出现的新人物，身份未明',
+        },
+        evidence: '走廊尽头传来脚步声',
+        duplicateOf: null,
+        status: 'pending',
+        source: 'extract',
+        createdAt: now(),
+        updatedAt: now(),
       },
     ];
-    const list = db.codexProposals[bookId] ?? [];
-    const inserted: CodexProposal[] = drafts.map((payload, index) => ({
-      id: newId(),
-      bookId,
-      payload,
-      evidence: index === 0 ? '走廊尽头传来脚步声' : '恰好停在门外',
-      duplicateOf: null,
-      status: 'pending',
-      source: 'extract',
-      createdAt: now(),
-      updatedAt: now(),
-    }));
-    db.codexProposals[bookId] = [...list, ...inserted];
+    db.codexProposals[bookId] = [...(db.codexProposals[bookId] ?? []), ...pending];
     saveMock(db);
-    return inserted;
+    return { pending, posted: 1, dropped: 0 } satisfies CodexExtractResult;
   },
+  generateChapterPlan: async (bookId, chapterId, intent) => {
+    void bookId;
+    return {
+      chapterId,
+      bookId,
+      intent: intent ?? '',
+      goal: '查明青铜短剑的来历',
+      cast: [],
+      locationId: null,
+      threads: [],
+      endingMood: '压抑',
+      conflicts: '[]',
+      updatedAt: now(),
+    };
+  },
+  codexInbox: async (bookId) => {
+    void bookId;
+    return [];
+  },
+  undoCodexLedger: async () => {},
+  undoCodexChapter: async () => 0,
+  keepCodexChapter: async () => 0,
+  suppressCodexProposal: async () => {},
+  codexChapterSummaries: async (bookId) =>
+    Object.values(loadMock().codexSummaries[bookId] ?? {}).flat(),
   codexPreview: async (bookId, chapterId, tailText) => {
-    const db = loadMock();
-    const chapter = Object.values(db.chapters)
-      .flat()
-      .find((item) => item.id === chapterId);
-    const chapterNumber = (chapter?.orderIndex ?? 0) + 1;
-    const tail = tailText.toLowerCase();
-    const bundles = mockEntityList(db, bookId)
-      .filter(
-        (entity) =>
-          entity.isPinned ||
-          tail.includes(entity.name.toLowerCase()) ||
-          entity.aliases.some((alias) => tail.includes(alias.toLowerCase())),
-      )
-      .map((entity) => {
-        const relations = (db.codexRelations[bookId] ?? []).filter(
-          (relation) =>
-            relation.toChapter === null &&
-            (relation.fromId === entity.id || relation.toId === entity.id),
-        );
-        const events = (db.codexEvents[bookId] ?? [])
-          .filter(
-            (event) =>
-              event.entityId === entity.id &&
-              (event.chapterIndex === null || event.chapterIndex <= chapterNumber),
-          )
-          .slice(-3);
-        return {
-          entity,
-          entries: (db.codexEntries[bookId] ?? []).filter(
-            (entry) => entry.entityId === entity.id,
-          ),
-          relations,
-          events,
-        };
-      });
-    return { bundles, block: bundles.map((bundle) => bundle.entity.name).join('\n') };
+    // 预览环境没有装配管线：返回空 Brief，界面显示空态。
+    void bookId;
+    void chapterId;
+    void tailText;
+    return {
+      brief: {
+        cornerstone: [],
+        facts: [],
+        threads: [],
+        knowledge: { known: [], unknown: [] },
+        recap: { previousSummary: null, previousMood: null, volumeGoal: null, volumeTone: null },
+        plan: null,
+        fresh: [],
+      },
+      style: '',
+      tokens: { system: 0, style: 0, cornerstone: 0, facts: 0, threads: 0, recapPlan: 0, tail: 0 },
+      dropped: [],
+    };
   },
+  // ---------- mock 账本 ----------
+  codexAliases: async (bookId) => loadMock().codexAliases[bookId] ?? [],
+  saveCodexAlias: async (bookId, input) => {
+    const db = loadMock();
+    const alias = input.alias.trim();
+    if (!alias) throw { code: 'validation', message: '别名不能为空' };
+    if (!mockEntityList(db, bookId).some((entity) => entity.id === input.entityId)) {
+      throw { code: 'validation', message: '实体不存在' };
+    }
+    const list = db.codexAliases[bookId] ?? [];
+    if (list.some((item) => item.alias === alias && item.id !== input.id)) {
+      throw { code: 'validation', message: `别名「${alias}」已存在于这本书` };
+    }
+    const record: CodexAlias = {
+      id: input.id ?? newId(),
+      bookId,
+      entityId: input.entityId,
+      alias,
+      createdAt: now(),
+    };
+    db.codexAliases[bookId] = [
+      ...list.filter((item) => item.id !== record.id),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  deleteCodexAlias: async (id) => {
+    const db = loadMock();
+    for (const bookId of Object.keys(db.codexAliases)) {
+      db.codexAliases[bookId] = db.codexAliases[bookId].filter((item) => item.id !== id);
+    }
+    saveMock(db);
+  },
+  codexFacts: async (bookId) => loadMock().codexFacts[bookId] ?? [],
+  saveCodexFact: async (bookId, input) => {
+    const db = loadMock();
+    const text = input.text.trim();
+    if (!text) throw { code: 'validation', message: '事实内容不能为空' };
+    const max = (input.facet ?? 'detail') === 'rule' ? 150 : 80;
+    if ([...text].length > max) {
+      throw { code: 'validation', message: `事实内容不能超过 ${max} 字` };
+    }
+    const list = db.codexFacts[bookId] ?? [];
+    const existing = input.id ? list.find((item) => item.id === input.id) : undefined;
+    const record: CodexFact = existing
+      ? {
+          ...existing,
+          entityId: input.entityId ?? null,
+          text,
+          facet: input.facet ?? existing.facet,
+          slot: input.slot ?? null,
+          fromChapterId: input.fromChapterId ?? existing.fromChapterId,
+          toChapterId: input.toChapterId ?? existing.toChapterId,
+          evidence: input.evidence ?? existing.evidence,
+          locked: input.locked ?? existing.locked,
+          isPinned: input.isPinned ?? existing.isPinned,
+          updatedAt: now(),
+        }
+      : {
+          id: newId(),
+          bookId,
+          entityId: input.entityId ?? null,
+          text,
+          facet: input.facet ?? 'detail',
+          slot: input.slot ?? null,
+          limits: input.limits ?? null,
+          fromChapterId: input.fromChapterId ?? null,
+          toChapterId: input.toChapterId ?? null,
+          sourceChapterId: null,
+          evidence: input.evidence ?? '',
+          origin: 'manual',
+          locked: input.locked ?? false,
+          isPinned: input.isPinned ?? false,
+          createdAt: now(),
+          updatedAt: now(),
+        };
+    db.codexFacts[bookId] = [
+      ...list.filter((item) => item.id !== record.id),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  deleteCodexFact: async (id) => {
+    const db = loadMock();
+    for (const bookId of Object.keys(db.codexFacts)) {
+      db.codexFacts[bookId] = db.codexFacts[bookId].filter((item) => item.id !== id);
+    }
+    saveMock(db);
+  },
+  codexStates: async (bookId) => loadMock().codexStates[bookId] ?? [],
+  saveCodexState: async (bookId, input) => {
+    const db = loadMock();
+    const list = db.codexStates[bookId] ?? [];
+    const existing = input.id ? list.find((item) => item.id === input.id) : undefined;
+    const record: CodexState = existing
+      ? {
+          ...existing,
+          entityId: input.entityId,
+          key: input.key,
+          value: input.value ?? '',
+          fromChapterId: input.fromChapterId ?? existing.fromChapterId,
+          toChapterId: input.toChapterId ?? existing.toChapterId,
+          evidence: input.evidence ?? existing.evidence,
+          locked: input.locked ?? existing.locked,
+          updatedAt: now(),
+        }
+      : {
+          id: newId(),
+          bookId,
+          entityId: input.entityId,
+          key: input.key,
+          value: input.value ?? '',
+          fromChapterId: input.fromChapterId ?? null,
+          toChapterId: input.toChapterId ?? null,
+          evidence: input.evidence ?? '',
+          origin: 'manual',
+          locked: input.locked ?? false,
+          createdAt: now(),
+          updatedAt: now(),
+        };
+    db.codexStates[bookId] = [
+      ...list.filter((item) => item.id !== record.id),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  deleteCodexState: async (id) => {
+    const db = loadMock();
+    for (const bookId of Object.keys(db.codexStates)) {
+      db.codexStates[bookId] = db.codexStates[bookId].filter((item) => item.id !== id);
+    }
+    saveMock(db);
+  },
+  codexThreads: async (bookId) => loadMock().codexThreads[bookId] ?? [],
+  saveCodexThread: async (bookId, input) => {
+    const db = loadMock();
+    const title = input.title.trim();
+    if (!title) throw { code: 'validation', message: '剧情线标题不能为空' };
+    const list = db.codexThreads[bookId] ?? [];
+    const existing = input.id ? list.find((item) => item.id === input.id) : undefined;
+    const record: CodexThread = existing
+      ? {
+          ...existing,
+          kind: input.kind ?? existing.kind,
+          title,
+          summary: input.summary ?? existing.summary,
+          parties: input.parties ?? existing.parties,
+          plantedChapterId: input.plantedChapterId ?? existing.plantedChapterId,
+          dueChapterId: input.dueChapterId ?? existing.dueChapterId,
+          status: input.status ?? existing.status,
+          lastBeatChapterId: input.lastBeatChapterId ?? existing.lastBeatChapterId,
+          deliveredChapterId: input.deliveredChapterId ?? existing.deliveredChapterId,
+          beats: input.beats ?? existing.beats,
+          updatedAt: now(),
+        }
+      : {
+          id: newId(),
+          bookId,
+          kind: input.kind ?? 'hook',
+          title,
+          summary: input.summary ?? '',
+          parties: input.parties ?? [],
+          plantedChapterId: input.plantedChapterId ?? null,
+          dueChapterId: input.dueChapterId ?? null,
+          status: input.status ?? 'open',
+          lastBeatChapterId: input.lastBeatChapterId ?? null,
+          deliveredChapterId: input.deliveredChapterId ?? null,
+          beats: input.beats ?? [],
+          createdAt: now(),
+          updatedAt: now(),
+        };
+    db.codexThreads[bookId] = [
+      ...list.filter((item) => item.id !== record.id),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  deleteCodexThread: async (id) => {
+    const db = loadMock();
+    for (const bookId of Object.keys(db.codexThreads)) {
+      db.codexThreads[bookId] = db.codexThreads[bookId].filter((item) => item.id !== id);
+    }
+    saveMock(db);
+  },
+  codexTimeline: async (bookId) => loadMock().codexTimeline[bookId] ?? [],
+  saveCodexTimeline: async (bookId, input) => {
+    const db = loadMock();
+    const list = db.codexTimeline[bookId] ?? [];
+    const existing = list.find((item) => item.chapterId === input.chapterId);
+    const record: CodexTimeline = {
+      chapterId: input.chapterId,
+      bookId,
+      storyTime: input.storyTime ?? existing?.storyTime ?? '',
+      events: input.events ?? existing?.events ?? '[]',
+      outcome: input.outcome ?? existing?.outcome ?? '',
+      updatedAt: now(),
+    };
+    db.codexTimeline[bookId] = [
+      ...list.filter((item) => item.chapterId !== input.chapterId),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  codexKnowledge: async (bookId) => {
+    const db = loadMock();
+    if (!(db.codexOptions[bookId]?.knowledgeEnabled ?? false)) return [];
+    return db.codexKnowledge[bookId] ?? [];
+  },
+  saveCodexKnowledge: async (bookId, input) => {
+    const db = loadMock();
+    const list = db.codexKnowledge[bookId] ?? [];
+    const existing = input.id ? list.find((item) => item.id === input.id) : undefined;
+    const record: CodexKnowledge = existing
+      ? {
+          ...existing,
+          knowerId: input.knowerId,
+          targetType: input.targetType,
+          targetId: input.targetId,
+          learnedChapterId: input.learnedChapterId ?? existing.learnedChapterId,
+          how: input.how ?? existing.how,
+          updatedAt: now(),
+        }
+      : {
+          id: newId(),
+          bookId,
+          knowerId: input.knowerId,
+          targetType: input.targetType,
+          targetId: input.targetId,
+          learnedChapterId: input.learnedChapterId ?? null,
+          how: input.how ?? 'seen',
+          createdAt: now(),
+          updatedAt: now(),
+        };
+    db.codexKnowledge[bookId] = [
+      ...list.filter((item) => item.id !== record.id),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  deleteCodexKnowledge: async (id) => {
+    const db = loadMock();
+    for (const bookId of Object.keys(db.codexKnowledge)) {
+      db.codexKnowledge[bookId] = db.codexKnowledge[bookId].filter((item) => item.id !== id);
+    }
+    saveMock(db);
+  },
+  codexChapterSummary: async (chapterId) => {
+    const db = loadMock();
+    for (const list of Object.values(db.codexSummaries)) {
+      const hit = list.find((item) => item.chapterId === chapterId);
+      if (hit) return hit;
+    }
+    return null;
+  },
+  saveCodexChapterSummary: async (bookId, input) => {
+    const db = loadMock();
+    if ([...input.summary.trim()].length > 300) {
+      throw { code: 'validation', message: '章摘要不能超过 300 字' };
+    }
+    const list = db.codexSummaries[bookId] ?? [];
+    const existing = list.find((item) => item.chapterId === input.chapterId);
+    const record: CodexChapterSummary = {
+      chapterId: input.chapterId,
+      bookId,
+      summary: input.summary,
+      endingMood: input.endingMood ?? existing?.endingMood ?? '',
+      threadsTouched: input.threadsTouched ?? existing?.threadsTouched ?? [],
+      updatedAt: now(),
+    };
+    db.codexSummaries[bookId] = [
+      ...list.filter((item) => item.chapterId !== input.chapterId),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  codexVolumePlans: async (bookId) => loadMock().codexVolumePlans[bookId] ?? [],
+  saveCodexVolumePlan: async (bookId, input) => {
+    const db = loadMock();
+    const title = input.title.trim();
+    if (!title) throw { code: 'validation', message: '卷计划标题不能为空' };
+    const list = db.codexVolumePlans[bookId] ?? [];
+    const existing = input.id ? list.find((item) => item.id === input.id) : undefined;
+    const record: CodexVolumePlan = existing
+      ? {
+          ...existing,
+          title,
+          fromChapterId: input.fromChapterId ?? existing.fromChapterId,
+          toChapterId: input.toChapterId ?? existing.toChapterId,
+          goal: input.goal ?? existing.goal,
+          plannedEnding: input.plannedEnding ?? existing.plannedEnding,
+          tone: input.tone ?? existing.tone,
+          updatedAt: now(),
+        }
+      : {
+          id: newId(),
+          bookId,
+          title,
+          fromChapterId: input.fromChapterId ?? null,
+          toChapterId: input.toChapterId ?? null,
+          goal: input.goal ?? '',
+          plannedEnding: input.plannedEnding ?? '',
+          tone: input.tone ?? '',
+          createdAt: now(),
+          updatedAt: now(),
+        };
+    db.codexVolumePlans[bookId] = [
+      ...list.filter((item) => item.id !== record.id),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  deleteCodexVolumePlan: async (id) => {
+    const db = loadMock();
+    for (const bookId of Object.keys(db.codexVolumePlans)) {
+      db.codexVolumePlans[bookId] = db.codexVolumePlans[bookId].filter(
+        (item) => item.id !== id,
+      );
+    }
+    saveMock(db);
+  },
+  codexChapterPlan: async (chapterId) => {
+    const db = loadMock();
+    for (const list of Object.values(db.codexChapterPlans)) {
+      const hit = list.find((item) => item.chapterId === chapterId);
+      if (hit) return hit;
+    }
+    return null;
+  },
+  saveCodexChapterPlan: async (bookId, input) => {
+    const db = loadMock();
+    const list = db.codexChapterPlans[bookId] ?? [];
+    const existing = list.find((item) => item.chapterId === input.chapterId);
+    const record: CodexChapterPlan = {
+      chapterId: input.chapterId,
+      bookId,
+      intent: input.intent ?? existing?.intent ?? '',
+      goal: input.goal ?? existing?.goal ?? '',
+      cast: input.cast ?? existing?.cast ?? [],
+      locationId: input.locationId ?? existing?.locationId ?? null,
+      threads: input.threads ?? existing?.threads ?? [],
+      endingMood: input.endingMood ?? existing?.endingMood ?? '',
+      conflicts: input.conflicts ?? existing?.conflicts ?? '[]',
+      updatedAt: now(),
+    };
+    db.codexChapterPlans[bookId] = [
+      ...list.filter((item) => item.chapterId !== input.chapterId),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  codexStyleProfile: async (bookId) => loadMock().codexStyleProfile[bookId] ?? null,
+  saveCodexStyleProfile: async (bookId, input) => {
+    const db = loadMock();
+    const existing = db.codexStyleProfile[bookId];
+    const record: CodexStyleProfile = {
+      bookId,
+      bannedWords: input.bannedWords ?? existing?.bannedWords ?? [],
+      mustKeep: input.mustKeep ?? existing?.mustKeep ?? [],
+      characterVoice: input.characterVoice ?? existing?.characterVoice ?? [],
+      updatedAt: now(),
+    };
+    db.codexStyleProfile[bookId] = record;
+    saveMock(db);
+    return record;
+  },
+  codexStyleSamples: async (bookId) => loadMock().codexStyleSamples[bookId] ?? [],
+  saveCodexStyleSample: async (bookId, input) => {
+    const db = loadMock();
+    const text = input.text.trim();
+    if (!text) throw { code: 'validation', message: '样章文本不能为空' };
+    if ([...text].length > 300) {
+      throw { code: 'validation', message: '样章文本不能超过 300 字' };
+    }
+    const list = db.codexStyleSamples[bookId] ?? [];
+    const active = input.active ?? false;
+    if (active && list.some((item) => item.active && item.id !== input.id)) {
+      throw { code: 'validation', message: '每本书只能启用一段样章，请先停用当前启用段' };
+    }
+    const existing = input.id ? list.find((item) => item.id === input.id) : undefined;
+    const record: CodexStyleSample = existing
+      ? {
+          ...existing,
+          text,
+          sourceChapterId: input.sourceChapterId ?? existing.sourceChapterId,
+          active,
+        }
+      : {
+          id: newId(),
+          bookId,
+          text,
+          sourceChapterId: input.sourceChapterId ?? null,
+          active,
+          createdAt: now(),
+        };
+    db.codexStyleSamples[bookId] = [
+      ...list.filter((item) => item.id !== record.id),
+      record,
+    ];
+    saveMock(db);
+    return record;
+  },
+  deleteCodexStyleSample: async (id) => {
+    const db = loadMock();
+    for (const bookId of Object.keys(db.codexStyleSamples)) {
+      db.codexStyleSamples[bookId] = db.codexStyleSamples[bookId].filter(
+        (item) => item.id !== id,
+      );
+    }
+    saveMock(db);
+  },
+  codexOptions: async (bookId) =>
+    loadMock().codexOptions[bookId] ?? { knowledgeEnabled: false },
+  saveCodexOptions: async (bookId, input) => {
+    const db = loadMock();
+    const record: CodexOptions = { knowledgeEnabled: input.knowledgeEnabled };
+    db.codexOptions[bookId] = record;
+    saveMock(db);
+    return record;
+  },
+  codexLegacyStyleEntries: async (bookId) =>
+    (loadMock().codexEntries[bookId] ?? []).filter((entry) => entry.kind === 'style'),
+  // 预览页无 Tauri 后端：埋点静默丢弃，指标返回空值。
+  logCodexMaintenance: async () => {},
+  codexMetrics: async (bookId) => ({
+    postedTotal: 0,
+    undoneTotal: 0,
+    pendingExtract: 0,
+    autoPostRate: 0,
+    undoRate: 0,
+    inboxBacklog: (loadMock().codexProposals[bookId] ?? []).filter((p) => p.status === 'pending')
+      .length,
+    maintenance: [],
+  }),
   generateStream: async (generationId, request, onDelta, onStep) => {
     const db = loadMock();
     const picked = pickMockModel(db, request.modelId);

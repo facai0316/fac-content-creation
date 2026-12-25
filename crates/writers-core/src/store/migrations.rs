@@ -41,6 +41,21 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "app_settings",
         sql: include_str!("../../migrations/0006_app_settings.sql"),
     },
+    Migration {
+        version: 7,
+        name: "codex_ledger",
+        sql: include_str!("../../migrations/0007_codex_ledger.sql"),
+    },
+    Migration {
+        version: 8,
+        name: "writeback",
+        sql: include_str!("../../migrations/0008_writeback.sql"),
+    },
+    Migration {
+        version: 9,
+        name: "metrics",
+        sql: include_str!("../../migrations/0009_metrics.sql"),
+    },
 ];
 
 pub fn current_version(conn: &Connection) -> AppResult<i32> {

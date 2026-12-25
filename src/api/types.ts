@@ -202,10 +202,19 @@ export interface CodexEntity {
   category: CodexCategory;
   name: string;
   aliases: string[];
+  /** 一句话简介（不超过 30 字）。 */
   summary: string;
   status: string;
   isPinned: boolean;
   source: string;
+  /** 人物/组织小传。 */
+  bio: string;
+  imageRef: string | null;
+  prototype: string;
+  factionId: string | null;
+  /** 锁定字段的 JSON 数组（原文 JSON）。 */
+  lockedFields: string;
+  lastChapter: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -218,6 +227,12 @@ export interface CodexEntityInput {
   summary?: string | null;
   status?: string | null;
   isPinned?: boolean;
+  bio?: string | null;
+  imageRef?: string | null;
+  prototype?: string | null;
+  factionId?: string | null;
+  lockedFields?: string[] | null;
+  lastChapter?: number | null;
 }
 
 export interface CodexEntry {
@@ -260,6 +275,13 @@ export interface CodexRelation {
   note: string;
   fromChapter: number;
   toChapter: number | null;
+  /** 起始生效章节 id（含），NULL = 从头生效。 */
+  fromChapterId: string | null;
+  /** 最后生效章节 id（含）；NULL = 一直生效。 */
+  toChapterId: string | null;
+  isSecret: boolean;
+  evidence: string;
+  locked: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -272,6 +294,13 @@ export interface CodexRelationInput {
   kind: string;
   note?: string | null;
   fromChapter?: number | null;
+  /** 章节区间（章节 id 口径）：给了 from 时覆盖旧章号。 */
+  fromChapterId?: string | null;
+  toChapterId?: string | null;
+  isSecret?: boolean;
+  /** 锁定开关（缺省保持不变）；锁定的关系不能被提案修改或删除。 */
+  locked?: boolean;
+  evidence?: string | null;
 }
 
 export interface CodexEvent {
@@ -311,7 +340,16 @@ export interface CodexBundle {
 
 /** AI 提案载荷：实体引用一律用名字，确认物化时解析为 id。 */
 export type CodexProposalPayload =
-  | { type: 'entity'; category: CodexCategory; name: string; aliases: string[]; summary: string }
+  | {
+      type: 'entity';
+      category: CodexCategory;
+      name: string;
+      aliases: string[];
+      summary: string;
+      bio?: string;
+      /** 来源章号：物化时 first_chapter / last_chapter 记为该章顺序号。 */
+      chapter?: number;
+    }
   | {
       type: 'entry';
       entityName: string;
@@ -330,6 +368,8 @@ export type CodexProposalPayload =
       kind: string;
       note: string;
       fromChapter: number;
+      isSecret?: boolean;
+      evidence?: string;
     }
   | {
       type: 'event';
@@ -339,6 +379,63 @@ export type CodexProposalPayload =
       detail: string;
       chapterIndex: number | null;
       storyTime: string;
+    }
+  /** 新增原子事实：entityName 为空表示全书级事实。 */
+  | {
+      type: 'fact';
+      entityName: string;
+      text: string;
+      facet: string;
+      slot?: string | null;
+      fromChapter: number;
+      evidence: string;
+    }
+  /** 关闭既有事实：实体 + 文本定位，toChapter 为最后生效章号（含）。 */
+  | {
+      type: 'fact_close';
+      entityName: string;
+      text: string;
+      toChapter: number;
+      evidence: string;
+    }
+  /** 状态推进：同实体同 key 的旧记录由物化自动关闭。 */
+  | {
+      type: 'state';
+      entityName: string;
+      key: string;
+      value: string;
+      fromChapter: number;
+      evidence: string;
+    }
+  /** 新建剧情线：parties 是实体名列表。 */
+  | {
+      type: 'thread';
+      kind: string;
+      title: string;
+      summary: string;
+      parties: string[];
+      plantedChapter: number;
+      evidence: string;
+    }
+  /** 剧情线推进：按标题定位线，追加一拍。 */
+  | { type: 'thread_beat'; title: string; chapter: number; note: string; evidence: string }
+  /** 章摘要：threadsTouched 是剧情线标题列表。 */
+  | {
+      type: 'summary';
+      chapter: number;
+      summary: string;
+      endingMood: string;
+      threadsTouched: string[];
+      evidence: string;
+    }
+  /** 时间线（每章一行）：故事内时间、事件列表与不可逆变化。 */
+  | {
+      type: 'timeline';
+      chapter: number;
+      storyTime: string;
+      events: string[];
+      outcome: string;
+      evidence: string;
     }
   /** 编辑既有设定：只提交要改的字段，null = 保持不变。 */
   | {
@@ -400,8 +497,394 @@ export interface CodexProposalDecision {
   patch?: CodexProposalPayload | null;
 }
 
-/** 右栏「注入预览」：本章将被注入的整包 + 最终文本块。 */
+/** 定稿抽取结果：新增类直接入账（收件箱），例外三类留在待确认队列。 */
+export interface CodexExtractResult {
+  pending: CodexProposal[];
+  /** 自动入账条数（收件箱记录）。 */
+  posted: number;
+  /** 原句核对 / 去重 / 屏蔽丢弃的条数。 */
+  dropped: number;
+}
+
+/** 收件箱单条入账记录。 */
+export interface CodexLedgerEntry {
+  id: string;
+  chapterId: string | null;
+  kind: string;
+  summary: string;
+  /** 提案载荷里的原句，收件箱展示用。 */
+  evidence: string;
+  status: string;
+  createdAt: string;
+}
+
+/** 收件箱按章分组：超过 10 章未处理标记 stale（待查），不阻塞续写。 */
+export interface CodexInboxGroup {
+  chapterId: string;
+  chapterNo: number;
+  stale: boolean;
+  entries: CodexLedgerEntry[];
+}
+
+/** 维护耗时埋点分项：处理提案 / 改作战图 / 核时间线 / 文风页（08 阶段口径）。 */
+export type CodexMaintenanceSurface = 'proposal' | 'plan' | 'timeline' | 'style';
+
+/** 一章的维护耗时分项（秒）。 */
+export interface CodexMaintenanceRow {
+  chapterId: string;
+  chapterNo: number;
+  proposalSecs: number;
+  planSecs: number;
+  timelineSecs: number;
+  styleSecs: number;
+  totalSecs: number;
+}
+
+/** 实测指标统计（08 阶段）：埋点聚合 + 次指标。 */
+export interface CodexMetrics {
+  postedTotal: number;
+  undoneTotal: number;
+  pendingExtract: number;
+  autoPostRate: number;
+  undoRate: number;
+  inboxBacklog: number;
+  maintenance: CodexMaintenanceRow[];
+}
+
+/** 一条知情记录：谁 + 知道/不知道什么（已解析为可读文本）。 */
+export interface CodexKnowledgeLine {
+  who: string;
+  target: string;
+}
+
+/** 知情边界：出场角色已知道的目标 + 尚不知情的相关出场人物。 */
+export interface CodexKnowledgeBoundary {
+  known: CodexKnowledgeLine[];
+  unknown: CodexKnowledgeLine[];
+}
+
+/** 前情：上一章摘要与情绪落点、当前卷目标与基调。 */
+export interface CodexRecap {
+  previousSummary: string | null;
+  previousMood: string | null;
+  volumeGoal: string | null;
+  volumeTone: string | null;
+}
+
+/** 本章作战图：实体与剧情线已解析为名字。 */
+export interface CodexChapterPlanBrief {
+  intent: string;
+  goal: string;
+  cast: string[];
+  location: string | null;
+  threads: string[];
+  endingMood: string;
+}
+
+/** 按出场实体分组的事实：一句话简介 + 当前有效事实/状态/一跳关系。 */
+export interface CodexEntityFacts {
+  entityId: string;
+  name: string;
+  category: CodexCategory;
+  summary: string;
+  facts: CodexFact[];
+  states: CodexState[];
+  relations: CodexRelation[];
+}
+
+/** 分层装配结果（续写与右栏预览同源）。 */
+export interface CodexBrief {
+  cornerstone: CodexFact[];
+  facts: CodexEntityFacts[];
+  threads: CodexThread[];
+  knowledge: CodexKnowledgeBoundary;
+  recap: CodexRecap;
+  plan: CodexChapterPlanBrief | null;
+  /** 本章新生效的事实与状态。 */
+  fresh: string[];
+}
+
+/** 逐层 token 估算。 */
+export interface CodexBriefTokens {
+  system: number;
+  style: number;
+  cornerstone: number;
+  facts: number;
+  threads: number;
+  recapPlan: number;
+  tail: number;
+}
+
+/** 右栏预览：Brief + 文风段 + 逐层 token + 被裁掉的条目。 */
 export interface CodexPreview {
-  bundles: CodexBundle[];
-  block: string;
+  brief: CodexBrief;
+  /** 文风段正文（空 = 未配置或全部被预算裁掉）。 */
+  style: string;
+  tokens: CodexBriefTokens;
+  dropped: string[];
+}
+
+// ---------- 账本（0007）----------
+
+export interface CodexAlias {
+  id: string;
+  bookId: string;
+  entityId: string;
+  alias: string;
+  createdAt: string;
+}
+
+export interface CodexAliasInput {
+  id?: string | null;
+  entityId: string;
+  alias: string;
+}
+
+export interface CodexFact {
+  id: string;
+  bookId: string;
+  /** NULL = 全书级事实。 */
+  entityId: string | null;
+  text: string;
+  facet: string;
+  /** 同类替换分组；NULL 不替换。 */
+  slot: string | null;
+  /** JSON 或 NULL（原文 JSON）。 */
+  limits: string | null;
+  fromChapterId: string | null;
+  toChapterId: string | null;
+  sourceChapterId: string | null;
+  evidence: string;
+  origin: string;
+  locked: boolean;
+  isPinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CodexFactInput {
+  id?: string | null;
+  entityId?: string | null;
+  text: string;
+  facet?: string;
+  slot?: string | null;
+  limits?: string | null;
+  fromChapterId?: string | null;
+  toChapterId?: string | null;
+  evidence?: string | null;
+  locked?: boolean;
+  isPinned?: boolean;
+}
+
+export interface CodexState {
+  id: string;
+  bookId: string;
+  entityId: string;
+  key: string;
+  value: string;
+  fromChapterId: string | null;
+  toChapterId: string | null;
+  evidence: string;
+  origin: string;
+  locked: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CodexStateInput {
+  id?: string | null;
+  entityId: string;
+  key: string;
+  value?: string | null;
+  fromChapterId?: string | null;
+  toChapterId?: string | null;
+  evidence?: string | null;
+  locked?: boolean;
+}
+
+/** 剧情线上的一拍：章 id + 一句话推进记录。 */
+export interface CodexThreadBeat {
+  chapterId: string | null;
+  note: string;
+}
+
+export interface CodexThread {
+  id: string;
+  bookId: string;
+  kind: string;
+  title: string;
+  summary: string;
+  parties: string[];
+  plantedChapterId: string | null;
+  /** 唯一排期字段；NULL = 不排期，只做长期未推进提示。 */
+  dueChapterId: string | null;
+  status: string;
+  lastBeatChapterId: string | null;
+  deliveredChapterId: string | null;
+  beats: CodexThreadBeat[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CodexThreadInput {
+  id?: string | null;
+  kind?: string;
+  title: string;
+  summary?: string | null;
+  parties?: string[] | null;
+  plantedChapterId?: string | null;
+  dueChapterId?: string | null;
+  status?: string;
+  lastBeatChapterId?: string | null;
+  deliveredChapterId?: string | null;
+  beats?: CodexThreadBeat[] | null;
+}
+
+export interface CodexTimeline {
+  chapterId: string;
+  bookId: string;
+  storyTime: string;
+  /** JSON 数组原文（事件项结构沿用旧事件字段）。 */
+  events: string;
+  outcome: string;
+  updatedAt: string;
+}
+
+export interface CodexTimelineInput {
+  chapterId: string;
+  storyTime?: string | null;
+  /** JSON 数组原文；为空表示清空或保持（由调用方决定）。 */
+  events?: string | null;
+  outcome?: string | null;
+}
+
+export interface CodexKnowledge {
+  id: string;
+  bookId: string;
+  knowerId: string;
+  targetType: string;
+  targetId: string;
+  learnedChapterId: string | null;
+  how: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CodexKnowledgeInput {
+  id?: string | null;
+  knowerId: string;
+  targetType: string;
+  targetId: string;
+  learnedChapterId?: string | null;
+  how?: string;
+}
+
+export interface CodexChapterSummary {
+  chapterId: string;
+  bookId: string;
+  summary: string;
+  endingMood: string;
+  threadsTouched: string[];
+  updatedAt: string;
+}
+
+export interface CodexChapterSummaryInput {
+  chapterId: string;
+  summary: string;
+  endingMood?: string | null;
+  threadsTouched?: string[] | null;
+}
+
+export interface CodexVolumePlan {
+  id: string;
+  bookId: string;
+  title: string;
+  fromChapterId: string | null;
+  toChapterId: string | null;
+  goal: string;
+  plannedEnding: string;
+  tone: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CodexVolumePlanInput {
+  id?: string | null;
+  title: string;
+  fromChapterId?: string | null;
+  toChapterId?: string | null;
+  goal?: string | null;
+  plannedEnding?: string | null;
+  tone?: string | null;
+}
+
+export interface CodexChapterPlan {
+  chapterId: string;
+  bookId: string;
+  intent: string;
+  goal: string;
+  cast: string[];
+  locationId: string | null;
+  threads: string[];
+  endingMood: string;
+  /** 写前检查结果（JSON 数组原文）。 */
+  conflicts: string;
+  updatedAt: string;
+}
+
+export interface CodexChapterPlanInput {
+  chapterId: string;
+  intent?: string | null;
+  goal?: string | null;
+  cast?: string[] | null;
+  locationId?: string | null;
+  threads?: string[] | null;
+  endingMood?: string | null;
+  conflicts?: string | null;
+}
+
+/** 角色语音：文风档案里每个角色的语气与口头禅。 */
+export interface CodexCharacterVoice {
+  entityId?: string | null;
+  style: string;
+  catchphrase: string;
+}
+
+export interface CodexStyleProfile {
+  bookId: string;
+  bannedWords: string[];
+  mustKeep: string[];
+  characterVoice: CodexCharacterVoice[];
+  updatedAt: string;
+}
+
+export interface CodexStyleProfileInput {
+  bannedWords?: string[] | null;
+  mustKeep?: string[] | null;
+  characterVoice?: CodexCharacterVoice[] | null;
+}
+
+export interface CodexStyleSample {
+  id: string;
+  bookId: string;
+  text: string;
+  sourceChapterId: string | null;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface CodexStyleSampleInput {
+  id?: string | null;
+  text: string;
+  sourceChapterId?: string | null;
+  active?: boolean;
+}
+
+/** 书级设定集选项（book.codex_options 的投影）。 */
+export interface CodexOptions {
+  knowledgeEnabled: boolean;
+}
+
+export interface CodexOptionsInput {
+  knowledgeEnabled: boolean;
 }

@@ -1,5 +1,6 @@
 import { NavLink } from 'react-router';
 import { Icon } from '@astryxdesign/core/Icon';
+import { Bot } from 'lucide-react';
 import {
   BookOpenIcon,
   ChartBarIcon,
@@ -7,12 +8,14 @@ import {
   MoonIcon,
   Squares2X2Icon,
   SunIcon,
+  SwatchIcon,
 } from '@heroicons/react/24/outline';
 import { useUiStore } from '../stores/uiStore';
 
 const TOP_ITEMS: { to: string; label: string; icon: typeof Squares2X2Icon }[] = [
   { to: '/workbench', label: '工作台', icon: Squares2X2Icon },
   { to: '/codex', label: '设定集', icon: BookOpenIcon },
+  { to: '/style', label: '文风', icon: SwatchIcon },
   { to: '/ops', label: '运营&数据', icon: ChartBarIcon },
 ];
 
@@ -54,7 +57,25 @@ function RailThemeToggle() {
   );
 }
 
-/** 右侧深色导航轨：主导航 + 底部设置与深浅色切换；选书入口在顶栏。 */
+/** 对话栏开合：栏展开时保持选中态。 */
+function RailChatToggle() {
+  const isOpen = useUiStore((state) => state.isChatOpen);
+  const label = isOpen ? '收起对话栏' : '展开对话栏';
+  return (
+    <button
+      type="button"
+      className={`rail-item${isOpen ? ' is-current' : ''}`}
+      data-label={label}
+      title={label}
+      aria-label={label}
+      aria-expanded={isOpen}
+      onClick={() => useUiStore.getState().toggleChat()}>
+      <Icon icon={Bot} size="sm" color="inherit" />
+    </button>
+  );
+}
+
+/** 右侧深色导航轨：主导航 + 底部对话开合、设置与深浅色切换；选书入口在顶栏。 */
 export function NavRail() {
   return (
     <nav className="rail" aria-label="主导航" data-tauri-drag-region>
@@ -63,6 +84,8 @@ export function NavRail() {
       ))}
 
       <div className="rail-spacer" />
+
+      <RailChatToggle />
       <div className="rail-sep" />
 
       <RailLink to="/settings" label="设置" icon={Cog6ToothIcon} />

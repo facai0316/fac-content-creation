@@ -31,7 +31,7 @@ import { api } from '../api/client';
 import { useEditorStore } from '../stores/editorStore';
 import type { ChapterQuote } from '../stores/editorStore';
 import { useUiStore } from '../stores/uiStore';
-import { useCodexStore } from '../stores/codexStore';
+import { useProposalStore } from '../stores/proposalStore';
 import { normalizeMarkdown } from '../lib/markdownText';
 import {
   ACTION_LABEL,
@@ -300,16 +300,16 @@ export function ChatPanel({
     ui.openList();
     navigate('/workbench');
   };
-  // 待确认提案数实时来自设定集 store：有提案就在 composer 上方挂常驻 Banner。
+  // 待确认提案数实时来自提案 store：有提案就在 composer 上方挂常驻 Banner。
   // 订阅引用稳定的 proposals 数组、过滤放渲染里——selector 里 filter 每次返回
   // 新数组，会让 useSyncExternalStore 判定快照永远在变，触发无限重渲染。
-  const proposals = useCodexStore((state) => state.proposals);
+  const proposals = useProposalStore((state) => state.proposals);
   const pendingProposalCount = proposals.filter(
     (proposal) => proposal.status === 'pending',
   ).length;
   // 提案数据随面板挂载即拉取：banner 不依赖「设定」页签是否打开过。
   // 与 ProposalSidePanel 的加载可能重复，两次全量拉取开销可接受。
-  const loadBook = useCodexStore((state) => state.loadBook);
+  const loadBook = useProposalStore((state) => state.loadBook);
   useEffect(() => {
     void loadBook(book.id);
   }, [book.id, loadBook]);

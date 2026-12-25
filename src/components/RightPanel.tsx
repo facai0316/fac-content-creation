@@ -21,7 +21,7 @@ import { ProposalSidePanel } from './ProposalSidePanel';
 
 const TABS: { key: SideTab; label: string }[] = [
   { key: 'outline', label: '章节' },
-  { key: 'codex', label: '设定' },
+  { key: 'codex', label: '作战图' },
   { key: 'proposals', label: '提案' },
 ];
 

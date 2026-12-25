@@ -2,6 +2,7 @@ import { Navigate, createHashRouter } from 'react-router';
 import { AppShell } from './layout/AppShell';
 import { WorkbenchPage } from './pages/WorkbenchPage';
 import { CodexPage } from './pages/CodexPage';
+import { StylePage } from './pages/StylePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { PlaceholderPage } from './pages/PlaceholderPage';
 
@@ -16,6 +17,7 @@ export const router = createHashRouter([
     children: [
       { path: 'workbench', handle: { label: '工作台' }, element: <WorkbenchPage /> },
       { path: 'codex', handle: { label: '设定集' }, element: <CodexPage /> },
+      { path: 'style', handle: { label: '文风' }, element: <StylePage /> },
       { path: 'ops', handle: { label: '运营 & 数据' }, element: <PlaceholderPage /> },
       { path: 'settings', handle: { label: '设置' }, element: <SettingsPage /> },
       { path: '*', element: <Navigate to="/workbench" replace /> },

@@ -22,7 +22,8 @@ pub mod codex;
 
 /// 讨论模式的 react 指导：只读查证设定与正文，不产出正文提交卡、不改设定。
 const CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨论创作。\
-回答简洁可用。提到设定相关的事实前，先用工具查询设定集核实；\
+回答简洁可用。提到设定相关的事实前，先用 search_facts / get_entity 查询设定集核实，\
+剧情线与时间线可用 list_threads / get_thread / get_timeline 查询；\
 需要核对正文细节时可用 grep_text / read_text 查看指定章节的正文。\
 讨论只是交流，不要提交正文卡，也不要提交设定提案；\
 产生的新设定与变更想法在回答里说明即可，由作者决定后再到搭设或全能模式落地。";
@@ -30,7 +31,8 @@ const CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨�
 /// 全能模式的 react 指导：装配全部工具，按作者意图自行选择提交方式。
 const OMNI_SYSTEM: &str = "你是中文小说写作助手，具备本应用的全部能力：\
 正文续写与改写（continue_writing / rewrite_text，提交卡由作者确认后进稿件）、\
-设定集提案（propose_codex 新增、edit_codex 修改、delete_codex 删除）与只读查询（search_codex / get_entity / graph_snapshot）、\
+设定集提案（propose_codex 新增、edit_codex 修改、delete_codex 删除）\
+与只读检索（search_facts / get_entity / get_thread / list_threads / get_timeline / who_knows）、\
 正文检索与读取（grep_text / read_text，可用 chapter 参数查看任意章节）。\
 按作者意图选择工具：要产出或修改正文就用提交卡（一轮只提交一张卡，提交即本轮完成），\
 要新增、修改或删除设定就分别用 propose_codex / edit_codex / delete_codex 提案，\
@@ -47,7 +49,8 @@ const WRITE_SYSTEM: &str = "你是中文小说写作助手，专注正文产出�
 定位方式三选一：anchor 给被替换的原文片段，或 start_line/end_line 按行定位（口径与 grep_text 一致），整章替换用 whole_chapter=true。\
 一轮只提交一张卡：续写卡或改写卡提交成功即本轮完成，立即结束回答，\
 不要再调用任何工具，也不要重复提交或在回答里复述正文。\
-动笔前可用 search_codex / get_entity / graph_snapshot 查询设定集核实事实，\
+动笔前可用 search_facts / get_entity 查询设定集核实事实，\
+剧情线与时间线可用 list_threads / get_thread / get_timeline 查询，\
 避免与设定矛盾；引用片段的前后文可用 grep_text 搜索或 read_text 按行号读取\
 （行号与引用块同一口径）；设定变更与提案不在码字模式处理，请作者到讨论模式进行。";
 
@@ -57,7 +60,7 @@ const REVIEW_SYSTEM: &str = "你是中文小说一致性审核助手。列出问
 
 /// 搭设模式的 react 指导：把世界观描述拆成提案逐条提交。
 const SETUP_SYSTEM: &str = "你是小说设定搭建助手。作者会给你一段世界观描述，\
-请先用 search_codex 了解已有设定避免重复，再调用 propose_codex 逐条提交提案\
+请先用 search_facts / get_entity 了解已有设定避免重复，再调用 propose_codex 逐条提交提案\
 （实体、关系、历程事件、关键条目），每条提案附一句话依据；\
 一批尽量完整，不要遗漏主要人物与势力。全部提交后，用一两句话总结提案数量与要点。";
 
@@ -627,19 +630,16 @@ impl AppContext {
             .clone()
             .unwrap_or_else(|| chapter_record.content.clone());
 
-        // 设定集注入：装配失败降级为空块，不阻断生成。
+        // 本章 Brief 装配：作战图、事实、剧情线、知情边界与文风段分层产出；
+        // 装配失败降级为空简报，不阻断生成。
         let codex_tail = format!(
             "{} {}",
             chapter_record.title,
             crate::agent::tail_slice(&content, crate::agent::TAIL_CHARS)
         );
-        let (_, codex_block) = self
-            .build_codex_block(
-                &request.book_id,
-                chapter_record.order_index + 1,
-                &codex_tail,
-            )
-            .unwrap_or_else(|_| (Vec::new(), String::new()));
+        let preview = self
+            .assemble_brief(&request.book_id, &chapter_record.id, &codex_tail)
+            .unwrap_or_default();
 
         let context = ChapterContext {
             book_title: book_record.title,
@@ -648,7 +648,8 @@ impl AppContext {
             chapter_index: chapter_record.order_index + 1,
             word_count: count_words(&content),
             chapter_content: content,
-            codex_block,
+            brief: preview.brief,
+            style: preview.style,
         };
         let messages = build_generation_messages(
             &context,
@@ -681,6 +682,7 @@ impl AppContext {
             &model_record,
             gateway,
             messages,
+            &context.style,
             Arc::clone(&token),
             on_delta,
             on_step,
@@ -747,6 +749,7 @@ impl AppContext {
         model_record: &model::ModelRecord,
         gateway: GenaiGateway,
         messages: Vec<crate::llm::ChatMessage>,
+        style: &str,
         token: Arc<AtomicBool>,
         on_delta: &mut dyn FnMut(&str),
         on_step: &mut dyn FnMut(AgentStep),
@@ -778,6 +781,8 @@ impl AppContext {
                 request.book_id
             )
         };
+        // 文风段排在纪律（react 指导）之后，一次会话内不变以便缓存。
+        let system = crate::codex::append_style(&system, style);
 
         // 工具失败会消耗轮次重试，步数给足避免模型被迫中途收尾；
         // 耗尽时前端有「轮次耗尽」提示，作者可点击继续。
@@ -1098,16 +1103,16 @@ fn assemble_tools(
 一轮只调用一次，提交即本轮完成。",
                 }),
             ];
-            tools.extend(codex::codex_read_tools(Arc::clone(&store)));
+            tools.extend(codex::codex_read_tools(Arc::clone(&store), chapter_no));
             tools.extend(text_tools(store, chapter_content, book_id, chapter_no));
             tools
         }
         GenerationAction::Chat | GenerationAction::Consistency => {
-            let mut tools = codex::codex_read_tools(Arc::clone(&store));
+            let mut tools = codex::codex_read_tools(Arc::clone(&store), chapter_no);
             tools.extend(text_tools(store, chapter_content, book_id, chapter_no));
             tools
         }
-        GenerationAction::Setup => codex::codex_agent_tools(store),
+        GenerationAction::Setup => codex::codex_agent_tools(store, chapter_no),
         GenerationAction::Omni => {
             let mut tools: Vec<Box<dyn AgentTool>> = vec![
                 Box::new(CardTool {
@@ -1124,7 +1129,7 @@ fn assemble_tools(
 一轮只调用一次，提交即本轮完成。",
                 }),
             ];
-            tools.extend(codex::codex_agent_tools(Arc::clone(&store)));
+            tools.extend(codex::codex_agent_tools(Arc::clone(&store), chapter_no));
             tools.extend(text_tools(store, chapter_content, book_id, chapter_no));
             tools
         }
@@ -1142,6 +1147,75 @@ struct GrepChapterTool {
     chapter_no: usize,
     /// 前端实时传来的本章正文（未落库的草稿也以它为准）。
     content: String,
+}
+
+#[cfg(test)]
+mod tool_assembly_tests {
+    use super::*;
+
+    /// 码字/讨论模式只装配只读检索 + 正文工具，任何提案类工具都不出现（04 验收）。
+    #[test]
+    fn write_and_chat_modes_have_no_proposal_tools() {
+        let store = Arc::new(Store::open_in_memory().expect("内存库初始化"));
+        for action in [
+            GenerationAction::Continue,
+            GenerationAction::Polish,
+            GenerationAction::Chat,
+            GenerationAction::Consistency,
+        ] {
+            let tools = assemble_tools(Arc::clone(&store), action, "", "b1", 1);
+            let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+            for proposal in ["propose_codex", "edit_codex", "delete_codex"] {
+                assert!(
+                    !names.contains(&proposal),
+                    "{action:?} 模式不应装配提案工具 {proposal}"
+                );
+            }
+        }
+    }
+
+    /// 码字模式装配完整新清单：提交卡 + 只读检索 + 正文工具。
+    #[test]
+    fn write_mode_assembles_new_read_tools() {
+        let store = Arc::new(Store::open_in_memory().expect("内存库初始化"));
+        let tools = assemble_tools(store, GenerationAction::Continue, "", "b1", 1);
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+        for expected in [
+            "continue_writing",
+            "rewrite_text",
+            "search_facts",
+            "get_entity",
+            "get_thread",
+            "list_threads",
+            "get_timeline",
+            "who_knows",
+            "grep_text",
+            "read_text",
+        ] {
+            assert!(names.contains(&expected), "码字模式应装配 {expected}");
+        }
+    }
+
+    /// 搭设/全能装配提案工具 + 新只读检索。
+    #[test]
+    fn setup_mode_assembles_proposal_and_read_tools() {
+        let store = Arc::new(Store::open_in_memory().expect("内存库初始化"));
+        let tools = assemble_tools(store, GenerationAction::Setup, "", "b1", 1);
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+        for expected in [
+            "propose_codex",
+            "edit_codex",
+            "delete_codex",
+            "search_facts",
+            "get_entity",
+            "get_thread",
+            "list_threads",
+            "get_timeline",
+            "who_knows",
+        ] {
+            assert!(names.contains(&expected), "搭设模式应装配 {expected}");
+        }
+    }
 }
 
 /// 每个匹配默认携带的上下文行数。
@@ -1458,9 +1532,12 @@ fn extract_partial_string(json: &str, key: &str) -> Option<String> {
 /// 把工具调用转成前端状态行标签：动词 + 入参里的关键名字。
 fn tool_step_label(name: &str, input: &str) -> String {
     const VERBS: &[(&str, &str)] = &[
-        ("search_codex", "查询设定集"),
+        ("search_facts", "查设定"),
         ("get_entity", "查看实体"),
-        ("graph_snapshot", "取图谱快照"),
+        ("get_thread", "查剧情线"),
+        ("list_threads", "列剧情线"),
+        ("get_timeline", "查时间线"),
+        ("who_knows", "查知情"),
         ("propose_codex", "提交提案"),
         ("grep_text", "查正文"),
         ("read_text", "读正文"),

@@ -1,31 +1,45 @@
 import { create } from 'zustand';
 import { api, errorMessage } from '../api/client';
 import type {
+  CodexAlias,
+  CodexAliasInput,
   CodexEntity,
   CodexEntityInput,
   CodexEntry,
   CodexEntryInput,
   CodexEvent,
   CodexEventInput,
+  CodexFact,
+  CodexFactInput,
+  CodexKnowledge,
+  CodexKnowledgeInput,
+  CodexOptions,
+  CodexOptionsInput,
   CodexPreview,
-  CodexProposal,
-  CodexProposalPayload,
   CodexRelation,
   CodexRelationInput,
+  CodexState,
+  CodexStateInput,
+  CodexThread,
+  CodexThreadInput,
 } from '../api/types';
 
-type CodexState = {
+type CodexStoreState = {
   /** 当前已加载的书；换书由 loadBook 重置。 */
   bookId: string | null;
   entities: CodexEntity[];
   entries: CodexEntry[];
   relations: CodexRelation[];
   events: CodexEvent[];
-  proposals: CodexProposal[];
+  aliases: CodexAlias[];
+  facts: CodexFact[];
+  states: CodexState[];
+  threads: CodexThread[];
+  knowledge: CodexKnowledge[];
+  options: CodexOptions | null;
   /** 本章注入预览：所见即所得「AI 现在知道什么」。 */
   preview: CodexPreview | null;
   isLoading: boolean;
-  isExtracting: boolean;
   error: string | null;
   loadBook: (bookId: string | null) => Promise<void>;
   loadPreview: (chapterId: string | null, tailText: string) => Promise<void>;
@@ -37,15 +51,17 @@ type CodexState = {
   deleteRelation: (id: string) => Promise<void>;
   saveEvent: (bookId: string, input: CodexEventInput) => Promise<CodexEvent>;
   deleteEvent: (id: string) => Promise<void>;
-  /** 提案确认/丢弃；确认后物化进正式表，全量刷新。 */
-  decideProposal: (
-    bookId: string,
-    proposalId: string,
-    confirmed: boolean,
-    patch?: CodexProposalPayload,
-  ) => Promise<void>;
-  /** 扫描本章提取设定提案（走 extract 槽位默认模型），返回提案数量。 */
-  extract: (bookId: string, chapterId: string, chapterContent: string) => Promise<number>;
+  saveAlias: (bookId: string, input: CodexAliasInput) => Promise<CodexAlias>;
+  deleteAlias: (id: string) => Promise<void>;
+  saveFact: (bookId: string, input: CodexFactInput) => Promise<CodexFact>;
+  deleteFact: (id: string) => Promise<void>;
+  saveState: (bookId: string, input: CodexStateInput) => Promise<CodexState>;
+  deleteState: (id: string) => Promise<void>;
+  saveThread: (bookId: string, input: CodexThreadInput) => Promise<CodexThread>;
+  deleteThread: (id: string) => Promise<void>;
+  saveKnowledge: (bookId: string, input: CodexKnowledgeInput) => Promise<CodexKnowledge>;
+  deleteKnowledge: (id: string) => Promise<void>;
+  saveOptions: (bookId: string, input: CodexOptionsInput) => Promise<CodexOptions>;
 };
 
 function resetBooks() {
@@ -55,31 +71,48 @@ function resetBooks() {
     entries: [],
     relations: [],
     events: [],
-    proposals: [],
+    aliases: [],
+    facts: [],
+    states: [],
+    threads: [],
+    knowledge: [],
+    options: null,
     preview: null,
   };
 }
 
 /**
- * 设定集 store：跟随当前书加载五类数据；候选确认与提取后整体刷新，
- * 保证右栏注入预览与设定集页看到的是同一份已确认状态。
+ * 设定集 store（事实与剧情账）：实体 / 条目 / 关系 / 事件 / 别名 / 事实 /
+ * 状态 / 剧情线 / 知情 / 书级选项，加本章注入预览。提案走 proposalStore，
+ * 作战图与章摘要走 chapterPlanStore，文风走 styleStore。
  */
-export const useCodexStore = create<CodexState>()((set, get) => {
+export const useCodexStore = create<CodexStoreState>()((set, get) => {
   const reload = async (bookId: string) => {
     try {
-      const [entities, entries, relations, events, proposals] = await Promise.all([
-        api.listCodexEntities(bookId),
-        api.listCodexEntries(bookId),
-        api.listCodexRelations(bookId),
-        api.listCodexEvents(bookId),
-        api.listCodexProposals(bookId),
-      ]);
+      const [entities, entries, relations, events, aliases, facts, states, threads, knowledge, options] =
+        await Promise.all([
+          api.listCodexEntities(bookId),
+          api.listCodexEntries(bookId),
+          api.listCodexRelations(bookId),
+          api.listCodexEvents(bookId),
+          api.codexAliases(bookId),
+          api.codexFacts(bookId),
+          api.codexStates(bookId),
+          api.codexThreads(bookId),
+          api.codexKnowledge(bookId),
+          api.codexOptions(bookId),
+        ]);
       set({
         entities,
         entries,
         relations,
         events,
-        proposals,
+        aliases,
+        facts,
+        states,
+        threads,
+        knowledge,
+        options,
         error: null,
       });
     } catch (err) {
@@ -87,10 +120,14 @@ export const useCodexStore = create<CodexState>()((set, get) => {
     }
   };
 
+  const saved = async <T>(bookId: string, value: T): Promise<T> => {
+    await reload(bookId);
+    return value;
+  };
+
   return {
     ...resetBooks(),
     isLoading: false,
-    isExtracting: false,
     error: null,
 
     loadBook: async (bookId) => {
@@ -117,11 +154,8 @@ export const useCodexStore = create<CodexState>()((set, get) => {
       }
     },
 
-    saveEntity: async (bookId, input) => {
-      const entity = await api.saveCodexEntity(bookId, input);
-      await reload(bookId);
-      return entity;
-    },
+    saveEntity: async (bookId, input) =>
+      saved(bookId, await api.saveCodexEntity(bookId, input)),
 
     deleteEntity: async (id) => {
       await api.deleteCodexEntity(id);
@@ -129,11 +163,8 @@ export const useCodexStore = create<CodexState>()((set, get) => {
       if (bookId) await reload(bookId);
     },
 
-    saveEntry: async (bookId, input) => {
-      const entry = await api.saveCodexEntry(bookId, input);
-      await reload(bookId);
-      return entry;
-    },
+    saveEntry: async (bookId, input) =>
+      saved(bookId, await api.saveCodexEntry(bookId, input)),
 
     deleteEntry: async (id) => {
       await api.deleteCodexEntry(id);
@@ -141,11 +172,8 @@ export const useCodexStore = create<CodexState>()((set, get) => {
       if (bookId) await reload(bookId);
     },
 
-    saveRelation: async (bookId, input) => {
-      const relation = await api.saveCodexRelation(bookId, input);
-      await reload(bookId);
-      return relation;
-    },
+    saveRelation: async (bookId, input) =>
+      saved(bookId, await api.saveCodexRelation(bookId, input)),
 
     deleteRelation: async (id) => {
       await api.deleteCodexRelation(id);
@@ -153,11 +181,8 @@ export const useCodexStore = create<CodexState>()((set, get) => {
       if (bookId) await reload(bookId);
     },
 
-    saveEvent: async (bookId, input) => {
-      const event = await api.saveCodexEvent(bookId, input);
-      await reload(bookId);
-      return event;
-    },
+    saveEvent: async (bookId, input) =>
+      saved(bookId, await api.saveCodexEvent(bookId, input)),
 
     deleteEvent: async (id) => {
       await api.deleteCodexEvent(id);
@@ -165,23 +190,55 @@ export const useCodexStore = create<CodexState>()((set, get) => {
       if (bookId) await reload(bookId);
     },
 
-    decideProposal: async (bookId, proposalId, confirmed, patch) => {
-      await api.decideCodexProposal(bookId, proposalId, {
-        confirmed,
-        patch: patch ?? null,
-      });
-      await reload(bookId);
+    saveAlias: async (bookId, input) =>
+      saved(bookId, await api.saveCodexAlias(bookId, input)),
+
+    deleteAlias: async (id) => {
+      await api.deleteCodexAlias(id);
+      const { bookId } = get();
+      if (bookId) await reload(bookId);
     },
 
-    extract: async (bookId, chapterId, chapterContent) => {
-      set({ isExtracting: true });
-      try {
-        const proposals = await api.extractCodex(bookId, chapterId, chapterContent);
-        await reload(bookId);
-        return proposals.length;
-      } finally {
-        set({ isExtracting: false });
-      }
+    saveFact: async (bookId, input) =>
+      saved(bookId, await api.saveCodexFact(bookId, input)),
+
+    deleteFact: async (id) => {
+      await api.deleteCodexFact(id);
+      const { bookId } = get();
+      if (bookId) await reload(bookId);
+    },
+
+    saveState: async (bookId, input) =>
+      saved(bookId, await api.saveCodexState(bookId, input)),
+
+    deleteState: async (id) => {
+      await api.deleteCodexState(id);
+      const { bookId } = get();
+      if (bookId) await reload(bookId);
+    },
+
+    saveThread: async (bookId, input) =>
+      saved(bookId, await api.saveCodexThread(bookId, input)),
+
+    deleteThread: async (id) => {
+      await api.deleteCodexThread(id);
+      const { bookId } = get();
+      if (bookId) await reload(bookId);
+    },
+
+    saveKnowledge: async (bookId, input) =>
+      saved(bookId, await api.saveCodexKnowledge(bookId, input)),
+
+    deleteKnowledge: async (id) => {
+      await api.deleteCodexKnowledge(id);
+      const { bookId } = get();
+      if (bookId) await reload(bookId);
+    },
+
+    saveOptions: async (bookId, input) => {
+      const options = await api.saveCodexOptions(bookId, input);
+      set({ options });
+      return options;
     },
   };
 });

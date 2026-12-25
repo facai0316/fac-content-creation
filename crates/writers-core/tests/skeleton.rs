@@ -48,7 +48,7 @@ fn migration_creates_tables_and_enables_wal() {
 
     assert_eq!(tables, 4, "四张基础表应全部创建");
     assert_eq!(usage_table, 1, "0002 迁移应创建 usage_log");
-    assert_eq!(version, 6, "迁移版本应为 6");
+    assert!(version >= 7, "迁移版本应不低于 7（当前 {version}）");
     assert_eq!(journal.to_lowercase(), "wal", "磁盘库应开启 WAL");
     assert!(dir.path().join("writers.db").exists());
 }

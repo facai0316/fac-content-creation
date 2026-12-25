@@ -13,6 +13,13 @@ const TYPE_LABEL: Record<CodexProposalPayload['type'], string> = {
   entry_close: '条目过期',
   relation: '关系变更',
   event: '新事件',
+  fact: '新事实',
+  fact_close: '事实过期',
+  state: '状态推进',
+  thread: '新剧情线',
+  thread_beat: '剧情推进',
+  summary: '章摘要',
+  timeline: '时间线',
   entity_edit: '改实体',
   entity_delete: '删实体',
   entry_edit: '改条目',
@@ -30,6 +37,13 @@ const TYPE_TONE: Record<CodexProposalPayload['type'], BadgeColor> = {
   entry_close: 'blue',
   relation: 'amber',
   event: 'pink',
+  fact: 'green',
+  fact_close: 'blue',
+  state: 'green',
+  thread: 'amber',
+  thread_beat: 'amber',
+  summary: 'pink',
+  timeline: 'pink',
   entity_edit: 'violet',
   entity_delete: 'red',
   entry_edit: 'green',
@@ -46,18 +60,25 @@ const SOURCE_LABEL: Record<string, string> = {
   manual: '手动',
 };
 
-/** 候选卡：AI 提案的确认入口。确认前可改核心字段，AI 的草稿不是终稿。 */
+/** 候选卡：AI 提案的确认入口。确认前可改核心字段，AI 的草稿不是终稿。
+    命中锁定规则时不可确认（lockedReason 说明原因），可丢弃或「以后不要再提」。 */
 export function CodexCandidateCard({
   proposal,
   duplicateName,
+  lockedReason,
   onConfirm,
   onDiscard,
+  onSuppress,
 }: {
   proposal: CodexProposal;
   /** duplicateOf 命中的已有实体名，用于「疑似已有实体」提示。 */
   duplicateName: string | null;
+  /** 命中锁定规则的原因；null 表示可确认。 */
+  lockedReason?: string | null;
   onConfirm: (patch: CodexProposalPayload) => void;
   onDiscard: () => void;
+  /** 「以后不要再提」：同一去重键的提案之后直接丢弃。 */
+  onSuppress?: () => void;
 }) {
   const payload = proposal.payload;
 
@@ -78,7 +99,7 @@ export function CodexCandidateCard({
     payload.type === 'relation' ? payload.relation : '',
   );
   // edit 类型的可编辑草稿：只预填 payload 里给出的字段，其余保持不变。
-  const [draft, setDraft] = useState<Record<string, string>>(() => {
+  const [draft, setDraft] = useState<Record<string, string>>((): Record<string, string> => {
     if (payload.type === 'entity_edit') {
       return {
         newName: payload.newName ?? '',
@@ -112,6 +133,14 @@ export function CodexCandidateCard({
         return { ...payload, relation };
       case 'event':
         return { ...payload, title, detail: content };
+      // 账本类提案确认前暂不开放字段编辑（02 阶段不加界面，07 阶段补齐）。
+      case 'fact':
+      case 'fact_close':
+      case 'state':
+      case 'thread':
+      case 'thread_beat':
+      case 'summary':
+        return payload;
       case 'entity_edit': {
         // 只回填 payload 里给出的字段：null 字段语义是「保持不变」。
         return {
@@ -330,6 +359,39 @@ export function CodexCandidateCard({
             </Text>
           ) : null}
         </>
+      ) : payload.type === 'fact' ? (
+        <>
+          <Text type="supporting" color="secondary">
+            {payload.entityName ? `实体：${payload.entityName}` : '全书级事实'}
+          </Text>
+          <Text type="supporting" color="secondary">「{payload.text}」</Text>
+        </>
+      ) : payload.type === 'fact_close' ? (
+        <Text type="supporting" color="secondary">
+          {payload.entityName ? `实体「${payload.entityName}」` : '全书'}的
+          「{payload.text}」将过期于第 {payload.toChapter} 章。
+        </Text>
+      ) : payload.type === 'state' ? (
+        <Text type="supporting" color="secondary">
+          实体：{payload.entityName} · {payload.key} = {payload.value}
+        </Text>
+      ) : payload.type === 'thread' ? (
+        <Text type="supporting" color="secondary">
+          新剧情线「{payload.title}」{payload.summary ? `：${payload.summary}` : ''}
+        </Text>
+      ) : payload.type === 'thread_beat' ? (
+        <Text type="supporting" color="secondary">
+          剧情线「{payload.title}」推进到第 {payload.chapter} 章：{payload.note}
+        </Text>
+      ) : payload.type === 'summary' ? (
+        <Text type="supporting" color="secondary">
+          第 {payload.chapter} 章摘要：{payload.summary}
+        </Text>
+      ) : payload.type === 'timeline' ? (
+        <Text type="supporting" color="secondary">
+          第 {payload.chapter} 章时间线：{payload.events.join('、')}
+          {payload.outcome ? `（不可逆变化：${payload.outcome}）` : ''}
+        </Text>
       ) : (
         // event_delete
         <Text type="supporting" color="secondary">
@@ -337,6 +399,11 @@ export function CodexCandidateCard({
         </Text>
       )}
 
+      {lockedReason ? (
+        <Text type="supporting" color="secondary">
+          不可确认：{lockedReason}
+        </Text>
+      ) : null}
       {duplicateName ? (
         <Text type="supporting" color="secondary">
           疑似已有实体「{duplicateName}」，确认会按上面的字段新建，同名会报错。
@@ -354,9 +421,13 @@ export function CodexCandidateCard({
           label={payload.type.endsWith('_delete') ? '确认删除' : '确认入库'}
           variant="primary"
           size="sm"
+          isDisabled={Boolean(lockedReason)}
           onClick={() => onConfirm(buildPatch())}
         />
         <Button label="丢弃" size="sm" onClick={onDiscard} />
+        {onSuppress ? (
+          <Button label="以后不要再提" size="sm" onClick={onSuppress} />
+        ) : null}
       </Stack>
     </Stack>
   );

@@ -332,7 +332,8 @@ pub fn describe_tools(tools: &[Box<dyn AgentTool>]) -> Value {
 
 // ---------- 右栏生成：上下文装配 ----------
 
-/// 喂给模型的本章上下文。大纲/设定集尚未建表，先用书名、作品简介与章节标题代替。
+/// 喂给模型的本章上下文。作战图、事实、剧情线与知情边界都装在
+/// `brief` 里，由 commands 层经 codex 装配器产出。
 #[derive(Debug, Clone)]
 pub struct ChapterContext {
     pub book_title: String,
@@ -341,16 +342,14 @@ pub struct ChapterContext {
     pub chapter_index: i64,
     pub word_count: i64,
     pub chapter_content: String,
-    /// 设定集注入块：常驻层 + 召回层装配好的文本，由 commands 层产出。
-    pub codex_block: String,
+    /// 本章装配简报（codex::Brief）。
+    pub brief: crate::codex::Brief,
+    /// 文风段正文（codex::style 渲染产出，空 = 未配置）。
+    pub style: String,
 }
 
 /// 正文尾部预算：够模型接上语气，又不至于把上下文窗口吃满。
 pub const TAIL_CHARS: usize = 2_000;
-
-const GENERATION_SYSTEM: &str = "你是中文小说写作助手，与作者共同创作。\
-只输出可以直接使用的正文或明确的问题清单；不要寒暄，不要复述任务，不要解释你的思路。\
-保持既定人称、语气与节奏，不擅自引入新设定。";
 
 /// 取正文尾部：按字符截断，尽量从段落开头开始，避免半句话。
 pub fn tail_slice(text: &str, max_chars: usize) -> &str {
@@ -416,7 +415,7 @@ fn task_instruction(action: GenerationAction, prompt: &str) -> String {
                 format!("\n作者提供的世界观描述：\n{prompt}")
             };
             format!(
-                "请把上面的世界观描述整理成结构化设定集：先用 search_codex 了解已有设定避免重复，\
+                "请把上面的世界观描述整理成结构化设定集：先用 search_facts / get_entity 了解已有设定避免重复，\
 再通过 propose_codex 逐条提交提案——实体（角色/势力/地点/物品/生物/概念）、实体间关系、\
 重要历程事件与关键条目，每条提案给出一句话依据；一批尽量完整，不要遗漏主要人物与势力。\
 全部提交后，用一两句话总结提出的提案数量与要点。{hint}"
@@ -425,7 +424,8 @@ fn task_instruction(action: GenerationAction, prompt: &str) -> String {
     }
 }
 
-/// 装配一次生成的消息列表：system + 历史 + 带上下文的 user。
+/// 装配一次生成的消息列表：system（纪律 + 文风占位）+ 历史 + 带分层
+/// Brief 的 user。文本结构由 codex::layers 统一渲染，续写与右栏预览同源。
 pub fn build_generation_messages(
     context: &ChapterContext,
     action: GenerationAction,
@@ -439,46 +439,34 @@ pub fn build_generation_messages(
     } else {
         tail
     };
-    let synopsis = context
-        .synopsis
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .unwrap_or("（未填写，按正文推断）");
-
-    let mut user = format!(
-        "【作品】《{title}》\n\
-         【设定摘要】{synopsis}\n",
-        title = context.book_title,
-    );
-
-    let codex = context.codex_block.trim();
-    if !codex.is_empty() {
-        user.push_str(&format!("【设定参考】\n{codex}\n"));
-    }
-
-    user.push_str(&format!(
-        "【当前章节】第 {index} 章 {chapter} · 已写 {words} 字\n\
-         【正文最近内容】\n{tail}\n",
+    let chapter_line = format!(
+        "第 {index} 章 {chapter} · 已写 {words} 字",
         index = context.chapter_index,
         chapter = context.chapter_title,
         words = context.word_count,
-    ));
-
-    if action == GenerationAction::Polish {
+    );
+    let task = task_instruction(action, prompt);
+    let polish = if action == GenerationAction::Polish {
         let target = selection
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .unwrap_or(tail);
-        user.push_str(&format!("【待润色片段】\n{target}\n"));
-    }
+        Some(target)
+    } else {
+        None
+    };
+    let render_ctx = crate::codex::RenderContext {
+        book_title: &context.book_title,
+        synopsis: context.synopsis.as_deref(),
+        chapter_line: &chapter_line,
+        tail,
+        polish,
+        task: &task,
+    };
 
-    user.push_str(&format!(
-        "【任务】\n{}",
-        task_instruction(action, prompt)
-    ));
-
-    let mut messages = vec![ChatMessage::system(GENERATION_SYSTEM)];
+    let mut messages = vec![ChatMessage::system(crate::codex::render_system(Some(
+        &context.style,
+    )))];
     for turn in history.iter().rev().take(6).rev() {
         let content = turn.content.trim();
         if content.is_empty() {
@@ -490,7 +478,10 @@ pub fn build_generation_messages(
             messages.push(ChatMessage::user(content));
         }
     }
-    messages.push(ChatMessage::user(user));
+    messages.push(ChatMessage::user(crate::codex::render_user(
+        &context.brief,
+        &render_ctx,
+    )));
     messages
 }
 
@@ -498,7 +489,7 @@ pub fn build_generation_messages(
 mod tests {
     use super::*;
     use crate::llm::{ChatRequest, ChatResponse, ModelGateway, ToolCallOut};
-    use crate::shared::dto::GenerationAction;
+    use crate::shared::dto::{CodexFactDto, CodexThreadDto, GenerationAction};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -828,7 +819,8 @@ mod tests {
             chapter_index: 2,
             word_count: 1_200,
             chapter_content: content.to_string(),
-            codex_block: String::new(),
+            brief: crate::codex::Brief::default(),
+            style: String::new(),
         }
     }
 
@@ -859,30 +851,91 @@ mod tests {
     }
 
     #[test]
-    fn codex_block_is_injected_between_synopsis_and_chapter() {
+    fn message_sections_follow_planned_order() {
+        // 分层 Brief 各节按计划顺序出现：作品 → 基石设定 → 本章刚发生变化 →
+        // 本章相关事实 → 待处理剧情线 → 知情边界 → 前情 → 本章计划 →
+        // 正文最近内容 → 任务。
         let mut ctx = context("沈砚推门进来。");
-        ctx.codex_block = "· 陈默（角色，别名：老陈）：雪夜来访的旧友。".to_string();
+        ctx.brief.cornerstone = vec![CodexFactDto {
+            id: "f1".to_string(),
+            book_id: "b1".to_string(),
+            entity_id: None,
+            text: "故事发生在架空王朝大梁".to_string(),
+            facet: "rule".to_string(),
+            slot: None,
+            limits: None,
+            from_chapter_id: None,
+            to_chapter_id: None,
+            source_chapter_id: None,
+            evidence: String::new(),
+            origin: "manual".to_string(),
+            locked: false,
+            is_pinned: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+        ctx.brief.fresh = vec!["沈砚：状态 目标→查清钥匙下落".to_string()];
+        ctx.brief.facts = vec![crate::codex::EntityFacts {
+            entity_id: "e1".to_string(),
+            name: "沈砚".to_string(),
+            category: "character".to_string(),
+            summary: "追查青铜钥匙的主角".to_string(),
+            facts: Vec::new(),
+            states: Vec::new(),
+            relations: Vec::new(),
+        }];
+        ctx.brief.threads = vec![CodexThreadDto {
+            id: "t1".to_string(),
+            book_id: "b1".to_string(),
+            kind: "foreshadow".to_string(),
+            title: "青铜钥匙的来历".to_string(),
+            summary: "第 3 章埋下，第 5 章到期".to_string(),
+            parties: vec![],
+            planted_chapter_id: None,
+            due_chapter_id: None,
+            status: "open".to_string(),
+            last_beat_chapter_id: None,
+            delivered_chapter_id: None,
+            beats: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+        ctx.brief.knowledge.known = vec![crate::codex::KnowledgeLine {
+            who: "沈砚".to_string(),
+            target: "事实「顾青是内应」".to_string(),
+        }];
+        ctx.brief.recap.previous_summary = Some("上一章沈砚得到半张地图。".to_string());
+        ctx.brief.plan = Some(crate::codex::ChapterPlanBrief {
+            intent: "接上前章，揭开地图来历".to_string(),
+            goal: "沈砚找到钥匙".to_string(),
+            cast: vec!["沈砚".to_string()],
+            location: None,
+            threads: vec![],
+            ending_mood: "紧张".to_string(),
+        });
         let messages = build_generation_messages(&ctx, GenerationAction::Continue, "", None, &[]);
+        let system = &messages.first().expect("system").content;
+        assert!(system.contains("[角色与纪律]"));
+        assert!(system.contains("知情边界"));
         let user = &messages.last().expect("user").content;
-        assert!(user.contains("【设定参考】\n· 陈默"));
-        // 注入块应位于设定摘要之后、章节信息之前。
-        let synopsis_pos = user.find("【设定摘要】").expect("synopsis");
-        let codex_pos = user.find("【设定参考】").expect("codex");
-        let chapter_pos = user.find("【当前章节】").expect("chapter");
-        assert!(synopsis_pos < codex_pos && codex_pos < chapter_pos);
-    }
-
-    #[test]
-    fn empty_codex_block_is_omitted() {
-        let messages = build_generation_messages(
-            &context("沈砚推门进来。"),
-            GenerationAction::Continue,
-            "",
-            None,
-            &[],
-        );
-        let user = &messages.last().expect("user").content;
-        assert!(!user.contains("【设定参考】"));
+        let order = [
+            "【作品】",
+            "【基石设定】",
+            "【本章刚发生变化】",
+            "【本章相关事实】",
+            "【待处理剧情线】",
+            "【知情边界】",
+            "【前情】",
+            "【本章计划】",
+            "【正文最近内容】",
+            "【任务】",
+        ]
+        .iter()
+        .map(|header| user.find(header).unwrap_or_else(|| panic!("缺少 {header}")))
+        .collect::<Vec<_>>();
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(order, sorted, "各节应按计划顺序排列");
     }
 
     #[test]
