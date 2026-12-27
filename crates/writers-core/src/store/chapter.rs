@@ -130,6 +130,21 @@ pub fn update(
     )?)
 }
 
+/// 只更新正文与字数（流水线入稿用），不动标题、状态等其他字段。
+/// 字数口径与 update_chapter 一致：去掉所有空白字符后的字符数。
+pub fn set_content(
+    conn: &Connection,
+    id: &str,
+    content: &str,
+    updated_at: &str,
+) -> AppResult<usize> {
+    let word_count = content.chars().filter(|c| !c.is_whitespace()).count() as i64;
+    Ok(conn.execute(
+        "UPDATE chapter SET content = ?2, word_count = ?3, updated_at = ?4 WHERE id = ?1",
+        params![id, content, word_count, updated_at],
+    )?)
+}
+
 pub fn next_order_index(conn: &Connection, book_id: &str) -> AppResult<i64> {
     Ok(conn.query_row(
         "SELECT COALESCE(MAX(order_index), -1) + 1 FROM chapter WHERE book_id = ?1",

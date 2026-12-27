@@ -5,10 +5,10 @@ use rusqlite::{params, Connection};
 use super::fact::FactRecord;
 use crate::shared::error::{AppError, AppResult};
 
-pub const MAX_ENTITY_SUMMARY: usize = 30;
-pub const MAX_FACT_TEXT: usize = 80;
-pub const MAX_RULE_TEXT: usize = 150;
-pub const MAX_CHAPTER_SUMMARY: usize = 300;
+pub const MAX_ENTITY_SUMMARY: usize = 100;
+pub const MAX_FACT_TEXT: usize = 200;
+pub const MAX_RULE_TEXT: usize = 400;
+pub const MAX_CHAPTER_SUMMARY: usize = 800;
 pub const MAX_STYLE_SAMPLE_TEXT: usize = 300;
 pub const MAX_PINNED_FACTS: usize = 6;
 
@@ -37,18 +37,18 @@ pub fn validate_enum(value: &str, allowed: &[&str], field: &str) -> AppResult<()
     }
 }
 
-/// 实体一句话简介不超过 30 字。
+/// 实体简介不超过 100 字。
 pub fn validate_entity_summary(summary: &str) -> AppResult<()> {
     ensure_max("实体简介", summary, MAX_ENTITY_SUMMARY)
 }
 
-/// 事实内容：普通事实不超过 80 字，规则类（facet = rule）不超过 150 字。
+/// 事实内容：普通事实不超过 200 字，规则类（facet = rule）不超过 400 字。
 pub fn validate_fact_text(facet: &str, text: &str) -> AppResult<()> {
     let max = if facet == "rule" { MAX_RULE_TEXT } else { MAX_FACT_TEXT };
     ensure_max("事实内容", text, max)
 }
 
-/// 章摘要不超过 300 字。
+/// 章摘要不超过 800 字。
 pub fn validate_chapter_summary(summary: &str) -> AppResult<()> {
     ensure_max("章摘要", summary, MAX_CHAPTER_SUMMARY)
 }

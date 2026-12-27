@@ -141,6 +141,8 @@ fn plan(
             threads: Some(threads),
             ending_mood: Some("紧张".to_string()),
             conflicts: None,
+            beats: None,
+            constraints: None,
         },
     )
     .expect("存作战图");
@@ -686,7 +688,7 @@ fn generation_messages_follow_structure() {
         brief: preview.brief,
         style: preview.style,
     };
-    let messages = build_generation_messages(&context, GenerationAction::Continue, "", None, &[]);
+    let messages = build_generation_messages(&context, "", &[]);
     assert_eq!(messages.len(), 2);
     let system = &messages[0].content;
     assert!(system.contains("[角色与纪律]"));

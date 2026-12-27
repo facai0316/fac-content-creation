@@ -130,6 +130,28 @@ pub struct ChapterUpdate {
     pub status: Option<String>,
 }
 
+/// 书级讨论草稿。标题独立成列，空标题时前端显示「未命名草稿」。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftDto {
+    pub id: String,
+    pub book_id: String,
+    pub title: String,
+    pub content: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 草稿增量更新：content 为空串表示清空草稿，None 表示不改。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftUpdate {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
 /// 供应商 `/models` 接口返回的一行。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,49 +160,17 @@ pub struct RemoteModelDto {
     pub owned_by: Option<String>,
 }
 
-/// 对话页签的动作：自由对话与快捷动作，外加搭设（冷启动整理世界观）与提取。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum GenerationAction {
-    #[default]
-    Chat,
-    /// 结合已有正文自然续写。
-    Continue,
-    /// 检查一致性。
-    Consistency,
-    /// 润色选中片段或正文尾部。
-    Polish,
-    /// 搭设：把作者贴入的世界观描述拆成设定集提案。
-    Setup,
-    /// 全能：装配全部工具（续写/改写卡 + 提案 + 设定集与正文只读查询）。
-    Omni,
-}
-
-impl GenerationAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            GenerationAction::Chat => "chat",
-            GenerationAction::Continue => "continue",
-            GenerationAction::Consistency => "consistency",
-            GenerationAction::Polish => "polish",
-            GenerationAction::Setup => "setup",
-            GenerationAction::Omni => "omni",
-        }
-    }
-}
-
 /// 管线模型槽位：不同职能的管线各自配置默认模型。
+/// 讨论承载全部对话（含改写卡）；码字与提取分别服务流水线出文与自动提取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSlot {
-    /// 讨论：chat / setup / consistency。
+    /// 讨论：聊天面板与流水线的梗概、审核、全托自选。
     Discuss,
-    /// 码字：continue / polish。
+    /// 码字：流水线出文与修订。
     Write,
     /// 设定自动提取。
     Extract,
-    /// 全能：所有工具的对话模式。
-    Omni,
 }
 
 impl ModelSlot {
@@ -189,34 +179,21 @@ impl ModelSlot {
             ModelSlot::Discuss => "discuss",
             ModelSlot::Write => "write",
             ModelSlot::Extract => "extract",
-            ModelSlot::Omni => "omni",
         }
     }
 
     pub fn settings_key(self) -> String {
         format!("default_model.{}", self.as_str())
     }
-
-    /// 生成动作归入管线槽位。
-    pub fn for_action(action: GenerationAction) -> Self {
-        match action {
-            GenerationAction::Chat | GenerationAction::Setup | GenerationAction::Consistency => {
-                ModelSlot::Discuss
-            }
-            GenerationAction::Continue | GenerationAction::Polish => ModelSlot::Write,
-            GenerationAction::Omni => ModelSlot::Omni,
-        }
-    }
 }
 
-/// 四条管线的默认模型配置（model_id，null = 未配置，走全局默认）。
+/// 管线的默认模型配置（model_id，null = 未配置，走全局默认）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPreferencesDto {
     pub discuss: Option<String>,
     pub write: Option<String>,
     pub extract: Option<String>,
-    pub omni: Option<String>,
 }
 
 /// 对话历史里的一轮，供后续追问带上上下文。
@@ -228,7 +205,7 @@ pub struct ChatTurnDto {
     pub content: String,
 }
 
-/// 右栏生成请求。`chapterContent` 允许传前端未落库的正文，保证续写基于最新内容。
+/// 右栏生成请求。`chapterContent` 允许传前端未落库的正文，保证引用基于最新内容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationRequest {
@@ -237,15 +214,15 @@ pub struct GenerationRequest {
     pub book_id: String,
     pub chapter_id: String,
     #[serde(default)]
-    pub action: GenerationAction,
-    #[serde(default)]
     pub prompt: String,
-    #[serde(default)]
-    pub selection: Option<String>,
     #[serde(default)]
     pub chapter_content: Option<String>,
     #[serde(default)]
     pub history: Vec<ChatTurnDto>,
+    /// 思考档位：None 跟随模型默认；"off"/"low"/"medium"/"high" 由前端选择，
+    /// 经 genai reasoning_effort 与 extra_body(thinking) 双通道下发。
+    #[serde(default)]
+    pub thinking_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,7 +275,7 @@ pub struct CodexEntityDto {
     pub category: String,
     pub name: String,
     pub aliases: Vec<String>,
-    /// 一句话简介（不超过 30 字）。
+    /// 一句话简介（不超过 100 字）。
     pub summary: String,
     pub status: String,
     pub is_pinned: bool,
@@ -1124,6 +1101,8 @@ pub struct CodexChapterPlanDto {
     pub ending_mood: String,
     /// 写前检查结果（JSON 数组原文）。
     pub conflicts: String,
+    pub beats: Vec<crate::store::codex::plan::Beat>,
+    pub constraints: Vec<String>,
     pub updated_at: String,
 }
 
@@ -1145,6 +1124,10 @@ pub struct CodexChapterPlanInput {
     pub ending_mood: Option<String>,
     #[serde(default)]
     pub conflicts: Option<String>,
+    #[serde(default)]
+    pub beats: Option<Vec<crate::store::codex::plan::Beat>>,
+    #[serde(default)]
+    pub constraints: Option<Vec<String>>,
 }
 
 /// 角色语音：文风档案里每个角色的语气与口头禅。
@@ -1214,4 +1197,127 @@ pub struct CodexOptionsDto {
 #[serde(rename_all = "camelCase")]
 pub struct CodexOptionsInput {
     pub knowledge_enabled: bool,
+}
+
+// ---------- 正文流水线（ADR 0007）----------
+
+/// 流水线档位：同一状态机服务三档，差异只在暂停点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    /// 日常档：每拍暂停，质量最高。
+    Daily,
+    /// 偷懒档：仅作者自选节奏的暂停点。
+    Lazy,
+    /// 全托档：只停在终态。
+    Auto,
+}
+
+impl Tier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tier::Daily => "daily",
+            Tier::Lazy => "lazy",
+            Tier::Auto => "auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "daily" => Some(Tier::Daily),
+            "lazy" => Some(Tier::Lazy),
+            "auto" => Some(Tier::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// 运行状态（小写蛇形序列化）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    /// 等作战卡确认。
+    AwaitingCard,
+    /// 补卡中：本章还没有作战卡，Agent 正在调 generate_card 补卡（ADR 0008）。
+    FillingCard,
+    /// 选梗概。
+    Choosing,
+    /// Agent 编排出文中（ADR 0008）。
+    Writing,
+    /// 打样与出文（旧流水线状态，仅旧运行兼容；恢复时归一为 Writing）。
+    Drafting,
+    /// 审核中（旧流水线状态，仅旧运行兼容；恢复时归一为 Writing）。
+    Reviewing,
+    /// 修订中（旧流水线状态，仅旧运行兼容；恢复时归一为 Writing）。
+    Revising,
+    /// 修订封顶，待作者裁决。
+    Capped,
+    /// 一拍已入稿，等下一拍。
+    Landed,
+    /// 全部节拍完成。
+    Finished,
+    /// 被取消或失败终止。
+    Blocked,
+}
+
+impl RunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunState::AwaitingCard => "awaiting_card",
+            RunState::FillingCard => "filling_card",
+            RunState::Choosing => "choosing",
+            RunState::Writing => "writing",
+            RunState::Drafting => "drafting",
+            RunState::Reviewing => "reviewing",
+            RunState::Revising => "revising",
+            RunState::Capped => "capped",
+            RunState::Landed => "landed",
+            RunState::Finished => "finished",
+            RunState::Blocked => "blocked",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "awaiting_card" => Some(RunState::AwaitingCard),
+            "filling_card" => Some(RunState::FillingCard),
+            "choosing" => Some(RunState::Choosing),
+            "writing" => Some(RunState::Writing),
+            "drafting" => Some(RunState::Drafting),
+            "reviewing" => Some(RunState::Reviewing),
+            "revising" => Some(RunState::Revising),
+            "capped" => Some(RunState::Capped),
+            "landed" => Some(RunState::Landed),
+            "finished" => Some(RunState::Finished),
+            "blocked" => Some(RunState::Blocked),
+            _ => None,
+        }
+    }
+}
+
+/// 决策日志里的一条（只追加，seq 从 1 起递增）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogEntry {
+    pub seq: u64,
+    /// outlines / choice / draft / review / revise / landed / blocked / rollback。
+    pub kind: String,
+    pub beat: u64,
+    pub payload: serde_json::Value,
+}
+
+/// 流水线运行的前端投影。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProseRunDto {
+    pub id: String,
+    pub book_id: String,
+    pub chapter_id: String,
+    pub tier: Tier,
+    pub state: RunState,
+    pub beat_index: u64,
+    /// 卡快照里的节拍数。
+    pub beat_count: u64,
+    pub sample_text: Option<String>,
+    pub log: Vec<LogEntry>,
 }

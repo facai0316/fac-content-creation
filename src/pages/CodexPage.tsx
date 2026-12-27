@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Card } from '@astryxdesign/core/Card';
 import { Button } from '@astryxdesign/core/Button';
@@ -9,13 +8,16 @@ import {
   SegmentedControl,
   SegmentedControlItem,
 } from '@astryxdesign/core/SegmentedControl';
-import { BookOpenIcon } from '@heroicons/react/24/outline';
+import { BookOpenIcon, PlusIcon } from '@heroicons/react/24/outline';
 import { selectSelectedBook, useWorkspaceStore } from '../stores/workspaceStore';
+import { useUiStore } from '../stores/uiStore';
 import { useCodexStore } from '../stores/codexStore';
+import { HeaderDivider } from '../components/HeaderDivider';
 import { EntityTab } from '../components/codex/EntityTab';
 import { ThreadsTab } from '../components/codex/ThreadsTab';
 import { TimelineTab } from '../components/codex/TimelineTab';
 import { RecapTab } from '../components/codex/RecapTab';
+import { StyleTab } from '../components/codex/StyleTab';
 
 /** 按 ADR 0005 的五块分页签。 */
 type CodexTab = 'entities' | 'threads' | 'timeline' | 'recap' | 'style';
@@ -26,7 +28,7 @@ export function CodexPage() {
   const isLoading = useCodexStore((state) => state.isLoading);
   const error = useCodexStore((state) => state.error);
   const loadBook = useCodexStore((state) => state.loadBook);
-  const navigate = useNavigate();
+  const requestCodexAdd = useUiStore((state) => state.requestCodexAdd);
   const [tab, setTab] = useState<CodexTab>('entities');
 
   const currentBookId = book?.id ?? null;
@@ -74,6 +76,36 @@ export function CodexPage() {
               </Text>
             ) : null}
             <Stack className="spacer" />
+            {/* 「新建」入口收拢到页头：单个图标按钮，类型在打开的表单里选；
+                与页签选择之间用竖线分隔。其他页签没有新建动作，不显示。 */}
+            {tab === 'entities' ? (
+              <>
+                <Button
+                  label="新建实体"
+                  isIconOnly
+                  size="sm"
+                  variant="ghost"
+                  tooltip="新建实体"
+                  icon={<Icon icon={PlusIcon} size="xsm" color="inherit" />}
+                  onClick={() => requestCodexAdd({ target: 'entity' })}
+                />
+                <HeaderDivider />
+              </>
+            ) : null}
+            {tab === 'threads' ? (
+              <>
+                <Button
+                  label="新增剧情线"
+                  isIconOnly
+                  size="sm"
+                  variant="ghost"
+                  tooltip="新增剧情线"
+                  icon={<Icon icon={PlusIcon} size="xsm" color="inherit" />}
+                  onClick={() => requestCodexAdd({ target: 'thread' })}
+                />
+                <HeaderDivider />
+              </>
+            ) : null}
             <SegmentedControl
               size="sm"
               value={tab}
@@ -87,29 +119,16 @@ export function CodexPage() {
             </SegmentedControl>
           </Stack>
 
-          <Stack className="codex-detail codex-detail--flat" direction="vertical">
+          <Stack
+            className={`codex-detail codex-detail--flat${
+              tab === 'entities' ? ' codex-detail--flush' : ''
+            }`}
+            direction="vertical">
             {tab === 'entities' ? <EntityTab /> : null}
             {tab === 'threads' ? <ThreadsTab /> : null}
             {tab === 'timeline' ? <TimelineTab /> : null}
             {tab === 'recap' ? <RecapTab /> : null}
-            {tab === 'style' ? (
-              <Stack className="codex-card ledger-row" direction="vertical" gap={1}>
-                <Text type="body" weight="medium">
-                  文风档案与样章
-                </Text>
-                <Text type="supporting" color="secondary">
-                  禁用词、必须保持的写法、人物口吻与样章在文风页维护；启用样章后自动注入续写提示。
-                </Text>
-                <Stack direction="horizontal" hAlign="end">
-                  <Button
-                    label="打开文风页"
-                    size="sm"
-                    variant="primary"
-                    onClick={() => navigate('/style')}
-                  />
-                </Stack>
-              </Stack>
-            ) : null}
+            {tab === 'style' ? <StyleTab /> : null}
           </Stack>
         </Stack>
       </Card>

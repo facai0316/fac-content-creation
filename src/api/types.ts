@@ -43,14 +43,13 @@ export interface ProviderWithModels {
   models: Model[];
 }
 
-/** 管线模型槽位：不同职能的管线各自配置默认模型。 */
-export type ModelSlot = 'discuss' | 'write' | 'extract' | 'omni';
+/** 管线模型槽位：讨论（聊天与流水线梗概/审核）、码字（出文与修订）、提取。 */
+export type ModelSlot = 'discuss' | 'write' | 'extract';
 
 export interface ModelPreferences {
   discuss: string | null;
   write: string | null;
   extract: string | null;
-  omni: string | null;
 }
 
 export interface Book {
@@ -88,6 +87,21 @@ export interface ChapterUpdate {
   status?: string | null;
 }
 
+/** 书级讨论草稿：多份挂书、不挂章；标题独立成列，空标题显示「未命名草稿」。 */
+export interface Draft {
+  id: string;
+  bookId: string;
+  title: string;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DraftUpdate {
+  title?: string | null;
+  content?: string | null;
+}
+
 export interface RemoteModel {
   id: string;
   ownedBy: string | null;
@@ -99,24 +113,14 @@ export interface AppInfo {
   platform: string;
 }
 
-export type GenerationAction =
-  | 'chat'
-  | 'continue'
-  | 'consistency'
-  | 'polish'
-  | 'setup'
-  | 'omni'
-  | 'extract';
-
 export interface ChatTurn {
   role: 'user' | 'assistant';
   content: string;
 }
 
-/** 续写/改写提交卡载荷：模型通过工具提交正文，作者确认后才进稿件。 */
+/** 改写提交卡载荷：模型通过工具提交正文，作者确认后才进稿件。 */
 export interface GenerationCardPayload {
-  /** continue 追加到正文末尾；rewrite 替换锚点片段。 */
-  kind: 'continue' | 'rewrite';
+  kind: 'rewrite';
   text: string;
   /** 改写锚点：正文里被替换的原文片段；按行/整章定位时为空。 */
   anchor?: string | null;
@@ -141,8 +145,11 @@ export interface AgentStep {
   generationId: string;
   kind: 'thinking' | 'tool_call' | 'tool_result' | 'card' | 'card_delta';
   label: string;
-  /** thinking 步骤的累计思考文本（全量下发，前端原地替换）。 */
+  /** thinking 步骤的累计思考文本（滑动窗口，前端原地替换）。 */
   detail?: string | null;
+  /** thinking 活性指示：本轮思考累计字数与已耗时（毫秒），仅进行中携带。 */
+  thinkingTotalChars?: number | null;
+  thinkingElapsedMs?: number | null;
   /** 工具结果是否失败（kind = tool_result 时有意义）：失败时 label 是错误摘要。 */
   failed?: boolean;
   card?: GenerationCardPayload | null;
@@ -152,11 +159,11 @@ export interface GenerationRequest {
   modelId?: string | null;
   bookId: string;
   chapterId: string;
-  action: GenerationAction;
   prompt: string;
-  selection?: string | null;
   chapterContent?: string | null;
   history: ChatTurn[];
+  /** 思考档位：缺省跟随模型默认；off/low/medium/high 由前端选择器下发。 */
+  thinkingEffort?: 'off' | 'low' | 'medium' | 'high' | null;
 }
 
 export interface GenerationResult {
@@ -818,6 +825,16 @@ export interface CodexVolumePlanInput {
   tone?: string | null;
 }
 
+/** 作战卡节拍：流水线按拍生成正文的最小单元。 */
+export interface CodexBeat {
+  /** 出场实体 id。 */
+  cast: string[];
+  goal: string;
+  obstacle: string;
+  entryState: string;
+  exitState: string;
+}
+
 export interface CodexChapterPlan {
   chapterId: string;
   bookId: string;
@@ -829,18 +846,9 @@ export interface CodexChapterPlan {
   endingMood: string;
   /** 写前检查结果（JSON 数组原文）。 */
   conflicts: string;
+  beats: CodexBeat[];
+  constraints: string[];
   updatedAt: string;
-}
-
-export interface CodexChapterPlanInput {
-  chapterId: string;
-  intent?: string | null;
-  goal?: string | null;
-  cast?: string[] | null;
-  locationId?: string | null;
-  threads?: string[] | null;
-  endingMood?: string | null;
-  conflicts?: string | null;
 }
 
 /** 角色语音：文风档案里每个角色的语气与口头禅。 */
@@ -887,4 +895,86 @@ export interface CodexOptions {
 
 export interface CodexOptionsInput {
   knowledgeEnabled: boolean;
+}
+
+// ---------- 正文流水线（ADR 0007） ----------
+
+/** 流水线档位：同一状态机服务三档，差异只在暂停点。 */
+export type ProseTier = 'daily' | 'lazy' | 'auto';
+
+/** 运行状态（后端小写蛇形序列化）。filling_card/writing 为 ADR 0008 的
+    Agent 主导状态；drafting/reviewing/revising 仅旧运行可见，恢复时后端归一。 */
+export type ProseRunState =
+  | 'awaiting_card'
+  | 'choosing'
+  | 'filling_card'
+  | 'writing'
+  | 'drafting'
+  | 'reviewing'
+  | 'revising'
+  | 'capped'
+  | 'landed'
+  | 'finished'
+  | 'blocked';
+
+/** 决策日志里的一条（只追加，seq 从 1 起递增）。 */
+export interface ProseLogEntry {
+  seq: number;
+  kind: string;
+  beat: number;
+  payload: unknown;
+}
+
+/** 流水线运行。 */
+export interface ProseRun {
+  id: string;
+  bookId: string;
+  chapterId: string;
+  tier: ProseTier;
+  state: ProseRunState;
+  beatIndex: number;
+  /** 卡快照里的节拍数。 */
+  beatCount: number;
+  sampleText: string | null;
+  log: ProseLogEntry[];
+}
+
+/** prose://update 载荷：chapterContent 仅在刚入稿时携带（入稿后的整章正文）。 */
+export interface ProseUpdate {
+  run: ProseRun;
+  chapterContent?: string;
+}
+
+/** prose://chunk 载荷：某拍出文增量。 */
+export interface ProseChunk {
+  runId: string;
+  beat: number;
+  delta: string;
+}
+
+/** prose://step 载荷：瞬时过程事件（思考/补卡产出/收尾叙述流式），不落库。 */
+export interface ProseStep {
+  runId: string;
+  kind: 'thinking' | 'card' | 'narration';
+  label: string;
+  detail?: string;
+  thinkingTotalChars?: number;
+  thinkingElapsedMs?: number;
+}
+
+/** start_prose_run 入参：sample 日常档必填，intent 作为作者补充进卡快照。 */
+export interface ProseRunStartInput {
+  bookId: string;
+  chapterId: string;
+  tier: ProseTier;
+  sample?: string | null;
+  intent?: string | null;
+  /** 前端未落库的正文，启动时一并落库。 */
+  chapterContent?: string | null;
+}
+
+/** 状态变更命令的返回：chapterContent 仅在 resolveCapped(accept) 刚入稿时携带。 */
+export interface ProseCommandOutcome {
+  run: ProseRun;
+  chapterContent?: string;
 }

@@ -16,7 +16,7 @@ pub mod timeline;
 pub mod tools;
 pub mod writeback;
 
-pub use tools::{codex_agent_tools, codex_read_tools};
+pub use tools::codex_read_tools;
 pub use writeback::{
     apply_reverse, inbox_groups, is_suppressed, keep_chapter, process_extract_batch, undo_chapter,
     undo_ledger_entry, verify_evidence,
@@ -1149,10 +1149,8 @@ impl AppContext {
 
     /// 定稿抽取：章节状态改为 final 后由前端触发。一次独立的非流式调用，
     /// 不挂载任何工具（工具清单为空）。正文由后端读取定稿内容。
-    /// 新增类提案核对通过后直接入账（收件箱），例外三类（改已有/关旧条目/新实体）
-    /// 留在待确认队列。
     pub fn extract_codex(&self, book_id: &str, chapter_id: &str) -> AppResult<ExtractResultDto> {
-        let (book_record, chapter_record) = self.store.with_conn(|conn| {
+        let (book_title, chapter_number, chapter_title, content) = self.store.with_conn(|conn| {
             let book = crate::store::book::find(conn, book_id)?
                 .map(|row| row.book)
                 .ok_or_else(|| AppError::NotFound(format!("书籍 {book_id}")))?;
@@ -1161,29 +1159,82 @@ impl AppContext {
             if chapter.book_id != book_id {
                 return Err(AppError::Validation("章节不属于这本书".to_string()));
             }
-            Ok((book, chapter))
+            Ok((
+                book.title,
+                chapter.order_index + 1,
+                chapter.title,
+                chapter.content,
+            ))
         })?;
-        let (provider_record, model_record) =
-            self.resolve_model_for_slot(ModelSlot::Extract, None)?;
-        let gateway = self.gateway_for(&provider_record)?;
-
-        let chapter_number = chapter_record.order_index + 1;
-        let content = chapter_record.content.clone();
-        if content.trim().is_empty() {
-            return Err(AppError::Validation("本章还没有正文，无法提取设定".to_string()));
-        }
 
         // 给模型的内容：定稿正文、上一章摘要、出场实体的现有有效事实与状态、未收口的剧情线。
         let context_block = self.store.with_conn(|conn| {
             Ok(extract_context_block(conn, book_id, chapter_id, chapter_number)?)
         })?;
+        let chapter_line = format!("【当前章节】第 {chapter_number} 章 {chapter_title}");
+        self.extract_codex_from_text(
+            book_id,
+            book_title,
+            &content,
+            &chapter_line,
+            &context_block,
+            Some(chapter_id),
+        )
+    }
 
+    /// 草稿抽取：从书级草稿提取设定提案。草稿没有来源章节，
+    /// 账目上下文不装配（无上一章可参照），事实的起点与来源章节记空。
+    pub fn extract_codex_draft(&self, book_id: &str, draft_id: &str) -> AppResult<ExtractResultDto> {
+        let (book_title, title, content) = self.store.with_conn(|conn| {
+            let book = crate::store::book::find(conn, book_id)?
+                .map(|row| row.book)
+                .ok_or_else(|| AppError::NotFound(format!("书籍 {book_id}")))?;
+            let draft = crate::store::draft::find(conn, draft_id)?
+                .ok_or_else(|| AppError::NotFound(format!("草稿 {draft_id}")))?;
+            if draft.book_id != book_id {
+                return Err(AppError::Validation("草稿不属于这本书".to_string()));
+            }
+            Ok((book.title, draft.title, draft.content))
+        })?;
+
+        self.extract_codex_from_text(
+            book_id,
+            book_title,
+            &content,
+            &format!("【草稿】{title}"),
+            "",
+            None,
+        )
+    }
+
+    /// 提取的公共实现：按来源文本做一次非流式调用，解析提案后写回。
+    /// `source_chapter_id` 为 None 时走草稿提取的账目口径（事实起点/来源记空）。
+    #[allow(clippy::too_many_arguments)]
+    fn extract_codex_from_text(
+        &self,
+        book_id: &str,
+        book_title: String,
+        content: &str,
+        source_line: &str,
+        context_block: &str,
+        source_chapter_id: Option<&str>,
+    ) -> AppResult<ExtractResultDto> {
+        if content.trim().is_empty() {
+            return Err(AppError::Validation("这份文字还没有内容，无法提取设定".to_string()));
+        }
+        let (provider_record, model_record) =
+            self.resolve_model_for_slot(ModelSlot::Extract, None)?;
+        let gateway = self.gateway_for(&provider_record)?;
+
+        let context_section = if context_block.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{context_block}\n\n")
+        };
         let prompt = format!(
-            "【作品】《{title}》\n【当前章节】第 {number} 章 {chapter}\n\n{context_block}\n\n【正文】\n{content}\n\n{task}",
-            title = book_record.title,
-            number = chapter_number,
-            chapter = chapter_record.title,
-            content = crate::agent::tail_slice(&content, 16000),
+            "【作品】《{title}》\n{source_line}\n\n{context_section}【正文】\n{content}\n\n{task}",
+            title = book_title,
+            content = crate::agent::tail_slice(content, 16000),
             task = EXTRACT_TASK,
         );
 
@@ -1197,6 +1248,7 @@ impl AppContext {
             ],
             tools: Vec::new(),
             cancel: None,
+            thinking_effort: None,
         })?;
 
         // 用量：提取也是一次真实调用，落一条 extract 记录。
@@ -1207,7 +1259,7 @@ impl AppContext {
             model_id: Some(model_record.id.clone()),
             model_name: model_record.name.clone(),
             book_id: Some(book_id.to_string()),
-            chapter_id: Some(chapter_id.to_string()),
+            chapter_id: source_chapter_id.map(str::to_string),
             action: "extract".to_string(),
             status: "ok".to_string(),
             prompt_tokens,
@@ -1219,7 +1271,7 @@ impl AppContext {
 
         let proposals = parse_extract_output(&response.content, EXTRACT_MAX_PROPOSALS);
         let outcome = self.store.with_conn(|conn| {
-            process_extract_batch(conn, book_id, chapter_id, proposals)
+            process_extract_batch(conn, book_id, source_chapter_id, content, proposals)
         })?;
         Ok(ExtractResultDto {
             pending: outcome.pending,
@@ -1334,7 +1386,8 @@ pub fn parse_extract_output(text: &str, max: usize) -> Vec<(CodexProposalPayload
 }
 
 /// 提案入库结果：正常入队，或命中待确认队列里的重复提案。
-pub(crate) enum InsertOutcome {
+#[derive(Debug)]
+pub enum InsertOutcome {
     Inserted(codex::ProposalRecord),
     /// 已有的同内容待确认提案 id。
     Duplicate(String),
@@ -1406,8 +1459,8 @@ pub(crate) fn proposal_dup_key(payload: &CodexProposalPayload) -> String {
     }
 }
 
-/// 提案入库（含实体类别名去重）：AppContext 与 propose_codex 工具共用。
-pub(crate) fn insert_proposal_record(
+/// 提案入库（含实体类别名去重）：自动提取写回与集成测试共用。
+pub fn insert_proposal_record(
     conn: &rusqlite::Connection,
     book_id: &str,
     payload: &CodexProposalPayload,
@@ -1419,6 +1472,9 @@ pub(crate) fn insert_proposal_record(
     let payload = &normalize_and_validate(payload)?;
     // 锁定规则：关闭类与修改类提案的目标被锁定时拒绝。
     writeback::check_locked(conn, book_id, payload)?;
+    // 目标存在性：修改/删除类提案的目标必须能定位到，指向不存在目标的提案在这里拒绝，
+    // 不让确认时必然失败的提案混进待确认队列。
+    writeback::check_targets_exist(conn, book_id, payload)?;
     // 屏蔽检查：作者点过「以后不要再提」的去重键直接丢弃。
     let dedup_key = writeback::proposal_dedup_key(conn, book_id, payload)?;
     if writeback::is_suppressed(conn, book_id, &dedup_key)? {

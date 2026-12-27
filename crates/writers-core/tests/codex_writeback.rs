@@ -198,7 +198,7 @@ fn extract_batch_auto_posts_and_pends() {
 
     let outcome = ctx
         .store()
-        .with_conn(|conn| process_extract_batch(conn, &book_id, &ch1_id, items))
+        .with_conn(|conn| process_extract_batch(conn, &book_id, Some(&ch1_id), CH1_TEXT, items))
         .expect("批次处理");
     assert_eq!(outcome.posted, 3, "事实/摘要/时间线自动入账");
     assert_eq!(outcome.dropped, 1, "原句不符的丢弃");
@@ -261,12 +261,12 @@ fn repeated_extract_is_idempotent() {
 
     let first = ctx
         .store()
-        .with_conn(|conn| process_extract_batch(conn, &book_id, &ch1_id, make_items()))
+        .with_conn(|conn| process_extract_batch(conn, &book_id, Some(&ch1_id), CH1_TEXT, make_items()))
         .expect("第一次抽取");
     assert_eq!(first.posted, 2);
     let second = ctx
         .store()
-        .with_conn(|conn| process_extract_batch(conn, &book_id, &ch1_id, make_items()))
+        .with_conn(|conn| process_extract_batch(conn, &book_id, Some(&ch1_id), CH1_TEXT, make_items()))
         .expect("重复抽取");
     assert_eq!(second.posted, 0, "重复抽取不再入账");
     assert_eq!(second.dropped, 2, "全部按去重丢弃");
@@ -320,7 +320,7 @@ fn undo_restores_previous_state() {
     )];
     let outcome = ctx
         .store()
-        .with_conn(|conn| process_extract_batch(conn, &book_id, &ch1_id, items))
+        .with_conn(|conn| process_extract_batch(conn, &book_id, Some(&ch1_id), CH1_TEXT, items))
         .expect("入账");
     assert_eq!(outcome.posted, 1);
 
@@ -426,7 +426,8 @@ fn suppressed_key_drops_proposals() {
             process_extract_batch(
                 conn,
                 &book_id,
-                &ch1_id,
+                Some(&ch1_id),
+                CH1_TEXT,
                 vec![(
                     payload,
                     "他把短剑揣进怀里".to_string(),
@@ -480,7 +481,8 @@ fn locked_target_rejects_close_proposal() {
             process_extract_batch(
                 conn,
                 &book_id,
-                &ch1_id,
+                Some(&ch1_id),
+                CH1_TEXT,
                 vec![(
                     payload,
                     "旧宅的阁楼里找到了那柄青铜短剑".to_string(),
@@ -588,6 +590,8 @@ fn build_plan_matches_names_and_drops_unmatched() {
                 threads: None,
                 ending_mood: None,
                 conflicts: None,
+                beats: None,
+                constraints: None,
             },
         )
         .expect("保存作战图");

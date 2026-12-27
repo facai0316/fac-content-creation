@@ -147,7 +147,7 @@ fn fact_save_list_delete_and_length_limit() {
             CodexFactInput {
                 id: None,
                 entity_id: None,
-                text: "字".repeat(81),
+                text: "字".repeat(201),
                 facet: "detail".to_string(),
                 slot: None,
                 limits: None,
@@ -158,7 +158,7 @@ fn fact_save_list_delete_and_length_limit() {
                 is_pinned: false,
             },
         )
-        .expect_err("81 字事实应被拒绝");
+        .expect_err("201 字事实应被拒绝");
     assert!(matches!(err, AppError::Validation(_)));
 
     ctx.delete_codex_fact(&fact.id).expect("删除事实");
@@ -350,18 +350,18 @@ fn chapter_summary_save_read_and_limit() {
     assert_eq!(read.summary, summary.summary);
     assert_eq!(read.ending_mood, "不安");
 
-    // 301 字章摘要返回校验错误。
+    // 801 字章摘要返回校验错误。
     let err = ctx
         .save_codex_chapter_summary(
             &book_id,
             CodexChapterSummaryInput {
                 chapter_id: ch1_id.clone(),
-                summary: "摘".repeat(301),
+                summary: "摘".repeat(801),
                 ending_mood: None,
                 threads_touched: None,
             },
         )
-        .expect_err("301 字章摘要应被拒绝");
+        .expect_err("801 字章摘要应被拒绝");
     assert!(matches!(err, AppError::Validation(_)));
 }
 
@@ -395,8 +395,7 @@ fn volume_plan_save_list_delete() {
 #[test]
 fn chapter_plan_save_and_read_by_chapter() {
     let (ctx, book_id, ch1_id, _, entity_id) = fixture();
-    let plan = ctx
-        .save_codex_chapter_plan(
+    ctx.save_codex_chapter_plan(
             &book_id,
             CodexChapterPlanInput {
                 chapter_id: ch1_id.clone(),
@@ -407,6 +406,8 @@ fn chapter_plan_save_and_read_by_chapter() {
                 threads: None,
                 ending_mood: Some("不安".to_string()),
                 conflicts: None,
+                beats: None,
+                constraints: None,
             },
         )
         .expect("保存作战图");
@@ -429,6 +430,8 @@ fn chapter_plan_save_and_read_by_chapter() {
             threads: None,
             ending_mood: None,
             conflicts: None,
+            beats: None,
+            constraints: None,
         },
     )
     .expect("覆盖作战图");

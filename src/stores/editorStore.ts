@@ -31,6 +31,14 @@ export interface ChapterQuote {
   text: string;
 }
 
+/** 一次草稿引用（ADR 0006）：与正文引用同构，发送后随消息持久化进上下文。 */
+export interface DraftQuote {
+  draftId: string;
+  /** 列表标题口径：content 首行推导，供徽标展示。 */
+  title: string;
+  text: string;
+}
+
 type EditorState = {
   loadedId: string | null;
   content: string;
@@ -45,6 +53,8 @@ type EditorState = {
   selectionEnd: number;
   /** 待随下一条消息发送的正文引用；发送后由 chat 栏清除。 */
   quote: ChapterQuote | null;
+  /** 待随下一条消息发送的草稿引用（可多条）；与正文引用互斥共存均可，发送后清除。 */
+  draftQuotes: DraftQuote[];
   timer: number | null;
   /**
    * 跟随选中的章节加载正文；切章前先把旧章 flush，避免丢字。
@@ -55,7 +65,10 @@ type EditorState = {
   updateSelection: (text: string, start: number, end: number) => void;
   /** 把当前选中片段登记为引用（带章号与行号）；无选中时不动作。 */
   quoteSelection: (chapter: { id: string; orderIndex: number }) => void;
+  quoteDraft: (draft: { id: string; title: string; text: string }) => void;
   clearQuote: () => void;
+  /** 清除草稿引用：带 id 只移除那一条，不带则全部清除。 */
+  clearDraftQuote: (draftId?: string) => void;
   insertText: (text: string) => void;
   replaceText: (anchor: string, text: string) => void;
   /** 替换第 startLine～endLine 行（含，从 1 计）；越界部分钳回正文行数。 */
@@ -106,6 +119,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     selectionStart: 0,
     selectionEnd: 0,
     quote: null,
+    draftQuotes: [],
     timer: null,
 
     open: async (chapter) => {
@@ -123,6 +137,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
           selectionStart: 0,
           selectionEnd: 0,
           quote: null,
+          draftQuotes: [],
         });
         return;
       }
@@ -139,6 +154,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         selectionStart: 0,
         selectionEnd: 0,
         quote: null,
+        draftQuotes: [],
       });
     },
 
@@ -176,6 +192,24 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     },
 
     clearQuote: () => set({ quote: null }),
+
+    /** 把草稿登记为引用（快照全文与标题），可叠加多条；同一草稿重复引用时
+        以最新快照原位更新，无有效内容时不动作。 */
+    quoteDraft: (draft) => {
+      const text = draft.text.trim();
+      if (!text) return;
+      const rest = get().draftQuotes.filter((item) => item.draftId !== draft.id);
+      set({
+        draftQuotes: [...rest, { draftId: draft.id, title: draft.title, text }],
+      });
+    },
+
+    clearDraftQuote: (draftId) =>
+      set({
+        draftQuotes: draftId
+          ? get().draftQuotes.filter((item) => item.draftId !== draftId)
+          : [],
+      }),
 
     /** 把生成结果接到正文末尾；是否采纳由用户点「插入正文」决定。 */
     insertText: (text) => {

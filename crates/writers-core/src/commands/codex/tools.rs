@@ -1,5 +1,5 @@
 //! Agent 检索工具（04 阶段）：按当前章取值、返回完整内容、不截断。
-//! 码字与讨论模式共用只读清单；搭设/全能在此之上追加提案工具。
+//! 讨论模式共用只读清单；提案的产出由自动提取与草稿提取入口覆盖。
 //!
 //! 共同约定：
 //! - 当前章号由装配时注入，模型不传章号；显式传入的 chapter 不得大于当前章。
@@ -11,12 +11,11 @@ use std::sync::Arc;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use super::{insert_proposal_record, InsertOutcome};
 use crate::agent::AgentTool;
 use crate::commands::codex::options::codex_knowledge_enabled;
 use crate::codex::brief::{label_of, state_key_label, FACET_LABELS};
 use crate::llm::estimate_tokens;
-use crate::shared::dto::{CodexProposalPayload, CodexThreadBeat};
+use crate::shared::dto::CodexThreadBeat;
 use crate::shared::error::{AppError, AppResult};
 use crate::store::codex::{self, range};
 use crate::store::Store;
@@ -26,16 +25,7 @@ const TOOL_RESULT_TOKENS: usize = 1_000;
 /// search_facts 单次返回的事实条数上限。
 const SEARCH_FACTS_MAX_ITEMS: usize = 10;
 
-/// react 模式的设定集工具集：只读检索 + 提案（搭设/全能用）。
-pub fn codex_agent_tools(store: Arc<Store>, current_chapter: usize) -> Vec<Box<dyn AgentTool>> {
-    let mut tools = codex_read_tools(Arc::clone(&store), current_chapter);
-    tools.push(Box::new(ProposeCodexTool { store: Arc::clone(&store) }));
-    tools.push(Box::new(EditCodexTool { store: Arc::clone(&store) }));
-    tools.push(Box::new(DeleteCodexTool { store }));
-    tools
-}
-
-/// 设定集只读检索工具：码字与讨论模式共用，无提案/修改权限。
+/// 设定集只读检索工具：讨论模式共用，无提案/修改权限。
 pub fn codex_read_tools(store: Arc<Store>, current_chapter: usize) -> Vec<Box<dyn AgentTool>> {
     vec![
         Box::new(SearchFactsTool { store: Arc::clone(&store), current_chapter }),
@@ -768,217 +758,4 @@ fn describe_target(conn: &Connection, record: &codex::KnowledgeRecord) -> AppRes
             .unwrap_or_else(|| format!("剧情线 {}", record.target_id)),
         _ => record.target_id.clone(),
     })
-}
-
-// ---------- 提案工具（载荷改造在 05 阶段） ----------
-
-struct ProposeCodexTool {
-    store: Arc<Store>,
-}
-
-impl AgentTool for ProposeCodexTool {
-    fn name(&self) -> &str {
-        "propose_codex"
-    }
-
-    fn description(&self) -> &str {
-        "提交设定变更提案（新实体/新事实/状态推进/新建剧情线/剧情线推进/章摘要/时间线/关系变更/新事件等），\
-         写入待确认队列，不直接修改设定。讨论模式下没有正在定稿的章节，不要求原文依据，但会经过校验与去重。\
-         入参 JSON：{\"book_id\":\"...\",...提案字段}，字段一律 camelCase。\
-         常用格式示例：\
-         实体 {\"type\":\"entity\",\"category\":\"character\",\"name\":\"陈默\",\"aliases\":[\"老陈\"],\"summary\":\"一句话简介\"}，\
-         summary 不超过 30 字，category 可选 character/faction/location/item/creature/concept；\
-         事实 {\"type\":\"fact\",\"entityName\":\"陈默\",\"text\":\"惯用左手\",\"facet\":\"habit\",\"slot\":null,\"fromChapter\":1}，\
-         text 不超过 80 字（rule 侧不超过 150 字），facet 可选 identity/appearance/habit/ability/travel/daily/detail/rule，slot 为同类替换分组；\
-         状态 {\"type\":\"state\",\"entityName\":\"陈默\",\"key\":\"location\",\"value\":\"北境\",\"fromChapter\":3}，\
-         key 可选 location/possession/role/goal/mood/health，同 key 旧状态会自动关闭；\
-         剧情线 {\"type\":\"thread\",\"kind\":\"conflict\",\"title\":\"钥匙下落\",\"summary\":\"...\",\"parties\":[\"陈默\"],\"plantedChapter\":3}，\
-         kind 可选 conflict/foreshadow/hook；\
-         剧情线推进 {\"type\":\"thread_beat\",\"title\":\"钥匙下落\",\"chapter\":5,\"note\":\"一句话推进\"}；\
-         条目 {\"type\":\"entry\",\"entityName\":\"陈默\",\"kind\":\"profile\",\"title\":\"身份\",\"content\":\"描述\",\"fromChapter\":12}；\
-         条目过期 {\"type\":\"entry_close\",\"entityName\":\"陈默\",\"title\":\"身份\",\"toChapter\":11}；\
-         关系 {\"type\":\"relation\",\"fromName\":\"A\",\"toName\":\"B\",\"relation\":\"师徒\",\"kind\":\"belonging\",\"fromChapter\":1}；\
-         事件 {\"type\":\"event\",\"entityName\":\"A\",\"kind\":\"death\",\"title\":\"陨落\",\"detail\":\"经过\",\"chapterIndex\":1}。\
-         章摘要（type=summary）的 summary 不超过 300 字。\
-         相同内容的提案会被自动去重，返回 duplicate 或 suppressed 时不要再次提交。"
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "book_id": {"type": "string", "description": "书 id"},
-                "type": {"type": "string", "description": "提案类型：entity/fact/state/thread/thread_beat/summary/timeline/entry/entry_close/relation/event"},
-                "category": {"type": "string", "description": "entity 必填：character/faction/location/item/creature/concept"},
-                "name": {"type": "string", "description": "entity：实体名称"},
-                "aliases": {"type": "array", "items": {"type": "string"}, "description": "entity：别名列表"},
-                "summary": {"type": "string", "description": "entity：一句话简介 / thread：剧情线概述"},
-                "chapter": {"type": "integer", "description": "entity/state/thread_beat/summary/timeline：来源章号"},
-                "entity_name": {"type": "string", "description": "fact/state/entry/event：所属实体名（entityName）"},
-                "text": {"type": "string", "description": "fact：事实文本"},
-                "facet": {"type": "string", "description": "fact：事实侧面，见工具说明"},
-                "slot": {"type": "string", "description": "fact：同类替换分组，可空"},
-                "from_chapter": {"type": "integer", "description": "fact/state/entry/relation：起始生效章号（fromChapter）"},
-                "key": {"type": "string", "description": "state：状态键（location/possession/role/goal/mood/health）"},
-                "value": {"type": "string", "description": "state：状态值"},
-                "kind": {"type": "string", "description": "thread/entry/relation/event 的类型枚举，见工具说明"},
-                "title": {"type": "string", "description": "thread/thread_beat/entry/event：标题或剧情线标题"},
-                "note": {"type": "string", "description": "thread_beat：一句话推进"},
-                "parties": {"type": "array", "items": {"type": "string"}, "description": "thread：当事人实体名列表"},
-                "planted_chapter": {"type": "integer", "description": "thread：埋设章号（plantedChapter）"},
-                "content": {"type": "string", "description": "entry：条目内容"},
-                "detail": {"type": "string", "description": "event：事件经过"},
-                "from_name": {"type": "string", "description": "relation：起点实体名（fromName）"},
-                "to_name": {"type": "string", "description": "relation：终点实体名（toName）"},
-                "relation": {"type": "string", "description": "relation：关系描述（如 师徒）"},
-                "to_chapter": {"type": "integer", "description": "entry_close：条目最后生效章号（toChapter，含）"},
-                "chapter_index": {"type": "integer", "description": "event：事件发生的章号（chapterIndex）"},
-                "story_time": {"type": "string", "description": "event/timeline：故事内时间（storyTime）"},
-                "ending_mood": {"type": "string", "description": "summary：情绪落点（endingMood）"},
-                "threads_touched": {"type": "array", "items": {"type": "string"}, "description": "summary：触及的剧情线标题（threadsTouched）"},
-                "events": {"type": "array", "items": {"type": "string"}, "description": "timeline：事件列表"},
-                "outcome": {"type": "string", "description": "timeline：不可逆变化"}
-            },
-            "required": ["book_id", "type"]
-        })
-    }
-
-    fn call(&self, input: &str) -> AppResult<String> {
-        submit_proposal_call(&self.store, input)
-    }
-}
-
-/// 三个提案工具（propose/edit/delete）共用的提交逻辑：解析载荷、去重入库、回执。
-fn submit_proposal_call(store: &Store, input: &str) -> AppResult<String> {
-    let value = tool_input(input)?;
-    let book_id = tool_book(&value)?.to_string();
-    let evidence = value
-        .get("evidence")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let payload: CodexProposalPayload = serde_json::from_value(value.clone())
-        .map_err(|error| AppError::Validation(format!("提案格式不合法：{error}")))?;
-    let output = store.with_conn(|conn| {
-        Ok(match insert_proposal_record(conn, &book_id, &payload, &evidence, "chat")? {
-            InsertOutcome::Inserted(record) => json!({ "ok": true, "proposal_id": record.id }),
-            // 重复与屏蔽都不是错误：给模型明确回执，避免它把这当失败反复重试。
-            InsertOutcome::Duplicate(existing) => json!({
-                "ok": true,
-                "duplicate": true,
-                "proposal_id": existing,
-                "message": "相同内容的提案已在待确认队列中，无需重复提交。"
-            }),
-            InsertOutcome::Suppressed => json!({
-                "ok": true,
-                "suppressed": true,
-                "message": "作者已标记以后不要再提这类提案，请换别的内容。"
-            }),
-        })
-    })?;
-    Ok(output.to_string())
-}
-
-struct EditCodexTool {
-    store: Arc<Store>,
-}
-
-impl AgentTool for EditCodexTool {
-    fn name(&self) -> &str {
-        "edit_codex"
-    }
-
-    fn description(&self) -> &str {
-        "提交设定修改提案（改实体/改条目/改关系/改事件），写入待确认队列，作者确认后生效，不直接修改设定。\
-         只提交要改的字段，未给出的字段保持不变。提交前先用 get_entity 查现状，避免盲目修改。\
-         入参 JSON：{\"book_id\":\"...\",\"evidence\":\"依据\",...修改字段}。\
-         四种修改的字段示例（字段一律 camelCase）：\
-         改实体 {\"type\":\"entity_edit\",\"name\":\"陈默\",\"newName\":\"陈墨\",\"summary\":\"新简介\",\"aliases\":[\"老陈\"],\"category\":\"character\"}，\
-         name 定位实体，newName 改名，summary/aliases/category 只给要改的（summary 不超过 30 字）；\
-         改条目 {\"type\":\"entry_edit\",\"entityName\":\"陈默\",\"title\":\"身份\",\"newTitle\":\"新标题\",\"content\":\"新内容\",\"kind\":\"profile\"}，\
-         title 定位未过期条目，newTitle/content/kind 只给要改的；\
-         改关系 {\"type\":\"relation_edit\",\"fromName\":\"A\",\"toName\":\"B\",\"relation\":\"师徒\",\"newRelation\":\"敌对\",\"kind\":\"hostile\",\"note\":\"备注\"}，\
-         relation 定位两实体间当前有效的同名关系；\
-         改事件 {\"type\":\"event_edit\",\"entityName\":\"A\",\"title\":\"陨落\",\"newTitle\":\"新标题\",\"detail\":\"新经过\",\"chapterIndex\":3}。\
-         kind 可选值同 propose_codex。相同内容的提案会被自动去重。"
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "book_id": {"type": "string", "description": "书 id"},
-                "evidence": {"type": "string", "description": "一句话依据"},
-                "type": {"type": "string", "description": "修改类型：entity_edit/entry_edit/relation_edit/event_edit"},
-                "name": {"type": "string", "description": "entity_edit：定位的实体名"},
-                "new_name": {"type": "string", "description": "entity_edit：新实体名（newName）"},
-                "category": {"type": "string", "description": "entity_edit：新类别"},
-                "aliases": {"type": "array", "items": {"type": "string"}, "description": "entity_edit：新别名列表"},
-                "summary": {"type": "string", "description": "entity_edit：新简介"},
-                "entity_name": {"type": "string", "description": "entry_edit/event_edit：所属实体名（entityName）"},
-                "title": {"type": "string", "description": "entry_edit/event_edit：定位的标题"},
-                "new_title": {"type": "string", "description": "新标题（newTitle）"},
-                "kind": {"type": "string", "description": "entry_edit/relation_edit/event_edit：新类型枚举，见工具说明"},
-                "content": {"type": "string", "description": "entry_edit：新条目内容"},
-                "from_name": {"type": "string", "description": "relation_edit：起点实体名（fromName）"},
-                "to_name": {"type": "string", "description": "relation_edit：终点实体名（toName）"},
-                "relation": {"type": "string", "description": "relation_edit：定位的关系描述"},
-                "new_relation": {"type": "string", "description": "relation_edit：新关系描述（newRelation）"},
-                "note": {"type": "string", "description": "relation_edit：新备注"},
-                "detail": {"type": "string", "description": "event_edit：新事件经过"},
-                "chapter_index": {"type": "integer", "description": "event_edit：新事件章号（chapterIndex）"},
-                "story_time": {"type": "string", "description": "event_edit：新故事内时间（storyTime）"}
-            },
-            "required": ["book_id", "type"]
-        })
-    }
-
-    fn call(&self, input: &str) -> AppResult<String> {
-        submit_proposal_call(&self.store, input)
-    }
-}
-
-struct DeleteCodexTool {
-    store: Arc<Store>,
-}
-
-impl AgentTool for DeleteCodexTool {
-    fn name(&self) -> &str {
-        "delete_codex"
-    }
-
-    fn description(&self) -> &str {
-        "提交设定删除提案（删实体/删条目/删关系/删事件），写入待确认队列，作者确认后生效，不直接修改设定。\
-         删除是硬删除：删实体会连带删掉它的条目、关系与事件；剧情演进导致的过期请用 propose_codex 的 entry_close，\
-         不要用本工具。提交前先用 get_entity 查现状。\
-         入参 JSON：{\"book_id\":\"...\",\"evidence\":\"依据\",...定位字段}。\
-         四种删除的字段示例（字段一律 camelCase）：\
-         删实体 {\"type\":\"entity_delete\",\"name\":\"陈默\"}；\
-         删条目 {\"type\":\"entry_delete\",\"entityName\":\"陈默\",\"title\":\"身份\"}，删该实体未过期的同名条目；\
-         删关系 {\"type\":\"relation_delete\",\"fromName\":\"A\",\"toName\":\"B\",\"relation\":\"师徒\"}，删两实体间该关系；\
-         删事件 {\"type\":\"event_delete\",\"entityName\":\"A\",\"title\":\"陨落\"}。\
-         相同内容的提案会被自动去重。"
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "book_id": {"type": "string", "description": "书 id"},
-                "evidence": {"type": "string", "description": "一句话依据"},
-                "type": {"type": "string", "description": "删除类型：entity_delete/entry_delete/relation_delete/event_delete"},
-                "name": {"type": "string", "description": "entity_delete：实体名"},
-                "entity_name": {"type": "string", "description": "entry_delete/event_delete：所属实体名（entityName）"},
-                "title": {"type": "string", "description": "entry_delete/event_delete：定位的标题"},
-                "from_name": {"type": "string", "description": "relation_delete：起点实体名（fromName）"},
-                "to_name": {"type": "string", "description": "relation_delete：终点实体名（toName）"},
-                "relation": {"type": "string", "description": "relation_delete：定位的关系描述"}
-            },
-            "required": ["book_id", "type"]
-        })
-    }
-
-    fn call(&self, input: &str) -> AppResult<String> {
-        submit_proposal_call(&self.store, input)
-    }
 }

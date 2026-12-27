@@ -10,12 +10,11 @@ import type {
   ProviderWithModels,
 } from '../api/types';
 
-/** 四条管线各自职能不同，默认模型分开配置。 */
+/** 三条管线各自职能不同，默认模型分开配置。 */
 const SLOTS: { slot: ModelSlot; label: string; description: string }[] = [
-  { slot: 'discuss', label: '讨论', description: '自由对话、搭设与一致性审核' },
-  { slot: 'write', label: '码字', description: '续写与改写正文' },
-  { slot: 'omni', label: '全能', description: '所有工具的对话模式' },
-  { slot: 'extract', label: '自动提取', description: '回复后扫描正文提取设定提案' },
+  { slot: 'discuss', label: '讨论', description: '聊天面板对话与流水线的梗概、审核' },
+  { slot: 'write', label: '码字', description: '流水线出文与修订' },
+  { slot: 'extract', label: '自动提取', description: '定稿与草稿的设定提取' },
 ];
 
 /** 按供应商分组的模型选项，供三个 Selector 复用。 */
@@ -50,7 +49,7 @@ export function ModelPreferencesCard({
       })
       .catch(() => {
         if (alive)
-          setPrefs({ discuss: null, write: null, extract: null, omni: null });
+          setPrefs({ discuss: null, write: null, extract: null });
       });
     return () => {
       alive = false;

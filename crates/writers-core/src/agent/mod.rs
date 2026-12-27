@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::llm::{fit_context, ChatMessage, ChatRequest, ModelGateway, ToolDef};
-use crate::shared::dto::{ChatTurnDto, GenerationAction};
+use crate::shared::dto::ChatTurnDto;
 use crate::shared::error::{AppError, AppResult};
 
 pub trait AgentTool: Send + Sync {
@@ -33,6 +33,8 @@ pub struct AgentTask {
     pub prompt: String,
     /// 追加在 system 与最终 user 消息之间的历史轮次（讨论上下文）。
     pub history: Vec<ChatMessage>,
+    /// 思考档位：None 跟随模型默认；"off"/"low"/"medium"/"high" 透传给网关。
+    pub thinking_effort: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +46,10 @@ pub struct AgentOutcome {
     pub exhausted: bool,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// 本轮完整消息序列（system 之后的 history + 每轮 user/assistant/tool
+    /// 消息，含收尾回答）。持久化运行（如写作流水线）据此在下一 turn 恢复
+    /// 上下文（ADR 0008）。
+    pub messages: Vec<ChatMessage>,
 }
 
 /// 流式 react 循环的事件：`Thinking` 是推理模型的思考增量（独立于正文），
@@ -119,15 +125,19 @@ impl<G: ModelGateway> AgentService<G> {
 
         for step in 1..=self.max_steps {
             if loop_started.elapsed() >= REACT_WALL_BUDGET {
-                eprintln!(
-                    "[agent] 墙钟预算 {}s 耗尽，第 {step} 轮前强制收尾",
-                    REACT_WALL_BUDGET.as_secs()
+                tracing::warn!(
+                    step,
+                    budget_secs = REACT_WALL_BUDGET.as_secs(),
+                    "墙钟预算耗尽，本轮前强制收尾（exhausted）"
                 );
                 break;
             }
-            eprintln!(
-                "[agent] 第 {step}/{} 轮开始 model={}",
-                self.max_steps, task.model
+            tracing::info!(
+                step,
+                max_steps = self.max_steps,
+                model = %task.model,
+                messages = messages.len(),
+                "react 轮次开始"
             );
             let round_started = std::time::Instant::now();
             // 三个回调都要触发 on_event，用 RefCell 共享可变借用。
@@ -143,6 +153,7 @@ impl<G: ModelGateway> AgentService<G> {
                     messages: fit_context(messages.clone(), task.context_window),
                     tools: self.tool_defs(),
                     cancel: cancel.clone(),
+                    thinking_effort: task.thinking_effort.clone(),
                 },
                 &mut |delta| {
                     if is_cancelled() {
@@ -170,11 +181,14 @@ impl<G: ModelGateway> AgentService<G> {
                     }
                 },
             )?;
-            eprintln!(
-                "[agent] 第 {step} 轮结束 {}ms content={}字 tool_calls={}",
-                round_started.elapsed().as_millis(),
-                response.content.chars().count(),
-                response.tool_calls.len(),
+            tracing::info!(
+                step,
+                elapsed_ms = round_started.elapsed().as_millis() as u64,
+                content_chars = response.content.chars().count(),
+                tool_calls = response.tool_calls.len(),
+                prompt_tokens = response.prompt_tokens.unwrap_or(0),
+                completion_tokens = response.completion_tokens.unwrap_or(0),
+                "react 轮次结束"
             );
             prompt_tokens += response.prompt_tokens.unwrap_or(0);
             completion_tokens += response.completion_tokens.unwrap_or(0);
@@ -182,23 +196,43 @@ impl<G: ModelGateway> AgentService<G> {
 
             // 中断：保留已流出的正文（可能为空）。
             if is_cancelled() {
+                tracing::info!(step, content_chars = last_content.chars().count(), "运行被取消，返回部分内容");
+                let mut messages = messages;
+                if !last_content.trim().is_empty() {
+                    messages.push(ChatMessage::assistant(last_content.clone()));
+                }
                 return Ok(AgentOutcome {
                     content: last_content,
                     steps: step,
                     exhausted: false,
                     prompt_tokens,
                     completion_tokens,
+                    messages,
                 });
             }
 
             // 原生工具通道没有调用：本轮就是最终回答。
             if response.tool_calls.is_empty() {
+                if last_content.trim().is_empty() {
+                    // 上游断流在 llm 层表现为 Ok(空响应)：这里是它在编排层的落点，
+                    // 前端会收到"成功但空内容"。出现该日志优先查 genai 断流记录。
+                    tracing::warn!(
+                        step,
+                        "本轮无工具调用且正文为空：疑似上游流提前断流返回空响应（静默失败特征）"
+                    );
+                }
+                tracing::info!(step, "模型给出最终回答，react 循环收尾");
+                let mut messages = messages;
+                if !last_content.trim().is_empty() {
+                    messages.push(ChatMessage::assistant(last_content.clone()));
+                }
                 return Ok(AgentOutcome {
                     content: last_content,
                     steps: step,
                     exhausted: false,
                     prompt_tokens,
                     completion_tokens,
+                    messages,
                 });
             }
 
@@ -209,14 +243,28 @@ impl<G: ModelGateway> AgentService<G> {
             let mut tool_messages = Vec::new();
             for call in &response.tool_calls {
                 let input = call.arguments.to_string();
+                let input_chars = input.chars().count();
                 on_event(AgentStreamEvent::ToolCall {
                     name: &call.name,
                     input: &input,
                 });
+                tracing::info!(
+                    step,
+                    tool = %call.name,
+                    call_id = %call.id,
+                    input_chars,
+                    "工具调用开始"
+                );
+                let tool_started = std::time::Instant::now();
                 let (observation, is_error) = match self.tools.iter().find(|t| t.name() == call.name)
                 {
                     None => {
-                        eprintln!("[agent] 工具调用失败：未注册的工具 {}", call.name);
+                        tracing::warn!(
+                            step,
+                            tool = %call.name,
+                            call_id = %call.id,
+                            "工具调用失败：未注册的工具"
+                        );
                         (
                             format!(
                                 "未注册的工具：{}。请对照系统提示里的可用工具重试。",
@@ -229,13 +277,29 @@ impl<G: ModelGateway> AgentService<G> {
                         let is_final_tool = tool.is_final();
                         match tool.call(&input) {
                             Ok(output) => {
+                                tracing::info!(
+                                    step,
+                                    tool = %call.name,
+                                    call_id = %call.id,
+                                    elapsed_ms = tool_started.elapsed().as_millis() as u64,
+                                    output_chars = output.chars().count(),
+                                    is_final = is_final_tool,
+                                    "工具执行成功"
+                                );
                                 if is_final_tool {
                                     final_after_tools = true;
                                 }
                                 (output, false)
                             }
                             Err(error) => {
-                                eprintln!("[agent] 工具 {} 执行失败：{error}", call.name);
+                                tracing::warn!(
+                                    step,
+                                    tool = %call.name,
+                                    call_id = %call.id,
+                                    elapsed_ms = tool_started.elapsed().as_millis() as u64,
+                                    error = %error,
+                                    "工具执行失败（失败原因将回灌给模型重试）"
+                                );
                                 (
                                     format!("工具执行失败：{error}。请修正入参后重试。"),
                                     true,
@@ -256,12 +320,22 @@ impl<G: ModelGateway> AgentService<G> {
                 tool_messages.push(ChatMessage::tool_response(call.id.clone(), observation));
             }
             if final_after_tools {
+                tracing::info!(step, "final 工具提交成功，本轮完成");
+                let mut messages = messages;
+                // 补上本轮的助手工具调用消息与已执行的工具结果，下一 turn
+                // 恢复上下文时对话序列完整。
+                messages.push(ChatMessage::assistant_with_tool_calls(
+                    response.content.clone(),
+                    response.tool_calls.clone(),
+                ));
+                messages.extend(tool_messages);
                 return Ok(AgentOutcome {
                     content: last_content,
                     steps: step,
                     exhausted: false,
                     prompt_tokens,
                     completion_tokens,
+                    messages,
                 });
             }
             messages.push(ChatMessage::assistant_with_tool_calls(
@@ -275,12 +349,17 @@ impl<G: ModelGateway> AgentService<G> {
         }
 
         // 步数用尽：把最后一轮内容当作答案返回，交由上层决定是否重试。
+        tracing::warn!(
+            steps = self.max_steps,
+            "react 轮次耗尽，强制收尾（exhausted）"
+        );
         Ok(AgentOutcome {
             content: last_content,
             steps: self.max_steps,
             exhausted: true,
             prompt_tokens,
             completion_tokens,
+            messages,
         })
     }
 
@@ -371,66 +450,19 @@ pub fn tail_slice(text: &str, max_chars: usize) -> &str {
     }
 }
 
-fn task_instruction(action: GenerationAction, prompt: &str) -> String {
-    match action {
-        GenerationAction::Continue => {
-            let hint = if prompt.trim().is_empty() {
-                String::new()
-            } else {
-                format!("\n作者补充要求：{prompt}")
-            };
-            format!("根据作者要求，结合【正文最近内容】已有情节与语气，自然续写，通过 continue_writing 提交。{hint}")
-        }
-        GenerationAction::Consistency => {
-            let hint = if prompt.trim().is_empty() {
-                String::new()
-            } else {
-                format!("\n作者补充要求：{prompt}")
-            };
-            format!(
-                "检查「正文最近内容」与设定摘要、章节标题之间是否存在矛盾（人物、时间线、物品、称呼）。\
-逐条列出问题与依据；没有发现矛盾就直接说明。{hint}"
-            )
-        }
-        GenerationAction::Polish => {
-            let hint = if prompt.trim().is_empty() {
-                String::new()
-            } else {
-                format!("\n作者补充要求：{prompt}")
-            };
-            format!("按作者要求改写「待润色片段」；无补充要求时做润色，保持情节、人称与信息量不变。\
-通过 rewrite_text 提交，anchor 用待润色片段原文。{hint}")
-        }
-        GenerationAction::Chat | GenerationAction::Omni => {
-            if prompt.trim().is_empty() {
-                "结合当前章节，给作者下一步写作建议。".to_string()
-            } else {
-                prompt.to_string()
-            }
-        }
-        GenerationAction::Setup => {
-            let hint = if prompt.trim().is_empty() {
-                String::new()
-            } else {
-                format!("\n作者提供的世界观描述：\n{prompt}")
-            };
-            format!(
-                "请把上面的世界观描述整理成结构化设定集：先用 search_facts / get_entity 了解已有设定避免重复，\
-再通过 propose_codex 逐条提交提案——实体（角色/势力/地点/物品/生物/概念）、实体间关系、\
-重要历程事件与关键条目，每条提案给出一句话依据；一批尽量完整，不要遗漏主要人物与势力。\
-全部提交后，用一两句话总结提出的提案数量与要点。{hint}"
-            )
-        }
+fn task_instruction(prompt: &str) -> String {
+    if prompt.trim().is_empty() {
+        "结合当前章节，给作者下一步写作建议。".to_string()
+    } else {
+        prompt.to_string()
     }
 }
 
-/// 装配一次生成的消息列表：system（纪律 + 文风占位）+ 历史 + 带分层
-/// Brief 的 user。文本结构由 codex::layers 统一渲染，续写与右栏预览同源。
+/// 装配一次讨论的消息列表：system（纪律 + 文风占位）+ 历史 + 带分层
+/// Brief 的 user。文本结构由 codex::layers 统一渲染。
 pub fn build_generation_messages(
     context: &ChapterContext,
-    action: GenerationAction,
     prompt: &str,
-    selection: Option<&str>,
     history: &[ChatTurnDto],
 ) -> Vec<ChatMessage> {
     let tail = tail_slice(&context.chapter_content, TAIL_CHARS);
@@ -445,22 +477,12 @@ pub fn build_generation_messages(
         chapter = context.chapter_title,
         words = context.word_count,
     );
-    let task = task_instruction(action, prompt);
-    let polish = if action == GenerationAction::Polish {
-        let target = selection
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .unwrap_or(tail);
-        Some(target)
-    } else {
-        None
-    };
+    let task = task_instruction(prompt);
     let render_ctx = crate::codex::RenderContext {
         book_title: &context.book_title,
         synopsis: context.synopsis.as_deref(),
         chapter_line: &chapter_line,
         tail,
-        polish,
         task: &task,
     };
 
@@ -489,7 +511,7 @@ pub fn build_generation_messages(
 mod tests {
     use super::*;
     use crate::llm::{ChatRequest, ChatResponse, ModelGateway, ToolCallOut};
-    use crate::shared::dto::{CodexFactDto, CodexThreadDto, GenerationAction};
+    use crate::shared::dto::{CodexFactDto, CodexThreadDto};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -625,6 +647,7 @@ mod tests {
             system: None,
             prompt: "写一句开头".to_string(),
             history: Vec::new(),
+            thinking_effort: None,
         }
     }
 
@@ -804,13 +827,6 @@ mod tests {
         assert!(!outcome.exhausted);
     }
 
-    #[test]
-    fn setup_action_instruction_requests_propose_calls() {
-        let instruction = task_instruction(GenerationAction::Setup, "修仙世界，灵气枯竭。");
-        assert!(instruction.contains("propose_codex"));
-        assert!(instruction.contains("修仙世界，灵气枯竭。"));
-    }
-
     fn context(content: &str) -> ChapterContext {
         ChapterContext {
             book_title: "长夜将明".to_string(),
@@ -835,18 +851,11 @@ mod tests {
 
     #[test]
     fn prompt_contains_book_chapter_and_task() {
-        let messages = build_generation_messages(
-            &context("沈砚推门进来。"),
-            GenerationAction::Continue,
-            "",
-            None,
-            &[],
-        );
+        let messages = build_generation_messages(&context("沈砚推门进来。"), "", &[]);
         let user = &messages.last().expect("user").content;
         assert!(user.contains("《长夜将明》"));
         assert!(user.contains("第 2 章 雪夜来客"));
         assert!(user.contains("沈砚推门进来。"));
-        assert!(user.contains("自然续写"));
         assert!(!user.contains("待润色片段"));
     }
 
@@ -913,7 +922,7 @@ mod tests {
             threads: vec![],
             ending_mood: "紧张".to_string(),
         });
-        let messages = build_generation_messages(&ctx, GenerationAction::Continue, "", None, &[]);
+        let messages = build_generation_messages(&ctx, "", &[]);
         let system = &messages.first().expect("system").content;
         assert!(system.contains("[角色与纪律]"));
         assert!(system.contains("知情边界"));
@@ -939,12 +948,10 @@ mod tests {
     }
 
     #[test]
-    fn polish_includes_selection_and_history_order() {
+    fn history_turns_keep_order() {
         let messages = build_generation_messages(
             &context("原文。"),
-            GenerationAction::Polish,
-            "",
-            Some("他把钥匙按进掌心。"),
+            "接着说",
             &[
                 ChatTurnDto {
                     role: "user".to_string(),
@@ -960,8 +967,6 @@ mod tests {
         assert!(matches!(messages[1].role, crate::llm::Role::User));
         assert!(matches!(messages[2].role, crate::llm::Role::Assistant));
         let user = &messages.last().expect("user").content;
-        assert!(user.contains("【待润色片段】"));
-        assert!(user.contains("按进掌心"));
-        assert!(user.contains("rewrite_text"));
+        assert!(user.contains("接着说"));
     }
 }

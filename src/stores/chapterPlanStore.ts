@@ -2,7 +2,6 @@ import { create } from 'zustand';
 import { api, errorMessage } from '../api/client';
 import type {
   CodexChapterPlan,
-  CodexChapterPlanInput,
   CodexChapterSummary,
   CodexChapterSummaryInput,
   CodexTimeline,
@@ -29,16 +28,6 @@ type ChapterPlanState = {
   loadChapter: (chapterId: string | null) => Promise<void>;
   saveVolumePlan: (bookId: string, input: CodexVolumePlanInput) => Promise<CodexVolumePlan>;
   deleteVolumePlan: (id: string) => Promise<void>;
-  saveChapterPlan: (
-    bookId: string,
-    input: CodexChapterPlanInput,
-  ) => Promise<CodexChapterPlan>;
-  /** 生成作战图：意向可空（只根据账目生成），返回带写前检查 conflicts 的作战图。 */
-  generatePlan: (
-    bookId: string,
-    chapterId: string,
-    intent: string | null,
-  ) => Promise<CodexChapterPlan>;
   saveSummary: (
     bookId: string,
     input: CodexChapterSummaryInput,
@@ -117,18 +106,6 @@ export const useChapterPlanStore = create<ChapterPlanState>()((set, get) => {
       await api.deleteCodexVolumePlan(id);
       const { bookId } = get();
       if (bookId) await reloadBook(bookId);
-    },
-
-    saveChapterPlan: async (bookId, input) => {
-      const plan = await api.saveCodexChapterPlan(bookId, input);
-      set({ chapterPlan: plan });
-      return plan;
-    },
-
-    generatePlan: async (bookId, chapterId, intent) => {
-      const plan = await api.generateChapterPlan(bookId, chapterId, intent);
-      set({ chapterPlan: plan });
-      return plan;
     },
 
     saveSummary: async (bookId, input) => {

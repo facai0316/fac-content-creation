@@ -6,6 +6,18 @@ export type SideTab = 'outline' | 'codex' | 'proposals';
 /** 外观模式：写入 <Theme mode>，root Theme 会同步 data-theme 到 <html>。 */
 export type ThemeMode = 'light' | 'dark';
 
+/** 「和 Agent 讨论」的跨组件请求：草稿页发起，ChatPanel 消费后清空（ADR 0006）。 */
+export interface DraftDiscussRequest {
+  draftId: string;
+  title: string;
+  text: string;
+}
+
+/** 设定集「新建」按钮的跨组件信号：页头发起，EntityTab/ThreadsTab 消费后清空。 */
+export interface CodexAddSignal {
+  target: 'entity' | 'thread';
+}
+
 const THEME_MODE_KEY = 'studio-theme-mode';
 
 /** 首次启动没有存档时跟随系统偏好；之后用户切换的值持久化在 localStorage。 */
@@ -28,6 +40,14 @@ type UiState = {
   isChatOpen: boolean;
   sideTab: SideTab;
   themeMode: ThemeMode;
+  /** 待发送的草稿讨论请求；ChatPanel 消费（发送或提示冲突）后置回 null。 */
+  draftDiscussRequest: DraftDiscussRequest | null;
+  requestDraftDiscuss: (request: DraftDiscussRequest) => void;
+  clearDraftDiscuss: () => void;
+  /** 待处理的设定集「新建」请求；对应页签消费后置回 null。 */
+  codexAddSignal: CodexAddSignal | null;
+  requestCodexAdd: (signal: CodexAddSignal) => void;
+  consumeCodexAdd: () => void;
   toggleBookDrop: () => void;
   closeBookDrop: () => void;
   openNewBook: () => void;
@@ -57,6 +77,12 @@ export const useUiStore = create<UiState>()((set) => ({
   isChatOpen: true,
   sideTab: 'outline',
   themeMode: initialThemeMode(),
+  draftDiscussRequest: null,
+  requestDraftDiscuss: (request) => set({ draftDiscussRequest: request }),
+  clearDraftDiscuss: () => set({ draftDiscussRequest: null }),
+  codexAddSignal: null,
+  requestCodexAdd: (signal) => set({ codexAddSignal: signal }),
+  consumeCodexAdd: () => set({ codexAddSignal: null }),
   toggleBookDrop: () =>
     set((state) => ({ isBookDropOpen: !state.isBookDropOpen })),
   closeBookDrop: () => set({ isBookDropOpen: false }),

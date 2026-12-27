@@ -25,9 +25,16 @@ export const studioTheme = defineTheme({
     '--color-appbar-icon': ['#f3edf9', '#541d00'], // semi-violet-0 / semi-orange-9
     '--color-appbar-icon-muted': ['#f3edf99e', '#541d009e'],
     '--color-appbar-selected': ['#f3edf92e', '#541d0024'],
+    /* AppBar 阴影：几何参数沿用 --shadow-low（0 2px 4px / 0 4px 8px），颜色
+       用 appbar 底色系列：light 紫系（violet-9 #281475）、dark 橙棕系
+       （orange-9 #541d00），alpha 40%/55%。模式切换只包在颜色位上——
+       light-dark() 不能包裹整个 box-shadow 值，否则声明非法、阴影消失。 */
+    '--shadow-appbar':
+      '0 2px 4px light-dark(#28147566, #541d0066), 0 4px 8px light-dark(#2814758c, #541d008c)',
     /* 发丝线/分隔线：奶油色，深色下降低透明度避免刺眼。 */
     '--color-line': ['#f7f0decc', '#f1e9d64d'],
-    '--size-appbar': '40px',
+    /* 6px 内边距 + 32px 图标按钮 → 44px 栏宽，四周留白一致。 */
+    '--size-appbar': '44px',
   },
   components: {
     /* Badge 收紧到最小并去掉胶囊圆角：与按钮/输入等元素同用 --radius-element，

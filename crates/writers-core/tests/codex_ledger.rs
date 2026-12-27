@@ -12,7 +12,7 @@ fn now() -> String {
 }
 
 /// 手动建到版本 6 的库（测试存量搬迁用）。
-fn v6_conn() -> Connection {    let mut conn = Connection::open_in_memory().expect("内存库");
+fn v6_conn() -> Connection {    let conn = Connection::open_in_memory().expect("内存库");
     for migration in &MIGRATIONS[..6] {
         conn.execute_batch(migration.sql).expect("应用旧迁移");
         conn.execute_batch(&format!("PRAGMA user_version = {}", migration.version))
@@ -440,17 +440,17 @@ fn write_validations_reject_oversized_or_duplicate_records() {
                 updated_at: now(),
             };
 
-            // 普通事实 81 字拒绝。
-            let err = codex::insert_fact(conn, &make("f1", "detail", "字".repeat(81)))
-                .expect_err("81 字普通事实应被拒绝");
+            // 普通事实 201 字拒绝。
+            let err = codex::insert_fact(conn, &make("f1", "detail", "字".repeat(201)))
+                .expect_err("201 字普通事实应被拒绝");
             assert!(matches!(err, AppError::Validation(_)));
-            // 规则类 120 字通过、151 字拒绝。
-            codex::insert_fact(conn, &make("f2", "rule", "规".repeat(120))).expect("120 字规则类通过");
-            let err = codex::insert_fact(conn, &make("f3", "rule", "规".repeat(151)))
-                .expect_err("151 字规则类应被拒绝");
+            // 规则类 300 字通过、401 字拒绝。
+            codex::insert_fact(conn, &make("f2", "rule", "规".repeat(300))).expect("300 字规则类通过");
+            let err = codex::insert_fact(conn, &make("f3", "rule", "规".repeat(401)))
+                .expect_err("401 字规则类应被拒绝");
             assert!(matches!(err, AppError::Validation(_)));
 
-            // 实体简介 31 字拒绝、30 字通过（走 store 写入口触发校验）。
+            // 实体简介 101 字拒绝、100 字通过（走 store 写入口触发校验）。
             let make_entity = |id: &str, name: &str, summary: String| codex::EntityRecord {
                 id: id.to_string(),
                 book_id: "b1".to_string(),
@@ -471,25 +471,25 @@ fn write_validations_reject_oversized_or_duplicate_records() {
                 created_at: now(),
                 updated_at: now(),
             };
-            let err = codex::insert_entity(conn, &make_entity("e2", "陈默", "默".repeat(31)))
-                .expect_err("31 字简介应被拒绝");
+            let err = codex::insert_entity(conn, &make_entity("e2", "陈默", "默".repeat(101)))
+                .expect_err("101 字简介应被拒绝");
             assert!(matches!(err, AppError::Validation(_)));
-            codex::insert_entity(conn, &make_entity("e3", "陈默", "默".repeat(30)))
-                .expect("30 字简介通过");
+            codex::insert_entity(conn, &make_entity("e3", "陈默", "默".repeat(100)))
+                .expect("100 字简介通过");
 
-            // 章摘要 301 字拒绝。
+            // 章摘要 801 字拒绝。
             let err = codex::upsert_chapter_summary(
                 conn,
                 &codex::ChapterSummaryRecord {
                     chapter_id: "ch1".to_string(),
                     book_id: "b1".to_string(),
-                    summary: "摘".repeat(301),
+                    summary: "摘".repeat(801),
                     ending_mood: String::new(),
                     threads_touched: "[]".to_string(),
                     updated_at: now(),
                 },
             )
-            .expect_err("301 字章摘要应被拒绝");
+            .expect_err("801 字章摘要应被拒绝");
             assert!(matches!(err, AppError::Validation(_)));
 
             // 别名：空值拒绝，重复登记报唯一约束错误。
@@ -616,6 +616,8 @@ fn delete_entity_cascades_and_cleans_references() {
                     threads: "[]".to_string(),
                     ending_mood: String::new(),
                     conflicts: "[]".to_string(),
+                    beats: "[]".to_string(),
+                    constraints: "[]".to_string(),
                     updated_at: now(),
                 },
             )?;

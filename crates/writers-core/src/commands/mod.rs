@@ -1,6 +1,6 @@
 //! commands：应用层用例。Tauri 层只做参数透传与事件广播，业务规则都在这里。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,53 +16,20 @@ use crate::shared::dto::*;
 use crate::shared::error::{AppError, AppResult};
 use crate::shared::events::{AgentStep, GenerationCard};
 use crate::shared::now_iso;
-use crate::store::{book, chapter, model, provider, settings, usage, Store};
+use crate::store::{book, chapter, draft, model, provider, settings, usage, Store};
 
 pub mod codex;
+pub mod prose;
 
-/// 讨论模式的 react 指导：只读查证设定与正文，不产出正文提交卡、不改设定。
+/// 讨论模式的 react 指导：只读查证设定与正文；作者引用正文要求改写时提交改写卡。
 const CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨论创作。\
 回答简洁可用。提到设定相关的事实前，先用 search_facts / get_entity 查询设定集核实，\
 剧情线与时间线可用 list_threads / get_thread / get_timeline 查询；\
 需要核对正文细节时可用 grep_text / read_text 查看指定章节的正文。\
-讨论只是交流，不要提交正文卡，也不要提交设定提案；\
-产生的新设定与变更想法在回答里说明即可，由作者决定后再到搭设或全能模式落地。";
-
-/// 全能模式的 react 指导：装配全部工具，按作者意图自行选择提交方式。
-const OMNI_SYSTEM: &str = "你是中文小说写作助手，具备本应用的全部能力：\
-正文续写与改写（continue_writing / rewrite_text，提交卡由作者确认后进稿件）、\
-设定集提案（propose_codex 新增、edit_codex 修改、delete_codex 删除）\
-与只读检索（search_facts / get_entity / get_thread / list_threads / get_timeline / who_knows）、\
-正文检索与读取（grep_text / read_text，可用 chapter 参数查看任意章节）。\
-按作者意图选择工具：要产出或修改正文就用提交卡（一轮只提交一张卡，提交即本轮完成），\
-要新增、修改或删除设定就分别用 propose_codex / edit_codex / delete_codex 提案，\
-改删前先用只读工具查现状再提交；剧情演进导致的设定过期用 propose_codex 的 entry_close，\
-硬删除仅用于清除错误数据。\
-提交卡成功后不要复述正文，也不要重复提交。";
-
-/// 码字模式的 react 指导：正文只通过续写卡/改写卡提交，由作者确认后进稿件。
-/// 设定集只读可查证，变更/提案走讨论模式。
-const WRITE_SYSTEM: &str = "你是中文小说写作助手，专注正文产出。只提交可直接使用的正文，\
-不要寒暄、不要复述任务、不要解释思路；保持既定人称、语气与节奏，不擅自引入新设定。\
-作者要接在正文末尾的新内容时调用 continue_writing；\
-要修改已有文字——改写、重写、年轻化、换风格、调整某段、整章重写——一律调用 rewrite_text，绝不用 continue_writing 交改写结果；\
-定位方式三选一：anchor 给被替换的原文片段，或 start_line/end_line 按行定位（口径与 grep_text 一致），整章替换用 whole_chapter=true。\
-一轮只提交一张卡：续写卡或改写卡提交成功即本轮完成，立即结束回答，\
-不要再调用任何工具，也不要重复提交或在回答里复述正文。\
-动笔前可用 search_facts / get_entity 查询设定集核实事实，\
-剧情线与时间线可用 list_threads / get_thread / get_timeline 查询，\
-避免与设定矛盾；引用片段的前后文可用 grep_text 搜索或 read_text 按行号读取\
-（行号与引用块同一口径）；设定变更与提案不在码字模式处理，请作者到讨论模式进行。";
-
-/// 审核模式的 react 指导：对照设定集查矛盾，逐条列问题与依据。
-const REVIEW_SYSTEM: &str = "你是中文小说一致性审核助手。列出问题前可先用工具查询设定集核实事实；\
-逐条列出问题与依据，没有发现矛盾就直接说明，不要寒暄。";
-
-/// 搭设模式的 react 指导：把世界观描述拆成提案逐条提交。
-const SETUP_SYSTEM: &str = "你是小说设定搭建助手。作者会给你一段世界观描述，\
-请先用 search_facts / get_entity 了解已有设定避免重复，再调用 propose_codex 逐条提交提案\
-（实体、关系、历程事件、关键条目），每条提案附一句话依据；\
-一批尽量完整，不要遗漏主要人物与势力。全部提交后，用一两句话总结提案数量与要点。";
+讨论不提交设定提案；产生的新设定与变更想法在回答里说明即可，由作者决定后再落地。\
+作者引用了一段正文并要求润色、改写、换风格或调整这一段时，调用 rewrite_text 提交改写卡，\
+由作者确认后进稿；一轮只提交一张改写卡，提交后不要复述正文。\
+不要用叙述性的回答给出改写结果。";
 
 pub struct AppContext {
     store: Arc<Store>,
@@ -70,6 +37,8 @@ pub struct AppContext {
     data_dir: PathBuf,
     /// 正在进行的生成：generation_id -> 取消标记。
     cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// 正在后台推进的流水线运行 id（ADR 0007）：同一运行同时只允许一个推进任务。
+    prose_active: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AppContext {
@@ -83,6 +52,7 @@ impl AppContext {
             secrets,
             data_dir,
             cancellations: Mutex::new(HashMap::new()),
+            prose_active: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -93,6 +63,7 @@ impl AppContext {
             secrets,
             data_dir,
             cancellations: Mutex::new(HashMap::new()),
+            prose_active: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -305,14 +276,13 @@ impl AppContext {
         Ok(())
     }
 
-    /// 四条管线的默认模型配置。
+    /// 管线的默认模型配置。
     pub fn model_preferences(&self) -> AppResult<ModelPreferencesDto> {
         self.store.with_conn(|conn| {
             Ok(ModelPreferencesDto {
                 discuss: settings::get(conn, &ModelSlot::Discuss.settings_key())?,
                 write: settings::get(conn, &ModelSlot::Write.settings_key())?,
                 extract: settings::get(conn, &ModelSlot::Extract.settings_key())?,
-                omni: settings::get(conn, &ModelSlot::Omni.settings_key())?,
             })
         })
     }
@@ -531,6 +501,79 @@ impl AppContext {
         Ok(to_chapter_dto(record))
     }
 
+    // ---------- 讨论草稿 ----------
+
+    /// 书级草稿列表：按更新时间倒序，保留历史想法。
+    pub fn drafts(&self, book_id: &str) -> AppResult<Vec<DraftDto>> {
+        let exists = self
+            .store
+            .with_conn(|conn| book::find(conn, book_id))?
+            .is_some();
+        if !exists {
+            return Err(AppError::NotFound(format!("书籍 {book_id}")));
+        }
+        let rows = self
+            .store
+            .with_conn(|conn| draft::list_by_book(conn, book_id))?;
+        Ok(rows.into_iter().map(to_draft_dto).collect())
+    }
+
+    /// 新建空白草稿；标题留空，由作者自行填写。
+    pub fn create_draft(&self, book_id: &str) -> AppResult<DraftDto> {
+        let exists = self
+            .store
+            .with_conn(|conn| book::find(conn, book_id))?
+            .is_some();
+        if !exists {
+            return Err(AppError::NotFound(format!("书籍 {book_id}")));
+        }
+        let now = now_iso();
+        let record = draft::DraftRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            book_id: book_id.to_string(),
+            title: String::new(),
+            content: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        self.store.with_conn(|conn| draft::insert(conn, &record))?;
+        Ok(to_draft_dto(record))
+    }
+
+    /// 更新草稿标题/内容；自动保存频繁触发，不校验非空也不动 book.updated_at。
+    pub fn update_draft(&self, id: &str, input: DraftUpdate) -> AppResult<DraftDto> {
+        if input.title.is_none() && input.content.is_none() {
+            return Err(AppError::Validation("草稿更新内容不能为空请求".to_string()));
+        }
+        let updated_at = now_iso();
+        let affected = self.store.with_conn(|conn| {
+            draft::update(
+                conn,
+                id,
+                input.title.as_deref(),
+                input.content.as_deref(),
+                &updated_at,
+            )
+        })?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("草稿 {id}")));
+        }
+        let record = self
+            .store
+            .with_conn(|conn| draft::find(conn, id))?
+            .ok_or_else(|| AppError::NotFound(format!("草稿 {id}")))?;
+        Ok(to_draft_dto(record))
+    }
+
+    /// 删除草稿；引用了该草稿的聊天历史已随消息持久化，不受影响。
+    pub fn delete_draft(&self, id: &str) -> AppResult<()> {
+        let affected = self.store.with_conn(|conn| draft::delete(conn, id))?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("草稿 {id}")));
+        }
+        Ok(())
+    }
+
     /// 按管线槽位解析模型：显式指定的 model_id 优先（聊天面板手动选择），
     /// 其次槽位配置的默认模型，再退回全局默认，最后取第一个可用模型。
     /// 槽位配置指向已删除的模型时静默跳到下一级，不报错。
@@ -590,7 +633,7 @@ impl AppContext {
 
     // ---------- 流式生成 ----------
 
-    /// 生成入口：direct 单次流式调用；react 走流式工具循环（讨论/搭设）。
+    /// 生成入口：讨论模式的 react 流式工具循环。
     /// 中断时返回已生成的部分内容。
     pub fn generate_stream(
         &self,
@@ -599,11 +642,7 @@ impl AppContext {
         on_delta: &mut dyn FnMut(&str),
         on_step: &mut dyn FnMut(AgentStep),
     ) -> AppResult<GenerationResult> {
-        if matches!(
-            request.action,
-            GenerationAction::Chat | GenerationAction::Setup | GenerationAction::Omni
-        ) && request.prompt.trim().is_empty()
-        {
+        if request.prompt.trim().is_empty() {
             return Err(AppError::Validation("消息不能为空".to_string()));
         }
 
@@ -618,13 +657,21 @@ impl AppContext {
             Ok((book_row.book, chapter_record))
         })?;
 
-        let (provider_record, model_record) = self.resolve_model_for_slot(
-            ModelSlot::for_action(request.action),
-            request.model_id.as_deref(),
-        )?;
+        let (provider_record, model_record) =
+            self.resolve_model_for_slot(ModelSlot::Discuss, request.model_id.as_deref())?;
+        tracing::info!(
+            run_id = %generation_id,
+            provider = %provider_record.name,
+            model = %model_record.name,
+            context_window = model_record.context_window,
+            history_turns = request.history.len(),
+            prompt_chars = request.prompt.chars().count(),
+            thinking_effort = request.thinking_effort.as_deref().unwrap_or("default"),
+            "生成请求装配开始"
+        );
         let gateway = self.gateway_for(&provider_record)?;
 
-        // 优先用前端未落库的正文，保证续写接的是最新一段。
+        // 优先用前端未落库的正文，保证改写引用接的是最新一段。
         let content = request
             .chapter_content
             .clone()
@@ -637,9 +684,19 @@ impl AppContext {
             chapter_record.title,
             crate::agent::tail_slice(&content, crate::agent::TAIL_CHARS)
         );
-        let preview = self
-            .assemble_brief(&request.book_id, &chapter_record.id, &codex_tail)
-            .unwrap_or_default();
+        let preview = match self.assemble_brief(&request.book_id, &chapter_record.id, &codex_tail) {
+            Ok(preview) => preview,
+            Err(error) => {
+                tracing::warn!(
+                    run_id = %generation_id,
+                    book = %request.book_id,
+                    chapter = %chapter_record.id,
+                    error = %error,
+                    "Brief 装配失败，降级为空简报继续生成"
+                );
+                Default::default()
+            }
+        };
 
         let context = ChapterContext {
             book_title: book_record.title,
@@ -651,13 +708,7 @@ impl AppContext {
             brief: preview.brief,
             style: preview.style,
         };
-        let messages = build_generation_messages(
-            &context,
-            request.action,
-            &request.prompt,
-            request.selection.as_deref(),
-            &request.history,
-        );
+        let messages = build_generation_messages(&context, &request.prompt, &request.history);
         let messages = crate::llm::fit_context(messages, model_record.context_window);
         let prompt_text = messages
             .iter()
@@ -671,6 +722,18 @@ impl AppContext {
                 .cancellations
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // 同一 run_id 不允许并发两跑：前端每次发送都生成新 UUID，出现重复
+            // 只可能是页面刷新触发 Tauri 对挂起中 invoke 的重放——拒绝它，
+            // 否则会出现同一任务后台双跑、取消令牌互相覆盖。
+            if registry.contains_key(generation_id) {
+                tracing::warn!(
+                    run_id = %generation_id,
+                    "收到同一 run_id 的重复请求（疑似页面刷新触发 IPC 重放），拒绝执行"
+                );
+                return Err(AppError::Validation(
+                    "该生成任务仍在运行中，请勿重复发起".to_string(),
+                ));
+            }
             registry.insert(generation_id.to_string(), Arc::clone(&token));
         }
 
@@ -705,6 +768,14 @@ impl AppContext {
                 let completion_tokens = response
                     .completion_tokens
                     .unwrap_or_else(|| estimate_tokens(&response.content) as u32);
+                tracing::info!(
+                    run_id = %generation_id,
+                    cancelled,
+                    exhausted,
+                    content_chars = response.content.chars().count(),
+                    elapsed_ms,
+                    "生成核心流程结束"
+                );
                 let usage_id = self.record_usage(
                     &provider_record,
                     &model_record,
@@ -725,21 +796,33 @@ impl AppContext {
                 })
             }
             Err(error) => {
+                tracing::error!(
+                    run_id = %generation_id,
+                    error = %error,
+                    elapsed_ms,
+                    "生成核心流程失败"
+                );
                 // 请求已经发出但失败，也留一条 error 用量，方便之后排查。
-                let _ = self.record_usage(
+                if let Err(usage_error) = self.record_usage(
                     &provider_record,
                     &model_record,
                     request,
                     "error",
                     prompt_tokens,
                     0,
-                );
+                ) {
+                    tracing::warn!(
+                        run_id = %generation_id,
+                        error = %usage_error,
+                        "失败用量记录写入失败（已忽略）"
+                    );
+                }
                 Err(error)
             }
         }
     }
 
-    /// react 流式分支：讨论/搭设动作挂设定集工具，工具调用与结果以 `ai://step` 事件外发。
+    /// react 流式分支：讨论模式挂设定集与正文工具，工具调用与结果以 `ai://step` 事件外发。
     #[allow(clippy::too_many_arguments)]
     fn stream_react(
         &self,
@@ -761,35 +844,18 @@ impl AppContext {
         let user_message = iter.next_back().expect("装配结果必有 user 消息");
         let history: Vec<crate::llm::ChatMessage> = iter.collect();
 
-        let guidance = match request.action {
-            GenerationAction::Setup => SETUP_SYSTEM,
-            GenerationAction::Continue | GenerationAction::Polish => WRITE_SYSTEM,
-            GenerationAction::Consistency => REVIEW_SYSTEM,
-            GenerationAction::Omni => OMNI_SYSTEM,
-            _ => CHAT_SYSTEM,
-        };
-        // 待确认提案清单只发给带提案工具的动作（搭设/全能），避免无提案权限的模式被清单误导。
-        let system = if matches!(request.action, GenerationAction::Setup | GenerationAction::Omni) {
-            format!(
-                "{guidance}\n\n当前书籍 ID：{}。工具入参里的 book_id 一律用这个值。\n\n{}",
-                request.book_id,
-                self.pending_proposals_block(&request.book_id)
-            )
-        } else {
-            format!(
-                "{guidance}\n\n当前书籍 ID：{}。设定集查询工具入参里的 book_id 一律用这个值。",
-                request.book_id
-            )
-        };
+        let system = format!(
+            "{CHAT_SYSTEM}\n\n当前书籍 ID：{}。设定集查询工具入参里的 book_id 一律用这个值。",
+            request.book_id
+        );
         // 文风段排在纪律（react 指导）之后，一次会话内不变以便缓存。
         let system = crate::codex::append_style(&system, style);
 
         // 工具失败会消耗轮次重试，步数给足避免模型被迫中途收尾；
         // 耗尽时前端有「轮次耗尽」提示，作者可点击继续。
         let service = AgentService::new(gateway)
-            .with_tools(assemble_tools(
+            .with_tools(assemble_discussion_tools(
                 Arc::clone(&self.store),
-                request.action,
                 request.chapter_content.as_deref().unwrap_or(""),
                 &request.book_id,
                 chapter_no,
@@ -802,41 +868,98 @@ impl AppContext {
             system: Some(system),
             prompt: user_message.content,
             history,
+            thinking_effort: request.thinking_effort.clone(),
         };
 
         let generation_id = generation_id.to_string();
-        // 思考文本按轮累计、全量随事件下发（前端原地替换做滚动展示）；
-        // 工具事件标志轮次边界，新一轮重新累计。
+        // 思考文本滑动窗口：只保留最近一段思考用于展示，思考期间持续刷新——
+        // 旧实现从头部累计、4000 字封顶后停止更新，长思考（实测 3 分 42 秒）
+        // 界面会静止两分多钟，观感与卡死无异。活性指示用全量口径：
+        // thinking_total_chars / thinking_elapsed_ms 随事件下发。
         const THINKING_STEP_CHARS: usize = 4_000;
         let mut thinking_buf = String::new();
+        let mut thinking_total_chars = 0u64;
+        let mut thinking_started = std::time::Instant::now();
+        // 思考事件节流：推理模型每秒可产出数十个增量，若逐条外发，每条还携带
+        // 全量思考缓冲（上限 4000 字），实测一轮 17k 增量 ≈ 70MB IPC，把 webview
+        // 主线程打满导致界面冻结假死——每 80 字或 150ms 才发一次；缓冲封顶后
+        // 内容不再变化，直接停止发送。
+        const THINKING_DELTA_CHARS: usize = 80;
+        const THINKING_DELTA_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+        let mut thinking_last_len = 0u64;
+        let mut thinking_last_emit = std::time::Instant::now();
         // 卡片正文流式节流：入参增量很密，逐条外发会让前端高频重渲染
         // 大文本——每 24 字或 150ms 才发一次（终卡以轮末 ToolCall 为准，无损）。
         const CARD_DELTA_CHARS: usize = 24;
         const CARD_DELTA_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
         let mut card_last_len = 0usize;
         let mut card_last_emit = std::time::Instant::now();
+        // 终卡时的流式增量计数：>0 说明前端有机会看到流式卡，0 说明卡片
+        // 是整卡出现的（入参未流式或被节流吞掉），复盘「整卡出」看这里。
+        let mut card_delta_events = 0u32;
+        // 正文增量节流：与思考/卡片同理——密集写作轮里正文小块可达每秒上百，
+        // 攒 80 字或 150ms 再发一次；轮边界（工具调用）与流结束处冲刷余量。
+        const CONTENT_DELTA_CHARS: usize = 80;
+        const CONTENT_DELTA_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+        let mut content_buf = String::new();
+        let mut content_last_emit = std::time::Instant::now();
         let outcome = service.run_stream(
             task,
             Some(token),
             &mut |event| match event {
                 AgentStreamEvent::Thinking(delta) => {
-                    if thinking_buf.chars().count() < THINKING_STEP_CHARS {
-                        thinking_buf.push_str(delta);
+                    thinking_total_chars += delta.chars().count() as u64;
+                    thinking_buf.push_str(delta);
+                    // 滑动窗口：只留最近 4000 字，前面的滚动丢弃。
+                    let buf_len = thinking_buf.chars().count();
+                    if buf_len > THINKING_STEP_CHARS {
+                        let excess = buf_len - THINKING_STEP_CHARS;
+                        let cut = thinking_buf
+                            .char_indices()
+                            .nth(excess)
+                            .map(|(index, _)| index)
+                            .unwrap_or(thinking_buf.len());
+                        thinking_buf.replace_range(..cut, "");
                     }
-                    on_step(AgentStep {
-                        generation_id: generation_id.clone(),
-                        kind: "thinking".to_string(),
-                        label: "思考".to_string(),
-                        detail: Some(thinking_buf.clone()),
-                        failed: false,
-                        card: None,
-                    });
+                    // 节流按全量字数计：窗口封顶后仍能持续刷新活性指示。
+                    if thinking_total_chars > thinking_last_len
+                        && (thinking_total_chars >= thinking_last_len + THINKING_DELTA_CHARS as u64
+                            || thinking_last_emit.elapsed() >= THINKING_DELTA_INTERVAL)
+                    {
+                        thinking_last_len = thinking_total_chars;
+                        thinking_last_emit = std::time::Instant::now();
+                        on_step(AgentStep {
+                            generation_id: generation_id.clone(),
+                            kind: "thinking".to_string(),
+                            label: "思考".to_string(),
+                            detail: Some(thinking_buf.clone()),
+                            failed: false,
+                            card: None,
+                            thinking_total_chars: Some(thinking_total_chars),
+                            thinking_elapsed_ms: Some(
+                                thinking_started.elapsed().as_millis() as u64
+                            ),
+                        });
+                    }
                 }
-                AgentStreamEvent::Content(delta) => on_delta(delta),
+                AgentStreamEvent::Content(delta) => {
+                    content_buf.push_str(delta);
+                    if content_buf.chars().count() >= CONTENT_DELTA_CHARS
+                        || content_last_emit.elapsed() >= CONTENT_DELTA_INTERVAL
+                    {
+                        on_delta(&content_buf);
+                        content_buf.clear();
+                        content_last_emit = std::time::Instant::now();
+                    }
+                }
                 AgentStreamEvent::ToolCallDelta { name, args } => {
                     // 只对卡片工具做正文流式预览；检索类工具的入参增量忽略。
                     if let Some(card_kind) = card_tool_kind(name) {
+                        // 轮边界：思考窗口与活性计数一并重置。
                         thinking_buf.clear();
+                        thinking_total_chars = 0;
+                        thinking_last_len = 0;
+                        thinking_started = std::time::Instant::now();
                         if let Some(text) = extract_partial_string(args, "text") {
                             let now = std::time::Instant::now();
                             let len = text.chars().count();
@@ -848,8 +971,7 @@ impl AppContext {
                                 on_step(AgentStep {
                                     generation_id: generation_id.clone(),
                                     kind: "card_delta".to_string(),
-                                    label: if card_kind == "rewrite" { "改写卡" } else { "续写卡" }
-                                        .to_string(),
+                                    label: "改写卡".to_string(),
                                     detail: None,
                                     failed: false,
                                     card: Some(GenerationCard {
@@ -860,19 +982,39 @@ impl AppContext {
                                         end_line: None,
                                         whole_chapter: false,
                                     }),
+                                    thinking_total_chars: None,
+                                    thinking_elapsed_ms: None,
                                 });
+                                card_delta_events += 1;
                             }
                         }
                     }
                 }
                 AgentStreamEvent::ToolCall { name, input } => {
+                    // 轮边界：先把攒着的正文余量冲出去，保证正文先于工具事件到达。
+                    if !content_buf.is_empty() {
+                        on_delta(&content_buf);
+                        content_buf.clear();
+                        content_last_emit = std::time::Instant::now();
+                    }
+                    // 思考窗口与活性计数重置（新一轮从零累计）。
                     thinking_buf.clear();
+                    thinking_total_chars = 0;
+                    thinking_last_len = 0;
+                    thinking_started = std::time::Instant::now();
                     if let Some(card_kind) = card_tool_kind(&name) {
+                        tracing::info!(
+                            tool = %name,
+                            delta_events = card_delta_events,
+                            input_chars = input.chars().count(),
+                            "卡片终卡提交"
+                        );
+                        card_delta_events = 0;
                         let card_input = parse_card_input(&name, input);
                         on_step(AgentStep {
                             generation_id: generation_id.clone(),
                             kind: "card".to_string(),
-                            label: if card_kind == "rewrite" { "改写卡" } else { "续写卡" }.to_string(),
+                            label: "改写卡".to_string(),
                             detail: None,
                             failed: false,
                             card: Some(GenerationCard {
@@ -883,6 +1025,8 @@ impl AppContext {
                                 end_line: card_input.end_line,
                                 whole_chapter: card_input.whole_chapter,
                             }),
+                            thinking_total_chars: None,
+                            thinking_elapsed_ms: None,
                         });
                     } else {
                         on_step(AgentStep {
@@ -892,6 +1036,8 @@ impl AppContext {
                             detail: None,
                             failed: false,
                             card: None,
+                            thinking_total_chars: None,
+                            thinking_elapsed_ms: None,
                         });
                     }
                 }
@@ -905,11 +1051,17 @@ impl AppContext {
                             detail: None,
                             failed: is_error,
                             card: None,
+                            thinking_total_chars: None,
+                            thinking_elapsed_ms: None,
                         });
                     }
                 }
             },
         )?;
+        // 流结束（含取消）：把攒着的正文余量冲出去，气泡尾部不丢字。
+        if !content_buf.is_empty() {
+            on_delta(&content_buf);
+        }
         Ok((
             crate::llm::ChatResponse {
                 content: outcome.content,
@@ -922,14 +1074,40 @@ impl AppContext {
         ))
     }
 
+    /// 占用流水线运行的推进权：成功返回 true，已被占用返回 false。
+    /// 所有会推进状态的命令先 acquire，失败返回 Validation；
+    /// 推进结束或出错时必须 release（用作用域守卫保证不遗漏）。
+    pub fn prose_try_acquire(&self, run_id: &str) -> bool {
+        let mut active = self
+            .prose_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.insert(run_id.to_string())
+    }
+
+    pub fn prose_release(&self, run_id: &str) {
+        let mut active = self
+            .prose_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.remove(run_id);
+    }
+
     /// 标记中断：流读取循环会在下一个增量处停下，并保留已生成内容。
-    pub fn cancel_generation(&self, generation_id: &str) {
-        let registry = self
+    pub fn cancel_generation(&self, generation_id: &str) {        let registry = self
             .cancellations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(token) = registry.get(generation_id) {
             token.store(true, Ordering::Relaxed);
+            tracing::info!(run_id = %generation_id, "取消标记已置位");
+        } else {
+            // 找不到令牌 = 生成已结束（或从未注册）。前端还停在运行中时，
+            // 这条日志能直接指向「后端已收尾、前端 Promise 未返回」类卡死。
+            tracing::warn!(
+                run_id = %generation_id,
+                "取消请求找不到运行中的令牌（生成可能已结束或从未开始）"
+            );
         }
     }
 
@@ -972,7 +1150,7 @@ impl AppContext {
             model_name: model_record.name.clone(),
             book_id: Some(request.book_id.clone()),
             chapter_id: Some(request.chapter_id.clone()),
-            action: request.action.as_str().to_string(),
+            action: "chat".to_string(),
             status: status.to_string(),
             prompt_tokens: prompt_tokens as i64,
             completion_tokens: completion_tokens as i64,
@@ -985,12 +1163,12 @@ impl AppContext {
     }
 }
 
-// ---------- 续写/改写提交卡 ----------
+// ---------- 改写提交卡 ----------
 
-/// 卡片工具名 → 卡片类型（continue / rewrite）。
-const CARD_TOOLS: &[(&str, &str)] = &[("continue_writing", "continue"), ("rewrite_text", "rewrite")];
+/// 卡片工具名 → 卡片类型（rewrite）。
+const CARD_TOOLS: &[(&str, &str)] = &[("rewrite_text", "rewrite")];
 
-/// react 循环的轮次上限：讨论/搭设/码字的真实需求都在个位数轮，
+/// react 循环的轮次上限：讨论模式改写卡的真实需求都在个位数轮，
 /// 上限只兜模型病态循环（慢模型一轮可达数分钟，宽上限等于无限转圈）。
 const MAX_TOOL_STEPS: usize = 16;
 
@@ -1001,7 +1179,7 @@ fn card_tool_kind(name: &str) -> Option<&'static str> {
         .map(|(_, kind)| *kind)
 }
 
-/// 续写/改写「提交卡」工具：不在服务端落正文，只把正文交给前端卡片，
+/// 改写「提交卡」工具：不在服务端落正文，只把正文交给前端卡片，
 /// 由作者确认后再进稿件。回执引导模型不要复述正文。
 struct CardTool {
     name: &'static str,
@@ -1018,27 +1196,17 @@ impl AgentTool for CardTool {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        if self.name == "rewrite_text" {
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "anchor": {"type": "string", "description": "正文中被替换的原文片段（文本定位）"},
-                    "start_line": {"type": "integer", "description": "被替换范围的起始行号（含，从 1 计，口径与 grep_text 一致）；与 anchor 二选一"},
-                    "end_line": {"type": "integer", "description": "被替换范围的结束行号（含），缺省同 start_line"},
-                    "whole_chapter": {"type": "boolean", "description": "整章替换时为 true，text 给整章新正文；与 anchor / start_line 互斥"},
-                    "text": {"type": "string", "description": "改写后的完整正文"}
-                },
-                "required": ["text"]
-            })
-        } else {
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "description": "续写正文"}
-                },
-                "required": ["text"]
-            })
-        }
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "anchor": {"type": "string", "description": "正文中被替换的原文片段（文本定位）"},
+                "start_line": {"type": "integer", "description": "被替换范围的起始行号（含，从 1 计，口径与 grep_text 一致）；与 anchor 二选一"},
+                "end_line": {"type": "integer", "description": "被替换范围的结束行号（含），缺省同 start_line"},
+                "whole_chapter": {"type": "boolean", "description": "整章替换时为 true，text 给整章新正文；与 anchor / start_line 互斥"},
+                "text": {"type": "string", "description": "改写后的完整正文"}
+            },
+            "required": ["text"]
+        })
     }
 
     fn call(&self, _input: &str) -> AppResult<String> {
@@ -1052,88 +1220,47 @@ impl AgentTool for CardTool {
     }
 }
 
-/// 工具装配按动作分流：
-/// 码字（续写/润色）= 提交卡 + 正文工具 + 设定集只读查询（无提案权限）；
-/// 讨论（chat）与审核 = 设定集只读查询 + 正文工具，无提案/提交卡；
-/// 搭设 = 完整设定集工具（含提案）；
-/// 全能 = 全部工具（提交卡 + 完整设定集 + 正文工具）。
-fn assemble_tools(
+/// 讨论模式的固定工具装配：改写卡 + 全部只读检索工具 + 正文检索与读取。
+/// 正文工具以本章实时草稿为准，chapter 参数可查其他章。
+pub fn assemble_discussion_tools(
     store: Arc<Store>,
-    action: GenerationAction,
     chapter_content: &str,
     book_id: &str,
     chapter_no: usize,
 ) -> Vec<Box<dyn AgentTool>> {
-    /// 正文工具共用装配：本章实时草稿优先，chapter 参数可查其他章。
-    fn text_tools(
-        store: Arc<Store>,
-        chapter_content: &str,
-        book_id: &str,
-        chapter_no: usize,
-    ) -> Vec<Box<dyn AgentTool>> {
-        vec![
-            Box::new(GrepChapterTool {
-                store: Arc::clone(&store),
-                book_id: book_id.to_string(),
-                chapter_no,
-                content: chapter_content.to_string(),
-            }),
-            Box::new(ReadChapterTool {
-                store,
-                book_id: book_id.to_string(),
-                chapter_no,
-                content: chapter_content.to_string(),
-            }),
-        ]
-    }
-    match action {
-        GenerationAction::Continue | GenerationAction::Polish => {
-            let mut tools: Vec<Box<dyn AgentTool>> = vec![
-                Box::new(CardTool {
-                    name: "continue_writing",
-                    description: "续写正文：作者想让你接着正文末尾往下写新内容时调用。\
-修改、替换已有文字（改写/重写/年轻化等）不要用本工具，用 rewrite_text。\
-一轮只调用一次，提交即本轮完成。",
-                }),
-                Box::new(CardTool {
-                    name: "rewrite_text",
-                    description: "改写正文：作者想修改、替换或重写已有文字（年轻化、换风格、调整某段、整章重写等）时调用；\
+    let mut tools: Vec<Box<dyn AgentTool>> = vec![Box::new(CardTool {
+        name: "rewrite_text",
+        description: "改写正文：作者引用了一段正文并要求润色、改写、换风格或调整这段文字时调用；\
 定位方式三选一：anchor 给被替换的原文片段，或 start_line/end_line 按行定位（口径与 grep_text 一致），\
 整章替换用 whole_chapter=true 且 text 给整章新正文。\
 一轮只调用一次，提交即本轮完成。",
-                }),
-            ];
-            tools.extend(codex::codex_read_tools(Arc::clone(&store), chapter_no));
-            tools.extend(text_tools(store, chapter_content, book_id, chapter_no));
-            tools
-        }
-        GenerationAction::Chat | GenerationAction::Consistency => {
-            let mut tools = codex::codex_read_tools(Arc::clone(&store), chapter_no);
-            tools.extend(text_tools(store, chapter_content, book_id, chapter_no));
-            tools
-        }
-        GenerationAction::Setup => codex::codex_agent_tools(store, chapter_no),
-        GenerationAction::Omni => {
-            let mut tools: Vec<Box<dyn AgentTool>> = vec![
-                Box::new(CardTool {
-                    name: "continue_writing",
-                    description: "续写正文：作者想让你接着正文末尾往下写新内容时调用。\
-修改、替换已有文字（改写/重写/年轻化等）不要用本工具，用 rewrite_text。\
-一轮只调用一次，提交即本轮完成。",
-                }),
-                Box::new(CardTool {
-                    name: "rewrite_text",
-                    description: "改写正文：作者想修改、替换或重写已有文字（年轻化、换风格、调整某段、整章重写等）时调用；\
-定位方式三选一：anchor 给被替换的原文片段，或 start_line/end_line 按行定位（口径与 grep_text 一致），\
-整章替换用 whole_chapter=true 且 text 给整章新正文。\
-一轮只调用一次，提交即本轮完成。",
-                }),
-            ];
-            tools.extend(codex::codex_agent_tools(Arc::clone(&store), chapter_no));
-            tools.extend(text_tools(store, chapter_content, book_id, chapter_no));
-            tools
-        }
-    }
+    })];
+    tools.extend(assemble_research_tools(store, book_id, chapter_no, chapter_content));
+    tools
+}
+
+/// 只读检索工具装配（不含改写卡）：设定集检索 + 正文检索与读取。
+/// 讨论模式与写作编排 Agent（ADR 0008）共用。
+pub(crate) fn assemble_research_tools(
+    store: Arc<Store>,
+    book_id: &str,
+    chapter_no: usize,
+    chapter_content: &str,
+) -> Vec<Box<dyn AgentTool>> {
+    let mut tools = codex::codex_read_tools(Arc::clone(&store), chapter_no);
+    tools.push(Box::new(GrepChapterTool {
+        store: Arc::clone(&store),
+        book_id: book_id.to_string(),
+        chapter_no,
+        content: chapter_content.to_string(),
+    }));
+    tools.push(Box::new(ReadChapterTool {
+        store: Arc::clone(&store),
+        book_id: book_id.to_string(),
+        chapter_no,
+        content: chapter_content.to_string(),
+    }));
+    tools
 }
 
 /// 码字的正文检索工具：按关键词搜正文，返回匹配行及前后文（带行号）。
@@ -1153,35 +1280,13 @@ struct GrepChapterTool {
 mod tool_assembly_tests {
     use super::*;
 
-    /// 码字/讨论模式只装配只读检索 + 正文工具，任何提案类工具都不出现（04 验收）。
+    /// 讨论模式装配新清单：改写卡 + 只读检索 + 正文工具，任何提案类工具都不出现。
     #[test]
-    fn write_and_chat_modes_have_no_proposal_tools() {
+    fn discussion_mode_assembles_fixed_toolset() {
         let store = Arc::new(Store::open_in_memory().expect("内存库初始化"));
-        for action in [
-            GenerationAction::Continue,
-            GenerationAction::Polish,
-            GenerationAction::Chat,
-            GenerationAction::Consistency,
-        ] {
-            let tools = assemble_tools(Arc::clone(&store), action, "", "b1", 1);
-            let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
-            for proposal in ["propose_codex", "edit_codex", "delete_codex"] {
-                assert!(
-                    !names.contains(&proposal),
-                    "{action:?} 模式不应装配提案工具 {proposal}"
-                );
-            }
-        }
-    }
-
-    /// 码字模式装配完整新清单：提交卡 + 只读检索 + 正文工具。
-    #[test]
-    fn write_mode_assembles_new_read_tools() {
-        let store = Arc::new(Store::open_in_memory().expect("内存库初始化"));
-        let tools = assemble_tools(store, GenerationAction::Continue, "", "b1", 1);
+        let tools = assemble_discussion_tools(store, "", "b1", 1);
         let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
         for expected in [
-            "continue_writing",
             "rewrite_text",
             "search_facts",
             "get_entity",
@@ -1192,28 +1297,18 @@ mod tool_assembly_tests {
             "grep_text",
             "read_text",
         ] {
-            assert!(names.contains(&expected), "码字模式应装配 {expected}");
+            assert!(names.contains(&expected), "讨论模式应装配 {expected}");
         }
-    }
-
-    /// 搭设/全能装配提案工具 + 新只读检索。
-    #[test]
-    fn setup_mode_assembles_proposal_and_read_tools() {
-        let store = Arc::new(Store::open_in_memory().expect("内存库初始化"));
-        let tools = assemble_tools(store, GenerationAction::Setup, "", "b1", 1);
-        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
-        for expected in [
+        for forbidden in [
+            "continue_writing",
             "propose_codex",
             "edit_codex",
             "delete_codex",
-            "search_facts",
-            "get_entity",
-            "get_thread",
-            "list_threads",
-            "get_timeline",
-            "who_knows",
         ] {
-            assert!(names.contains(&expected), "搭设模式应装配 {expected}");
+            assert!(
+                !names.contains(&forbidden),
+                "讨论模式不应装配 {forbidden}"
+            );
         }
     }
 }
@@ -1530,7 +1625,7 @@ fn extract_partial_string(json: &str, key: &str) -> Option<String> {
 }
 
 /// 把工具调用转成前端状态行标签：动词 + 入参里的关键名字。
-fn tool_step_label(name: &str, input: &str) -> String {
+pub(crate) fn tool_step_label(name: &str, input: &str) -> String {
     const VERBS: &[(&str, &str)] = &[
         ("search_facts", "查设定"),
         ("get_entity", "查看实体"),
@@ -1541,6 +1636,9 @@ fn tool_step_label(name: &str, input: &str) -> String {
         ("propose_codex", "提交提案"),
         ("grep_text", "查正文"),
         ("read_text", "读正文"),
+        ("write_beat", "写出本拍"),
+        ("offer_outlines", "提供梗概"),
+        ("generate_card", "补作战卡"),
     ];
     let verb = VERBS
         .iter()
@@ -1600,6 +1698,17 @@ fn to_chapter_dto(record: chapter::ChapterRecord) -> ChapterDto {
         content: record.content,
         word_count: record.word_count,
         status: record.status,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+    }
+}
+
+fn to_draft_dto(record: draft::DraftRecord) -> DraftDto {
+    DraftDto {
+        id: record.id,
+        book_id: record.book_id,
+        title: record.title,
+        content: record.content,
         created_at: record.created_at,
         updated_at: record.updated_at,
     }
@@ -1746,16 +1855,6 @@ mod slot_resolution_tests {
         );
         ctx.set_model_preference(ModelSlot::Write, None).expect("清除");
         assert_eq!(ctx.model_preferences().expect("读取").write, None);
-    }
-
-    #[test]
-    fn for_action_maps_generation_actions() {
-        assert_eq!(ModelSlot::for_action(GenerationAction::Chat), ModelSlot::Discuss);
-        assert_eq!(ModelSlot::for_action(GenerationAction::Setup), ModelSlot::Discuss);
-        assert_eq!(ModelSlot::for_action(GenerationAction::Consistency), ModelSlot::Discuss);
-        assert_eq!(ModelSlot::for_action(GenerationAction::Continue), ModelSlot::Write);
-        assert_eq!(ModelSlot::for_action(GenerationAction::Polish), ModelSlot::Write);
-        assert_eq!(ModelSlot::for_action(GenerationAction::Omni), ModelSlot::Omni);
     }
 }
 

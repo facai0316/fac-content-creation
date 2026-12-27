@@ -183,7 +183,8 @@ fn metrics_rates_use_ledger_and_extract_proposals() {
             writers_core::commands::codex::writeback::process_extract_batch(
                 conn,
                 &book_id,
-                &ch1,
+                Some(&ch1),
+                CH1_TEXT,
                 vec![(
                     CodexProposalPayload::Entity {
                         name: "新角色".to_string(),

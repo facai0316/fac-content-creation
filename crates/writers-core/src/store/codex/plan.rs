@@ -1,8 +1,21 @@
 //! codex_volume_plan / codex_chapter_plan：作战图（卷规划与章规划）。
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
-use crate::shared::error::AppResult;
+use crate::shared::error::{AppError, AppResult};
+
+/// 作战卡节拍（ADR 0007）：流水线按拍生成正文的最小单元。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Beat {
+    /// 出场实体 id。
+    pub cast: Vec<String>,
+    pub goal: String,
+    pub obstacle: String,
+    pub entry_state: String,
+    pub exit_state: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct VolumePlanRecord {
@@ -113,10 +126,14 @@ pub struct ChapterPlanRecord {
     pub ending_mood: String,
     /// JSON 数组。
     pub conflicts: String,
+    /// JSON 数组，节拍（Beat）。
+    pub beats: String,
+    /// JSON 数组，本章禁令。
+    pub constraints: String,
     pub updated_at: String,
 }
 
-const CHAPTER_PLAN_COLS: &str = "chapter_id, book_id, intent, goal, \"cast\", location_id, threads, ending_mood, conflicts, updated_at";
+const CHAPTER_PLAN_COLS: &str = "chapter_id, book_id, intent, goal, \"cast\", location_id, threads, ending_mood, conflicts, beats, \"constraints\", updated_at";
 
 fn map_chapter_plan(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChapterPlanRecord> {
     Ok(ChapterPlanRecord {
@@ -129,7 +146,9 @@ fn map_chapter_plan(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChapterPlanReco
         threads: row.get(6)?,
         ending_mood: row.get(7)?,
         conflicts: row.get(8)?,
-        updated_at: row.get(9)?,
+        beats: row.get(9)?,
+        constraints: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -161,7 +180,7 @@ pub fn find_chapter_plan(conn: &Connection, chapter_id: &str) -> AppResult<Optio
 pub fn insert_chapter_plan(conn: &Connection, record: &ChapterPlanRecord) -> AppResult<()> {
     conn.execute(
         &format!(
-            "INSERT INTO codex_chapter_plan ({CHAPTER_PLAN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+            "INSERT INTO codex_chapter_plan ({CHAPTER_PLAN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
         ),
         params![
             record.chapter_id,
@@ -173,6 +192,8 @@ pub fn insert_chapter_plan(conn: &Connection, record: &ChapterPlanRecord) -> App
             record.threads,
             record.ending_mood,
             record.conflicts,
+            record.beats,
+            record.constraints,
             record.updated_at
         ],
     )?;
@@ -182,7 +203,8 @@ pub fn insert_chapter_plan(conn: &Connection, record: &ChapterPlanRecord) -> App
 pub fn update_chapter_plan(conn: &Connection, record: &ChapterPlanRecord) -> AppResult<()> {
     conn.execute(
         "UPDATE codex_chapter_plan SET intent = ?2, goal = ?3, \"cast\" = ?4, location_id = ?5,
-            threads = ?6, ending_mood = ?7, conflicts = ?8, updated_at = ?9 WHERE chapter_id = ?1",
+            threads = ?6, ending_mood = ?7, conflicts = ?8, beats = ?9, \"constraints\" = ?10,
+            updated_at = ?11 WHERE chapter_id = ?1",
         params![
             record.chapter_id,
             record.intent,
@@ -192,6 +214,8 @@ pub fn update_chapter_plan(conn: &Connection, record: &ChapterPlanRecord) -> App
             record.threads,
             record.ending_mood,
             record.conflicts,
+            record.beats,
+            record.constraints,
             record.updated_at
         ],
     )?;
@@ -202,7 +226,7 @@ pub fn update_chapter_plan(conn: &Connection, record: &ChapterPlanRecord) -> App
 pub fn upsert_chapter_plan(conn: &Connection, record: &ChapterPlanRecord) -> AppResult<()> {
     conn.execute(
         &format!(
-            "INSERT INTO codex_chapter_plan ({CHAPTER_PLAN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO codex_chapter_plan ({CHAPTER_PLAN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(chapter_id) DO UPDATE SET
                intent = excluded.intent,
                goal = excluded.goal,
@@ -211,6 +235,8 @@ pub fn upsert_chapter_plan(conn: &Connection, record: &ChapterPlanRecord) -> App
                threads = excluded.threads,
                ending_mood = excluded.ending_mood,
                conflicts = excluded.conflicts,
+               beats = excluded.beats,
+               \"constraints\" = excluded.\"constraints\",
                updated_at = excluded.updated_at"
         ),
         params![
@@ -223,6 +249,8 @@ pub fn upsert_chapter_plan(conn: &Connection, record: &ChapterPlanRecord) -> App
             record.threads,
             record.ending_mood,
             record.conflicts,
+            record.beats,
+            record.constraints,
             record.updated_at
         ],
     )?;
@@ -254,4 +282,73 @@ pub fn remove_entity_refs(conn: &Connection, book_id: &str, entity_id: &str) -> 
         )?;
     }
     Ok(())
+}
+
+// ---------- 节拍与禁令 ----------
+
+/// 解析节拍 JSON 文本；解析失败返回空数组。
+pub fn parse_beats(raw: &str) -> Vec<Beat> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+/// 解析禁令 JSON 文本；解析失败返回空数组。
+pub fn parse_constraints(raw: &str) -> Vec<String> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+/// 禁令归一：去首尾空白后必须非空且不超过 50 字，不合格报校验错误。
+pub fn validate_constraints(constraints: &[String]) -> AppResult<Vec<String>> {
+    let mut normalized = Vec::new();
+    for constraint in constraints {
+        let trimmed = constraint.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Validation("禁令不能为空白".to_string()));
+        }
+        if trimmed.chars().count() > 50 {
+            return Err(AppError::Validation(format!(
+                "禁令「{}」超过 50 字",
+                trimmed
+            )));
+        }
+        normalized.push(trimmed.to_string());
+    }
+    Ok(normalized)
+}
+
+/// 节拍校验：cast 里的实体 id 必须是本书 status = "active" 的实体，
+/// 对不上的从该拍 cast 里剔除并生成冲突说明；剔除后 cast 为空的拍保留。
+/// 返回（合法的节拍，冲突说明）。
+pub fn validate_beats(
+    conn: &Connection,
+    book_id: &str,
+    beats: &[Beat],
+) -> AppResult<(Vec<Beat>, Vec<String>)> {
+    let entities = super::entity::list_entities(conn, book_id)?;
+    let mut conflicts = Vec::new();
+    let mut validated = Vec::with_capacity(beats.len());
+    for (index, beat) in beats.iter().enumerate() {
+        let number = index + 1;
+        let mut cast = Vec::new();
+        for id in &beat.cast {
+            let entity = entities.iter().find(|entity| &entity.id == id);
+            match entity {
+                Some(entity) if entity.status == "active" => cast.push(id.clone()),
+                Some(entity) => conflicts.push(format!(
+                    "第 {number} 拍的出场人物「{}」不是本书的有效实体，已剔除",
+                    entity.name
+                )),
+                None => conflicts.push(format!(
+                    "第 {number} 拍的出场人物「{id}」不是本书的有效实体，已剔除"
+                )),
+            }
+        }
+        validated.push(Beat {
+            cast,
+            goal: beat.goal.clone(),
+            obstacle: beat.obstacle.clone(),
+            entry_state: beat.entry_state.clone(),
+            exit_state: beat.exit_state.clone(),
+        });
+    }
+    Ok((validated, conflicts))
 }

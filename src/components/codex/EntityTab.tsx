@@ -1,5 +1,6 @@
 /** 人物与实体页签：实体列表 + 详情（事实 / 状态 / 关系紧凑行，可钉选、锁定）。 */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Button } from '@astryxdesign/core/Button';
 import { Text } from '@astryxdesign/core/Text';
@@ -18,19 +19,19 @@ import {
 import {
   Bars3BottomLeftIcon,
   BookOpenIcon,
+  LockClosedIcon,
+  MapPinIcon,
   PencilSquareIcon,
   PlusIcon,
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { useToast } from '@astryxdesign/core/Toast';
+import { useUiStore } from '../../stores/uiStore';
 import { errorMessage } from '../../api/client';
 import type {
   CodexCategory,
   CodexEntity,
-  CodexFact,
-  CodexRelation,
-  CodexState,
 } from '../../api/types';
 import {
   selectSelectedChapter,
@@ -39,6 +40,7 @@ import {
 } from '../../stores/workspaceStore';
 import { useCodexStore } from '../../stores/codexStore';
 import { CATEGORY_LABEL } from '../codexLabels';
+import { ToneBadge, type BadgeColor } from '../ToneBadge';
 import { CodexGraph } from '../CodexGraph';
 import { CodexTimeline } from '../CodexTimeline';
 import { HeaderDivider } from '../HeaderDivider';
@@ -75,6 +77,200 @@ const emptyDraft = (): EntityDraft => ({
   factionName: '',
 });
 
+/** 子类型 → Semi 色卡 tone：卡片底色与徽标同色系（沿用改版前 DetailCard 方案）。 */
+const FACT_FACET_TONE: Record<string, BadgeColor> = {
+  identity: 'violet',
+  appearance: 'pink',
+  habit: 'amber',
+  ability: 'blue',
+  travel: 'teal',
+  daily: 'cyan',
+  detail: 'orange',
+  rule: 'green',
+};
+const STATE_KEY_TONE: Record<string, BadgeColor> = {
+  location: 'teal',
+  possession: 'amber',
+  role: 'blue',
+  goal: 'violet',
+  mood: 'pink',
+  health: 'green',
+};
+const RELATION_KIND_TONE: Record<string, BadgeColor> = {
+  kinship: 'pink',
+  belonging: 'blue',
+  alliance: 'green',
+  hostile: 'red',
+  social: 'amber',
+};
+
+/** 弹窗草稿：id 为 null 表示新增，其余字段与对应 Input 对齐；具体记录可直接赋值。 */
+type FactDraft = {
+  id: string | null;
+  entityId: string | null;
+  text: string;
+  facet: string;
+  fromChapterId: string | null;
+  toChapterId: string | null;
+  isPinned: boolean;
+  locked: boolean;
+};
+type StateDraft = {
+  id: string | null;
+  entityId: string;
+  key: string;
+  value: string;
+  fromChapterId: string | null;
+  toChapterId: string | null;
+  locked: boolean;
+};
+type RelationDraft = {
+  id: string | null;
+  fromId: string;
+  toId: string;
+  relation: string;
+  kind: string;
+  note: string;
+  isSecret: boolean;
+  fromChapterId: string | null;
+  toChapterId: string | null;
+  locked: boolean;
+};
+
+const emptyFactDraft = (entityId: string): FactDraft => ({
+  id: null,
+  entityId,
+  text: '',
+  facet: 'detail',
+  fromChapterId: null,
+  toChapterId: null,
+  isPinned: false,
+  locked: false,
+});
+const emptyStateDraft = (entityId: string): StateDraft => ({
+  id: null,
+  entityId,
+  key: 'role',
+  value: '',
+  fromChapterId: null,
+  toChapterId: null,
+  locked: false,
+});
+const emptyRelationDraft = (fromId: string): RelationDraft => ({
+  id: null,
+  fromId,
+  toId: '',
+  relation: '',
+  kind: 'social',
+  note: '',
+  isSecret: false,
+  fromChapterId: null,
+  toChapterId: null,
+  locked: false,
+});
+
+/** 钉住 / 锁定的轻量开关按钮：统一幽灵态，true 时加图标 + 「已钉 / 已锁」标识（即时保存）。 */
+function LedgerToggle({
+  isOn,
+  onLabel,
+  offLabel,
+  icon,
+  onToggle,
+}: {
+  isOn: boolean;
+  onLabel: string;
+  offLabel: string;
+  icon: ReactNode;
+  onToggle: () => void;
+}) {
+  return (
+    <Button
+      label={isOn ? onLabel : offLabel}
+      size="sm"
+      variant="ghost"
+      tooltip={isOn ? `取消${offLabel}` : offLabel}
+      icon={isOn ? icon : undefined}
+      onClick={onToggle}
+    />
+  );
+}
+
+/** 详情 grid 卡片：底色随子类型 tone（--card-tone/-deep 同提案卡的 Semi 方案）。
+    结构：徽标 + 生效区间一行，正文最多三行截断，底部开关与编辑/删除；点卡片进编辑弹窗。 */
+function LedgerCard({
+  tone,
+  badge,
+  meta,
+  body,
+  onOpen,
+  onDelete,
+  children,
+}: {
+  tone: BadgeColor;
+  badge: ReactNode;
+  meta: string;
+  body: ReactNode;
+  onOpen: () => void;
+  onDelete: () => void;
+  children?: ReactNode;
+}) {
+  return (
+    <Stack
+      className="codex-card codex-grid-card"
+      direction="vertical"
+      gap={1}
+      onClick={onOpen}
+      style={
+        {
+          '--card-tone': `rgba(var(--semi-${tone}-0), 1)`,
+          '--card-tone-deep': `rgba(var(--semi-${tone}-8), 1)`,
+        } as CSSProperties
+      }>
+      <Stack direction="horizontal" gap={1} vAlign="center" hAlign="between">
+        <ToneBadge color={tone} label={badge} />
+        <Text type="supporting" color="secondary">
+          {meta}
+        </Text>
+      </Stack>
+      <Text type="body" className="codex-card-preview">
+        {body}
+      </Text>
+      {/* 底栏拦截点击冒泡：开关与按钮不触发卡片的编辑弹窗。 */}
+      <Stack
+        className="codex-card-foot"
+        direction="horizontal"
+        gap={1}
+        vAlign="center"
+        hAlign="between"
+        onClick={(event) => event.stopPropagation()}>
+        <Stack direction="horizontal" gap={1.5} vAlign="center">
+          {children}
+        </Stack>
+        <Stack direction="horizontal" gap={0.5}>
+          <Button
+            label="编辑"
+            isIconOnly
+            size="sm"
+            variant="ghost"
+            tooltip="编辑"
+            icon={<Icon icon={PencilSquareIcon} size="xsm" color="inherit" />}
+            onClick={onOpen}
+          />
+          <Button
+            label="删除"
+            isIconOnly
+            size="sm"
+            variant="ghost"
+            tooltip="删除"
+            icon={<Icon icon={TrashIcon} size="xsm" color="error" />}
+            onClick={onDelete}
+          />
+        </Stack>
+      </Stack>
+    </Stack>
+  );
+}
+
 export function EntityTab() {
   const book = useWorkspaceStore(selectSelectedBook);
   const chapter = useWorkspaceStore(selectSelectedChapter);
@@ -100,17 +296,15 @@ export function EntityTab() {
   const [isListCollapsed, setIsListCollapsed] = useState(false);
   // 主视图：实体详情 / 关系图谱 / 时间轴（图谱与时间轴维持原有展示方式）。
   const [view, setView] = useState<'detail' | 'graph' | 'timeline'>('detail');
+  // 详情分页 chips：事实 / 状态 / 关系，点击切换显示对应分页。
+  const [section, setSection] = useState<'facts' | 'states' | 'relations'>('facts');
   const [aliasInput, setAliasInput] = useState('');
   const [isAddingAlias, setIsAddingAlias] = useState(false);
   const [entityDraft, setEntityDraft] = useState<EntityDraft | null>(null);
-  // 事实 / 状态 / 关系的编辑弹窗：null = 关闭；editing = 修改已有，新增行内完成。
-  const [factEdit, setFactEdit] = useState<CodexFact | null>(null);
-  const [stateEdit, setStateEdit] = useState<CodexState | null>(null);
-  const [relationEdit, setRelationEdit] = useState<CodexRelation | null>(null);
-  // 行内新增的草稿。
-  const [newFact, setNewFact] = useState({ facet: 'detail', text: '' });
-  const [newState, setNewState] = useState({ key: 'role', value: '' });
-  const [newRelation, setNewRelation] = useState({ fromId: '', toId: '', relation: '', kind: 'social' });
+  // 事实 / 状态 / 关系的编辑弹窗：null = 关闭；id 为 null 的草稿 = 新增，其余为修改。
+  const [factDraft, setFactDraft] = useState<FactDraft | null>(null);
+  const [stateDraft, setStateDraft] = useState<StateDraft | null>(null);
+  const [relationDraft, setRelationDraft] = useState<RelationDraft | null>(null);
 
   // 换书时重置选中态（render 期，避免 effect 内 setState）。
   const [loadedBookId, setLoadedBookId] = useState<string | null>(book?.id ?? null);
@@ -208,6 +402,18 @@ export function EntityTab() {
     });
   };
 
+  // 页头「新建实体」信号：新建按钮收拢到 CodexPage header，这里消费信号打开弹窗。
+  const codexAddSignal = useUiStore((state) => state.codexAddSignal);
+  const consumeCodexAdd = useUiStore((state) => state.consumeCodexAdd);
+  useEffect(() => {
+    if (codexAddSignal?.target === 'entity') {
+      consumeCodexAdd();
+      // eslint-disable-next-line react/set-state-in-effect -- 消费页头新建信号打开弹窗
+      openEntityDraft(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- openEntityDraft 是组件内即时函数，信号消费只需触发一次
+  }, [codexAddSignal, consumeCodexAdd]);
+
   const submitEntity = async () => {
     if (!book || !entityDraft) return;
     const faction = entityDraft.factionName.trim()
@@ -229,71 +435,6 @@ export function EntityTab() {
       setEntityDraft(null);
       setSelectedId(saved.id);
       showToast({ body: '实体已保存', type: 'info', uniqueID: 'codex-entity' });
-    } catch (err) {
-      report(err);
-    }
-  };
-
-  const submitFact = async (input: {
-    id?: string | null;
-    entityId: string | null;
-    text: string;
-    facet: string;
-  }) => {
-    if (!book) return;
-    if (!input.text.trim()) return;
-    try {
-      await saveFact(book.id, {
-        id: input.id ?? null,
-        entityId: input.entityId,
-        text: input.text.trim(),
-        facet: input.facet,
-      });
-      showToast({ body: '事实已保存', type: 'info', uniqueID: 'codex-fact' });
-    } catch (err) {
-      report(err);
-    }
-  };
-
-  const submitState = async (input: {
-    id?: string | null;
-    entityId: string;
-    key: string;
-    value: string;
-  }) => {
-    if (!book) return;
-    if (!input.value.trim()) return;
-    try {
-      await saveState(book.id, {
-        id: input.id ?? null,
-        entityId: input.entityId,
-        key: input.key,
-        value: input.value.trim(),
-      });
-      showToast({ body: '状态已保存', type: 'info', uniqueID: 'codex-state' });
-    } catch (err) {
-      report(err);
-    }
-  };
-
-  const submitRelation = async (input: {
-    id?: string | null;
-    fromId: string;
-    toId: string;
-    relation: string;
-    kind: string;
-  }) => {
-    if (!book) return;
-    if (!input.relation.trim() || !input.fromId || !input.toId) return;
-    try {
-      await saveRelation(book.id, {
-        id: input.id ?? null,
-        fromId: input.fromId,
-        toId: input.toId,
-        relation: input.relation.trim(),
-        kind: input.kind,
-      });
-      showToast({ body: '关系已保存', type: 'info', uniqueID: 'codex-relation' });
     } catch (err) {
       report(err);
     }
@@ -338,12 +479,22 @@ export function EntityTab() {
     />
   );
 
+  /** 选中实体的三路账目行（事实含全书事实，chips 计数与其一致）。 */
+  const factRows = selected
+    ? [
+        ...entityFacts(selected.id),
+        ...entityFacts(null).map((fact) => ({ ...fact, bookOnly: true })),
+      ]
+    : [];
+  const stateRows = selected ? entityStates(selected.id) : [];
+  const relationRows = selected ? entityRelations(selected.id) : [];
+
   const detailBody = !selected ? (
     <Stack className="side-empty" hAlign="center" vAlign="center" gap={2}>
       <Icon icon={BookOpenIcon} size="sm" color="secondary" />
       <Text type="supporting" color="secondary">
         {entities.length === 0
-          ? '这本书还没有设定实体。点左上角「新建实体」，或让 AI 提议后确认入库。'
+          ? '这本书还没有设定实体。点右上角「新建实体」，或让 AI 提议后确认入库。'
           : '从左侧选一个实体查看事实、状态与关系。'}
       </Text>
     </Stack>
@@ -380,7 +531,7 @@ export function EntityTab() {
               size="sm"
               variant="ghost"
               tooltip="删除实体"
-              icon={<Icon icon={TrashIcon} size="xsm" color="inherit" />}
+              icon={<Icon icon={TrashIcon} size="xsm" color="error" />}
               onClick={() => {
                 setSelectedId(null);
                 void deleteEntity(selected.id).catch(report);
@@ -466,322 +617,171 @@ export function EntityTab() {
         ) : null}
       </Stack>
 
-      {/* 事实：紧凑行，钉住 / 锁定即时切换，点击行进编辑弹窗。 */}
-      <Stack
-        className="side-section-head"
-        direction="horizontal"
-        hAlign="between"
-        vAlign="center">
-        <Text type="label" color="secondary">
-          事实 · {entityFacts(selected.id).length}
-        </Text>
-      </Stack>
-      {[...entityFacts(selected.id), ...entityFacts(null).map((fact) => ({ ...fact, bookOnly: true }))]
-        .map((fact) => (
-          <Stack key={fact.id} className="codex-card ledger-row" direction="vertical" gap={0.5}>
-            <Stack direction="horizontal" gap={1.5} vAlign="center" hAlign="between">
-              <Stack direction="horizontal" gap={1} vAlign="center">
-                <Text type="supporting" color="secondary">
-                  {'bookOnly' in fact ? '全书' : FACT_FACET_LABEL[fact.facet] ?? fact.facet}
-                </Text>
-                <Text type="supporting" color="secondary">
-                  {intervalLabel(chapters, fact.fromChapterId, fact.toChapterId)}
-                </Text>
-              </Stack>
-              <Stack direction="horizontal" gap={0.5}>
-                <Button
-                  label="编辑"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setFactEdit(fact)}
-                />
-                <Button
-                  label="删除"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => void deleteFact(fact.id).catch(report)}
-                />
-              </Stack>
-            </Stack>
-            <Text type="body">{fact.text}</Text>
-            <Stack direction="horizontal" gap={2} vAlign="center">
-              <Switch
-                label="钉住"
-                size="sm"
-                value={fact.isPinned}
-                onChange={(checked) =>
-                  void saveFact(book!.id, {
-                    id: fact.id,
-                    entityId: fact.entityId,
-                    text: fact.text,
-                    facet: fact.facet,
-                    isPinned: checked,
-                    locked: fact.locked,
-                  }).catch(report)
-                }
-              />
-              <Switch
-                label="锁定"
-                size="sm"
-                value={fact.locked}
-                onChange={(checked) =>
-                  void saveFact(book!.id, {
-                    id: fact.id,
-                    entityId: fact.entityId,
-                    text: fact.text,
-                    facet: fact.facet,
-                    isPinned: fact.isPinned,
-                    locked: checked,
-                  }).catch(report)
-                }
-              />
-            </Stack>
-          </Stack>
-        ))}
-      <Stack direction="horizontal" gap={1} vAlign="end">
-        <Selector
-          label="事实侧面"
-          isLabelHidden
+      {/* 详情分页 chips：事实 / 状态 / 关系，点击 chip 切换分页；右侧 + 弹出当前分页的新增表单。 */}
+      <Stack direction="horizontal" gap={1} vAlign="center" hAlign="between">
+        <SegmentedControl
           size="sm"
-          variant="ghost"
-          width={110}
-          options={FACT_FACETS.map((facet) => ({ value: facet, label: FACT_FACET_LABEL[facet] }))}
-          value={newFact.facet}
-          onChange={(value) => setNewFact((draft) => ({ ...draft, facet: value ?? 'detail' }))}
-        />
-        <TextInput
-          label="新增事实"
-          isLabelHidden
-          size="sm"
-          value={newFact.text}
-          onChange={(text) => setNewFact((draft) => ({ ...draft, text }))}
-          placeholder="一条原子事实（80 字内），回车添加"
-          onEnter={() => {
-            void submitFact({ entityId: selected.id, text: newFact.text, facet: newFact.facet });
-            setNewFact((draft) => ({ ...draft, text: '' }));
-          }}
-        />
+          value={section}
+          onChange={(value) => setSection(value as typeof section)}
+          label="详情分页">
+          <SegmentedControlItem value="facts" label={`事实 · ${factRows.length}`} />
+          <SegmentedControlItem value="states" label={`状态 · ${stateRows.length}`} />
+          <SegmentedControlItem value="relations" label={`关系 · ${relationRows.length}`} />
+        </SegmentedControl>
         <Button
-          label="添加事实"
+          label="新增"
           isIconOnly
           size="sm"
           variant="ghost"
-          tooltip="添加事实"
+          tooltip={
+            section === 'facts' ? '新增事实' : section === 'states' ? '新增状态' : '新增关系'
+          }
           icon={<Icon icon={PlusIcon} size="xsm" color="inherit" />}
           onClick={() => {
-            void submitFact({ entityId: selected.id, text: newFact.text, facet: newFact.facet });
-            setNewFact((draft) => ({ ...draft, text: '' }));
+            if (section === 'facts') setFactDraft(emptyFactDraft(selected.id));
+            else if (section === 'states') setStateDraft(emptyStateDraft(selected.id));
+            else setRelationDraft(emptyRelationDraft(selected.id));
           }}
         />
       </Stack>
 
-      {/* 状态：key = value 行。 */}
-      <Stack className="side-section-head" direction="horizontal">
-        <Text type="label" color="secondary">
-          状态 · {entityStates(selected.id).length}
-        </Text>
-      </Stack>
-      {entityStates(selected.id).map((state) => (
-        <Stack key={state.id} className="codex-card ledger-row" direction="vertical" gap={0.5}>
-          <Stack direction="horizontal" gap={1.5} vAlign="center" hAlign="between">
-            <Stack direction="horizontal" gap={1} vAlign="center">
-              <Text type="supporting" color="secondary">
-                {STATE_KEY_LABEL[state.key] ?? state.key}
-              </Text>
-              <Text type="supporting" color="secondary">
-                {intervalLabel(chapters, state.fromChapterId, state.toChapterId)}
-              </Text>
-            </Stack>
-            <Stack direction="horizontal" gap={0.5}>
-              <Button label="编辑" size="sm" variant="ghost" onClick={() => setStateEdit(state)} />
-              <Button
-                label="删除"
-                size="sm"
-                variant="ghost"
-                onClick={() => void deleteState(state.id).catch(report)}
-              />
-            </Stack>
-          </Stack>
-          <Text type="body">
-            {state.key} = {state.value}
+      {/* 事实分页：grid 卡片，底色随侧面 tone；全书事实仍随实体一起展示。 */}
+      {section === 'facts' ? (
+        factRows.length === 0 ? (
+          <Text type="supporting" color="secondary">
+            还没有事实。点右上角「+」新增，或让 AI 提议后确认入库。
           </Text>
-          <Switch
-            label="锁定"
-            size="sm"
-            value={state.locked}
-            onChange={(checked) =>
-              void saveState(book!.id, {
-                id: state.id,
-                entityId: state.entityId,
-                key: state.key,
-                value: state.value,
-                locked: checked,
-              }).catch(report)
-            }
-          />
-        </Stack>
-      ))}
-      <Stack direction="horizontal" gap={1} vAlign="end">
-        <Selector
-          label="状态维度"
-          isLabelHidden
-          size="sm"
-          variant="ghost"
-          width={110}
-          options={STATE_KEYS.map((key) => ({ value: key, label: STATE_KEY_LABEL[key] }))}
-          value={newState.key}
-          onChange={(value) => setNewState((draft) => ({ ...draft, key: value ?? 'role' }))}
-        />
-        <TextInput
-          label="新增状态"
-          isLabelHidden
-          size="sm"
-          value={newState.value}
-          onChange={(value) => setNewState((draft) => ({ ...draft, value }))}
-          placeholder="当前状态值，回车添加"
-          onEnter={() => {
-            void submitState({ entityId: selected.id, key: newState.key, value: newState.value });
-            setNewState((draft) => ({ ...draft, value: '' }));
-          }}
-        />
-        <Button
-          label="添加状态"
-          isIconOnly
-          size="sm"
-          variant="ghost"
-          tooltip="添加状态"
-          icon={<Icon icon={PlusIcon} size="xsm" color="inherit" />}
-          onClick={() => {
-            void submitState({ entityId: selected.id, key: newState.key, value: newState.value });
-            setNewState((draft) => ({ ...draft, value: '' }));
-          }}
-        />
-      </Stack>
+        ) : (
+          <Stack className="codex-grid" direction="horizontal" gap={2}>
+            {factRows.map((fact) => (
+              <LedgerCard
+                key={fact.id}
+                tone={FACT_FACET_TONE[fact.facet] ?? 'amber'}
+                badge={
+                  'bookOnly' in fact ? '全书' : (FACT_FACET_LABEL[fact.facet] ?? fact.facet)
+                }
+                meta={intervalLabel(chapters, fact.fromChapterId, fact.toChapterId)}
+                body={fact.text}
+                onOpen={() => setFactDraft(fact)}
+                onDelete={() => void deleteFact(fact.id).catch(report)}>
+                <LedgerToggle
+                  isOn={fact.isPinned}
+                  onLabel="已钉"
+                  offLabel="钉住"
+                  icon={<Icon icon={MapPinIcon} size="xsm" color="inherit" />}
+                  onToggle={() =>
+                    void saveFact(book!.id, {
+                      id: fact.id,
+                      entityId: fact.entityId,
+                      text: fact.text,
+                      facet: fact.facet,
+                      isPinned: !fact.isPinned,
+                      locked: fact.locked,
+                    }).catch(report)
+                  }
+                />
+                <LedgerToggle
+                  isOn={fact.locked}
+                  onLabel="已锁"
+                  offLabel="锁定"
+                  icon={<Icon icon={LockClosedIcon} size="xsm" color="inherit" />}
+                  onToggle={() =>
+                    void saveFact(book!.id, {
+                      id: fact.id,
+                      entityId: fact.entityId,
+                      text: fact.text,
+                      facet: fact.facet,
+                      isPinned: fact.isPinned,
+                      locked: !fact.locked,
+                    }).catch(report)
+                  }
+                />
+              </LedgerCard>
+            ))}
+          </Stack>
+        )
+      ) : null}
 
-      {/* 关系：当前有效的关系行。 */}
-      <Stack className="side-section-head" direction="horizontal">
-        <Text type="label" color="secondary">
-          关系 · {entityRelations(selected.id).length}
-        </Text>
-      </Stack>
-      {entityRelations(selected.id).map((relation) => (
-        <Stack key={relation.id} className="codex-card ledger-row" direction="vertical" gap={0.5}>
-          <Stack direction="horizontal" gap={1.5} vAlign="center" hAlign="between">
-            <Stack direction="horizontal" gap={1} vAlign="center">
-              <Text type="supporting" color="secondary">
-                {RELATION_KIND_LABEL[relation.kind] ?? relation.kind}
-                {relation.isSecret ? ' · 秘密' : ''}
-              </Text>
-              <Text type="supporting" color="secondary">
-                {intervalLabel(chapters, relation.fromChapterId, relation.toChapterId)}
-              </Text>
-            </Stack>
-            <Stack direction="horizontal" gap={0.5}>
-              <Button
-                label="编辑"
-                size="sm"
-                variant="ghost"
-                onClick={() => setRelationEdit(relation)}
-              />
-              <Button
-                label="删除"
-                size="sm"
-                variant="ghost"
-                onClick={() => void deleteRelation(relation.id).catch(report)}
-              />
-            </Stack>
-          </Stack>
-          <Text type="body">
-            {relation.fromName} ⇄ {relation.toName}：{relation.relation}
+      {/* 状态分页：grid 卡片，底色随状态维度 tone。 */}
+      {section === 'states' ? (
+        stateRows.length === 0 ? (
+          <Text type="supporting" color="secondary">
+            还没有状态。点右上角「+」新增，或让 AI 提议后确认入库。
           </Text>
-          <Switch
-            label="锁定"
-            size="sm"
-            value={relation.locked}
-            onChange={(checked) =>
-              void saveRelation(book!.id, {
-                id: relation.id,
-                fromId: relation.fromId,
-                toId: relation.toId,
-                relation: relation.relation,
-                kind: relation.kind,
-                note: relation.note,
-                isSecret: relation.isSecret,
-                locked: checked,
-              }).catch(report)
-            }
-          />
-        </Stack>
-      ))}
-      <Stack direction="horizontal" gap={1} vAlign="end">
-        <Selector
-          label="关系一端"
-          isLabelHidden
-          size="sm"
-          variant="ghost"
-          width={130}
-          options={entityOptions}
-          value={newRelation.fromId || undefined}
-          onChange={(value) => setNewRelation((draft) => ({ ...draft, fromId: value ?? '' }))}
-        />
-        <Text type="supporting" color="secondary">
-          ⇄
-        </Text>
-        <Selector
-          label="关系另一端"
-          isLabelHidden
-          size="sm"
-          variant="ghost"
-          width={130}
-          options={entityOptions}
-          value={newRelation.toId || undefined}
-          onChange={(value) => setNewRelation((draft) => ({ ...draft, toId: value ?? '' }))}
-        />
-        <Selector
-          label="关系类型"
-          isLabelHidden
-          size="sm"
-          variant="ghost"
-          width={110}
-          options={RELATION_KINDS.map((kind) => ({ value: kind, label: RELATION_KIND_LABEL[kind] }))}
-          value={newRelation.kind}
-          onChange={(value) => setNewRelation((draft) => ({ ...draft, kind: value ?? 'social' }))}
-        />
-        <TextInput
-          label="新增关系"
-          isLabelHidden
-          size="sm"
-          value={newRelation.relation}
-          onChange={(relation) => setNewRelation((draft) => ({ ...draft, relation }))}
-          placeholder="关系描述，回车添加"
-          onEnter={() => {
-            void submitRelation({
-              fromId: newRelation.fromId,
-              toId: newRelation.toId,
-              relation: newRelation.relation,
-              kind: newRelation.kind,
-            });
-            setNewRelation((draft) => ({ ...draft, relation: '' }));
-          }}
-        />
-        <Button
-          label="添加关系"
-          isIconOnly
-          size="sm"
-          variant="ghost"
-          tooltip="添加关系"
-          icon={<Icon icon={PlusIcon} size="xsm" color="inherit" />}
-          onClick={() => {
-            void submitRelation({
-              fromId: newRelation.fromId,
-              toId: newRelation.toId,
-              relation: newRelation.relation,
-              kind: newRelation.kind,
-            });
-            setNewRelation((draft) => ({ ...draft, relation: '' }));
-          }}
-        />
-      </Stack>
+        ) : (
+          <Stack className="codex-grid" direction="horizontal" gap={2}>
+            {stateRows.map((state) => (
+              <LedgerCard
+                key={state.id}
+                tone={STATE_KEY_TONE[state.key] ?? 'cyan'}
+                badge={STATE_KEY_LABEL[state.key] ?? state.key}
+                meta={intervalLabel(chapters, state.fromChapterId, state.toChapterId)}
+                body={`${state.key} = ${state.value}`}
+                onOpen={() => setStateDraft(state)}
+                onDelete={() => void deleteState(state.id).catch(report)}>
+                <LedgerToggle
+                  isOn={state.locked}
+                  onLabel="已锁"
+                  offLabel="锁定"
+                  icon={<Icon icon={LockClosedIcon} size="xsm" color="inherit" />}
+                  onToggle={() =>
+                    void saveState(book!.id, {
+                      id: state.id,
+                      entityId: state.entityId,
+                      key: state.key,
+                      value: state.value,
+                      locked: !state.locked,
+                    }).catch(report)
+                  }
+                />
+              </LedgerCard>
+            ))}
+          </Stack>
+        )
+      ) : null}
+
+      {/* 关系分页：grid 卡片，底色随关系类型 tone。 */}
+      {section === 'relations' ? (
+        relationRows.length === 0 ? (
+          <Text type="supporting" color="secondary">
+            还没有当前有效的关系。点右上角「+」新增，或让 AI 提议后确认入库。
+          </Text>
+        ) : (
+          <Stack className="codex-grid" direction="horizontal" gap={2}>
+            {relationRows.map((relation) => (
+              <LedgerCard
+                key={relation.id}
+                tone={RELATION_KIND_TONE[relation.kind] ?? 'amber'}
+                badge={`${RELATION_KIND_LABEL[relation.kind] ?? relation.kind}${
+                  relation.isSecret ? ' · 秘密' : ''
+                }`}
+                meta={intervalLabel(chapters, relation.fromChapterId, relation.toChapterId)}
+                body={`${relation.fromName} ⇄ ${relation.toName}：${relation.relation}`}
+                onOpen={() => setRelationDraft(relation)}
+                onDelete={() => void deleteRelation(relation.id).catch(report)}>
+                <LedgerToggle
+                  isOn={relation.locked}
+                  onLabel="已锁"
+                  offLabel="锁定"
+                  icon={<Icon icon={LockClosedIcon} size="xsm" color="inherit" />}
+                  onToggle={() =>
+                    void saveRelation(book!.id, {
+                      id: relation.id,
+                      fromId: relation.fromId,
+                      toId: relation.toId,
+                      relation: relation.relation,
+                      kind: relation.kind,
+                      note: relation.note,
+                      isSecret: relation.isSecret,
+                      locked: !relation.locked,
+                    }).catch(report)
+                  }
+                />
+              </LedgerCard>
+            ))}
+          </Stack>
+        )
+      ) : null}
     </Stack>
   );
 
@@ -796,18 +796,10 @@ export function EntityTab() {
             <TextInput
               label="搜索实体"
               isLabelHidden
+              size="sm"
               value={search}
               onChange={setSearch}
               placeholder="搜索名称、别名或简介…"
-            />
-            <Button
-              label="新建实体"
-              isIconOnly
-              size="sm"
-              variant="primary"
-              tooltip="新建实体"
-              icon={<Icon icon={PlusIcon} size="xsm" color="inherit" />}
-              onClick={() => openEntityDraft(null)}
             />
           </Stack>
           {isLoading ? (
@@ -963,69 +955,69 @@ export function EntityTab() {
         ) : null}
       </Dialog>
 
-      {/* 事实编辑弹窗。 */}
+      {/* 事实弹窗：新增与编辑共用。 */}
       <Dialog
-        isOpen={factEdit !== null}
-        onOpenChange={(open) => !open && setFactEdit(null)}
+        isOpen={factDraft !== null}
+        onOpenChange={(open) => !open && setFactDraft(null)}
         width={440}
         padding={4}
         purpose="form">
-        {factEdit ? <FactEditDialog fact={factEdit} chapterOptions={chapterOptions} onClose={() => setFactEdit(null)} /> : null}
+        {factDraft ? <FactEditDialog draft={factDraft} chapterOptions={chapterOptions} onClose={() => setFactDraft(null)} /> : null}
       </Dialog>
 
-      {/* 状态编辑弹窗。 */}
+      {/* 状态弹窗：新增与编辑共用。 */}
       <Dialog
-        isOpen={stateEdit !== null}
-        onOpenChange={(open) => !open && setStateEdit(null)}
+        isOpen={stateDraft !== null}
+        onOpenChange={(open) => !open && setStateDraft(null)}
         width={440}
         padding={4}
         purpose="form">
-        {stateEdit ? <StateEditDialog state={stateEdit} chapterOptions={chapterOptions} onClose={() => setStateEdit(null)} /> : null}
+        {stateDraft ? <StateEditDialog draft={stateDraft} chapterOptions={chapterOptions} onClose={() => setStateDraft(null)} /> : null}
       </Dialog>
 
-      {/* 关系编辑弹窗。 */}
+      {/* 关系弹窗：新增与编辑共用。 */}
       <Dialog
-        isOpen={relationEdit !== null}
-        onOpenChange={(open) => !open && setRelationEdit(null)}
+        isOpen={relationDraft !== null}
+        onOpenChange={(open) => !open && setRelationDraft(null)}
         width={440}
         padding={4}
         purpose="form">
-        {relationEdit ? <RelationEditDialog relation={relationEdit} entityOptions={entityOptions} chapterOptions={chapterOptions} onClose={() => setRelationEdit(null)} /> : null}
+        {relationDraft ? <RelationEditDialog draft={relationDraft} entityOptions={entityOptions} chapterOptions={chapterOptions} onClose={() => setRelationDraft(null)} /> : null}
       </Dialog>
     </Stack>
   );
 }
 
-/** 事实编辑弹窗内容：文本、侧面、生效区间。 */
+/** 事实弹窗内容：文本、侧面、生效区间（id 为 null 时为新增）。 */
 function FactEditDialog({
-  fact,
+  draft,
   chapterOptions,
   onClose,
 }: {
-  fact: CodexFact;
+  draft: FactDraft;
   chapterOptions: { value: string; label: string }[];
   onClose: () => void;
 }) {
   const book = useWorkspaceStore(selectSelectedBook);
   const saveFact = useCodexStore((state) => state.saveFact);
   const showToast = useToast();
-  const [text, setText] = useState(fact.text);
-  const [facet, setFacet] = useState(fact.facet);
-  const [fromChapterId, setFromChapterId] = useState<string | null>(fact.fromChapterId);
-  const [toChapterId, setToChapterId] = useState<string | null>(fact.toChapterId);
+  const [text, setText] = useState(draft.text);
+  const [facet, setFacet] = useState(draft.facet);
+  const [fromChapterId, setFromChapterId] = useState(draft.fromChapterId);
+  const [toChapterId, setToChapterId] = useState(draft.toChapterId);
 
   const submit = async () => {
     if (!book) return;
     try {
       await saveFact(book.id, {
-        id: fact.id,
-        entityId: fact.entityId,
-        text,
+        id: draft.id,
+        entityId: draft.entityId,
+        text: text.trim(),
         facet,
         fromChapterId,
         toChapterId,
-        isPinned: fact.isPinned,
-        locked: fact.locked,
+        isPinned: draft.isPinned,
+        locked: draft.locked,
       });
       onClose();
     } catch (err) {
@@ -1039,7 +1031,11 @@ function FactEditDialog({
 
   return (
     <Stack direction="vertical" gap={3}>
-      <DialogHeader title="编辑事实" onOpenChange={(open) => !open && onClose()} hasDivider />
+      <DialogHeader
+        title={draft.id ? '编辑事实' : '新增事实'}
+        onOpenChange={(open) => !open && onClose()}
+        hasDivider
+      />
       <Selector
         label="侧面"
         options={FACT_FACETS.map((value) => ({ value, label: FACT_FACET_LABEL[value] }))}
@@ -1047,7 +1043,7 @@ function FactEditDialog({
         onChange={(value) => setFacet(value ?? 'detail')}
       />
       <TextArea label="内容" value={text} onChange={setText} rows={3} />
-      <Stack direction="horizontal" gap={2}>
+      <Stack className="chapter-range-row" direction="horizontal" gap={2}>
         <Selector
           label="起始生效章"
           hasClear
@@ -1071,35 +1067,35 @@ function FactEditDialog({
   );
 }
 
-/** 状态编辑弹窗内容：维度、值、生效区间。 */
+/** 状态弹窗内容：维度、值、生效区间（id 为 null 时为新增）。 */
 function StateEditDialog({
-  state,
+  draft,
   chapterOptions,
   onClose,
 }: {
-  state: CodexState;
+  draft: StateDraft;
   chapterOptions: { value: string; label: string }[];
   onClose: () => void;
 }) {
   const book = useWorkspaceStore(selectSelectedBook);
   const saveState = useCodexStore((state) => state.saveState);
   const showToast = useToast();
-  const [key, setKey] = useState(state.key);
-  const [value, setValue] = useState(state.value);
-  const [fromChapterId, setFromChapterId] = useState<string | null>(state.fromChapterId);
-  const [toChapterId, setToChapterId] = useState<string | null>(state.toChapterId);
+  const [key, setKey] = useState(draft.key);
+  const [value, setValue] = useState(draft.value);
+  const [fromChapterId, setFromChapterId] = useState(draft.fromChapterId);
+  const [toChapterId, setToChapterId] = useState(draft.toChapterId);
 
   const submit = async () => {
     if (!book) return;
     try {
       await saveState(book.id, {
-        id: state.id,
-        entityId: state.entityId,
+        id: draft.id,
+        entityId: draft.entityId,
         key,
-        value,
+        value: value.trim(),
         fromChapterId,
         toChapterId,
-        locked: state.locked,
+        locked: draft.locked,
       });
       onClose();
     } catch (err) {
@@ -1109,7 +1105,11 @@ function StateEditDialog({
 
   return (
     <Stack direction="vertical" gap={3}>
-      <DialogHeader title="编辑状态" onOpenChange={(open) => !open && onClose()} hasDivider />
+      <DialogHeader
+        title={draft.id ? '编辑状态' : '新增状态'}
+        onOpenChange={(open) => !open && onClose()}
+        hasDivider
+      />
       <Selector
         label="维度"
         options={STATE_KEYS.map((value) => ({ value, label: STATE_KEY_LABEL[value] }))}
@@ -1117,7 +1117,7 @@ function StateEditDialog({
         onChange={(next) => setKey(next ?? 'role')}
       />
       <TextInput label="值" value={value} onChange={setValue} />
-      <Stack direction="horizontal" gap={2}>
+      <Stack className="chapter-range-row" direction="horizontal" gap={2}>
         <Selector
           label="起始生效章"
           hasClear
@@ -1141,14 +1141,14 @@ function StateEditDialog({
   );
 }
 
-/** 关系编辑弹窗内容：两端、描述、类型、秘密、生效区间。 */
+/** 关系弹窗内容：两端、描述、类型、秘密、生效区间（id 为 null 时为新增）。 */
 function RelationEditDialog({
-  relation,
+  draft,
   entityOptions,
   chapterOptions,
   onClose,
 }: {
-  relation: CodexRelation;
+  draft: RelationDraft;
   entityOptions: { value: string; label: string }[];
   chapterOptions: { value: string; label: string }[];
   onClose: () => void;
@@ -1156,23 +1156,31 @@ function RelationEditDialog({
   const book = useWorkspaceStore(selectSelectedBook);
   const saveRelation = useCodexStore((state) => state.saveRelation);
   const showToast = useToast();
-  const [fromId, setFromId] = useState(relation.fromId);
-  const [toId, setToId] = useState(relation.toId);
-  const [relation_, setRelation] = useState(relation.relation);
-  const [kind, setKind] = useState(relation.kind);
-  const [note, setNote] = useState(relation.note);
-  const [isSecret, setIsSecret] = useState(relation.isSecret);
-  const [fromChapterId, setFromChapterId] = useState<string | null>(relation.fromChapterId);
-  const [toChapterId, setToChapterId] = useState<string | null>(relation.toChapterId);
+  const [fromId, setFromId] = useState(draft.fromId);
+  const [toId, setToId] = useState(draft.toId);
+  const [relation_, setRelation] = useState(draft.relation);
+  const [kind, setKind] = useState(draft.kind);
+  const [note, setNote] = useState(draft.note);
+  const [isSecret, setIsSecret] = useState(draft.isSecret);
+  const [fromChapterId, setFromChapterId] = useState(draft.fromChapterId);
+  const [toChapterId, setToChapterId] = useState(draft.toChapterId);
 
   const submit = async () => {
     if (!book) return;
+    if (!fromId || !toId || !relation_.trim()) {
+      showToast({
+        body: '请选择两端实体并填写关系描述。',
+        type: 'info',
+        uniqueID: 'codex-relation',
+      });
+      return;
+    }
     try {
       await saveRelation(book.id, {
-        id: relation.id,
+        id: draft.id,
         fromId,
         toId,
-        relation: relation_,
+        relation: relation_.trim(),
         kind,
         note,
         fromChapterId,
@@ -1187,7 +1195,11 @@ function RelationEditDialog({
 
   return (
     <Stack direction="vertical" gap={3}>
-      <DialogHeader title="编辑关系" onOpenChange={(open) => !open && onClose()} hasDivider />
+      <DialogHeader
+        title={draft.id ? '编辑关系' : '新增关系'}
+        onOpenChange={(open) => !open && onClose()}
+        hasDivider
+      />
       <Stack direction="horizontal" gap={2}>
         <Selector
           label="一端"
@@ -1215,7 +1227,7 @@ function RelationEditDialog({
         value={isSecret}
         onChange={setIsSecret}
       />
-      <Stack direction="horizontal" gap={2}>
+      <Stack className="chapter-range-row" direction="horizontal" gap={2}>
         <Selector
           label="起始生效章"
           hasClear

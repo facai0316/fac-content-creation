@@ -154,9 +154,7 @@ fn enabled_sample_is_injected_into_system_prompt() {
             brief: preview.brief,
             style: preview.style,
         },
-        GenerationAction::Continue,
         "",
-        None,
         &[],
     );
     let system = &messages[0].content;

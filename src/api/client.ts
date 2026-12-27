@@ -18,7 +18,6 @@ import type {
   CodexAlias,
   CodexAliasInput,
   CodexChapterPlan,
-  CodexChapterPlanInput,
   CodexChapterSummary,
   CodexChapterSummaryInput,
   CodexEntity,
@@ -54,12 +53,17 @@ import type {
   CodexTimelineInput,
   CodexVolumePlan,
   CodexVolumePlanInput,
+  Draft,
+  DraftUpdate,
   GenerationRequest,
   GenerationResult,
   Model,
   ModelInput,
   ModelPreferences,
   ModelSlot,
+  ProseRun,
+  ProseCommandOutcome,
+  ProseRunStartInput,
   Provider,
   ProviderInput,
   ProviderWithModels,
@@ -80,6 +84,7 @@ interface MockDb {
   providers: ProviderWithModels[];
   books: Book[];
   chapters: Record<string, Chapter[]>;
+  drafts: Record<string, Draft[]>;
   codexEntities: Record<string, CodexEntity[]>;
   codexEntries: Record<string, CodexEntry[]>;
   codexRelations: Record<string, CodexRelation[]>;
@@ -97,6 +102,7 @@ interface MockDb {
   codexStyleProfile: Record<string, CodexStyleProfile>;
   codexStyleSamples: Record<string, CodexStyleSample[]>;
   codexOptions: Record<string, CodexOptions>;
+  proseRuns: Record<string, ProseRun[]>;
   modelPreferences: ModelPreferences;
 }
 
@@ -104,7 +110,6 @@ const EMPTY_PREFERENCES: ModelPreferences = {
   discuss: null,
   write: null,
   extract: null,
-  omni: null,
 };
 
 const MOCK_KEY = 'writers-studio.mock.v1';
@@ -118,6 +123,7 @@ function loadMock(): MockDb {
         providers: db.providers ?? [],
         books: db.books ?? [],
         chapters: db.chapters ?? {},
+        drafts: db.drafts ?? {},
         codexEntities: db.codexEntities ?? {},
         codexEntries: db.codexEntries ?? {},
         codexRelations: db.codexRelations ?? {},
@@ -135,6 +141,7 @@ function loadMock(): MockDb {
         codexStyleProfile: db.codexStyleProfile ?? {},
         codexStyleSamples: db.codexStyleSamples ?? {},
         codexOptions: db.codexOptions ?? {},
+        proseRuns: db.proseRuns ?? {},
         modelPreferences: db.modelPreferences ?? EMPTY_PREFERENCES,
       };
     }
@@ -145,6 +152,7 @@ function loadMock(): MockDb {
     providers: [],
     books: [],
     chapters: {},
+    drafts: {},
     codexEntities: {},
     codexEntries: {},
     codexRelations: {},
@@ -162,12 +170,27 @@ function loadMock(): MockDb {
     codexStyleProfile: {},
     codexStyleSamples: {},
     codexOptions: {},
+    proseRuns: {},
     modelPreferences: EMPTY_PREFERENCES,
   };
 }
 
 function saveMock(db: MockDb) {
   localStorage.setItem(MOCK_KEY, JSON.stringify(db));
+}
+
+/** mock 环境里按 runId 回写一条运行。 */
+function mockUpsertRun(run: ProseRun) {
+  const db = loadMock();
+  for (const [bookId, list] of Object.entries(db.proseRuns)) {
+    const index = list.findIndex((item) => item.id === run.id);
+    if (index >= 0) {
+      list[index] = run;
+      db.proseRuns[bookId] = list;
+      saveMock(db);
+      return;
+    }
+  }
 }
 
 const REMOTE_FALLBACK: RemoteModel[] = [
@@ -201,6 +224,11 @@ const tauriApi = {
   deleteBook: (id: string) => call<void>('delete_book', { id }),
   listChapters: (bookId: string) =>
     call<Chapter[]>('list_chapters', { bookId }),
+  listDrafts: (bookId: string) => call<Draft[]>('list_drafts', { bookId }),
+  createDraft: (bookId: string) => call<Draft>('create_draft', { bookId }),
+  updateDraft: (id: string, input: DraftUpdate) =>
+    call<Draft>('update_draft', { id, input }),
+  deleteDraft: (id: string) => call<void>('delete_draft', { id }),
   createChapter: (bookId: string, title?: string | null) =>
     call<Chapter>('create_chapter', { bookId, title: title ?? null }),
   updateChapter: (id: string, input: ChapterUpdate) =>
@@ -233,8 +261,9 @@ const tauriApi = {
   /** 定稿抽取：后端读取定稿正文；新增类自动入账，返回入账/丢弃/待确认统计。 */
   extractCodex: (bookId: string, chapterId: string) =>
     call<CodexExtractResult>('extract_codex', { bookId, chapterId }),
-  generateChapterPlan: (bookId: string, chapterId: string, intent: string | null) =>
-    call<CodexChapterPlan>('generate_chapter_plan', { bookId, chapterId, intent }),
+  /** 草稿抽取：从书级草稿正文提取设定提案，无来源章节（事实起点记空）。 */
+  extractCodexDraft: (bookId: string, draftId: string) =>
+    call<CodexExtractResult>('extract_codex_draft', { bookId, draftId }),
   codexInbox: (bookId: string) => call<CodexInboxGroup[]>('codex_inbox', { bookId }),
   undoCodexLedger: (entryId: string) => call<void>('undo_codex_ledger', { entryId }),
   undoCodexChapter: (bookId: string, chapterId: string) =>
@@ -281,8 +310,6 @@ const tauriApi = {
   deleteCodexVolumePlan: (id: string) => call<void>('delete_codex_volume_plan', { id }),
   codexChapterPlan: (chapterId: string) =>
     call<CodexChapterPlan | null>('codex_chapter_plan', { chapterId }),
-  saveCodexChapterPlan: (bookId: string, input: CodexChapterPlanInput) =>
-    call<CodexChapterPlan>('save_codex_chapter_plan', { bookId, input }),
   codexStyleProfile: (bookId: string) =>
     call<CodexStyleProfile | null>('codex_style_profile', { bookId }),
   saveCodexStyleProfile: (bookId: string, input: CodexStyleProfileInput) =>
@@ -345,6 +372,42 @@ const tauriApi = {
   },
   cancelGeneration: (generationId: string) =>
     call<void>('cancel_generation', { generationId }),
+  getProseRun: (runId: string) => call<ProseRun>('get_prose_run', { runId }),
+  listProseRuns: (chapterId: string) =>
+    call<ProseRun[]>('list_prose_runs', { chapterId }),
+  cancelProseRun: (runId: string) => call<ProseRun>('cancel_prose_run', { runId }),
+  startProseRun: (input: ProseRunStartInput) =>
+    call<ProseCommandOutcome>('start_prose_run', {
+      bookId: input.bookId,
+      chapterId: input.chapterId,
+      tier: input.tier,
+      sample: input.sample ?? null,
+      intent: input.intent ?? null,
+      chapterContent: input.chapterContent ?? null,
+    }),
+  confirmProseCard: (runId: string) =>
+    call<ProseCommandOutcome>('confirm_prose_card', { runId }),
+  chooseOutline: (runId: string, optionId: string, supplement?: string | null) =>
+    call<ProseCommandOutcome>('choose_outline', {
+      runId,
+      optionId,
+      supplement: supplement ?? null,
+    }),
+  resolveCapped: (runId: string, action: 'accept' | 'revise', feedback?: string | null) =>
+    call<ProseCommandOutcome>('resolve_capped', {
+      runId,
+      action,
+      feedback: feedback ?? null,
+    }),
+  /** 恢复推进（后端命令名 advance_prose_run）。 */
+  resumeProseRun: (runId: string) =>
+    call<ProseCommandOutcome>('advance_prose_run', { runId }),
+  /** 原位重写：日常档对最近一拍提修改意见后新建运行。 */
+  reviseLastBeat: (bookId: string, chapterId: string, feedback: string) =>
+    call<ProseCommandOutcome>('revise_last_beat', { bookId, chapterId, feedback }),
+  /** 回滚：全托档撤掉 toBeat 起的入稿文本，从该拍重新推进。 */
+  rollbackProseRun: (runId: string, toBeat: number) =>
+    call<ProseCommandOutcome>('rollback_prose_run', { runId, toBeat }),
 };
 
 const mockStreams = new Map<string, { cancelled: boolean }>();const USAGE_KEY = 'writers-studio.usage.v1';
@@ -362,21 +425,7 @@ function pickMockModel(db: MockDb, modelId?: string | null) {
 }
 
 function mockReply(request: GenerationRequest): string {
-  const selection = request.selection?.trim();
-  switch (request.action) {
-    case 'setup':
-      return '已整理这份世界观：核心冲突是灵气枯竭下的资源争夺，主要势力三方并立。建议先确认人物与势力提案，再补事件脉络。';
-    case 'continue':
-      return '雪光落在窗棂上，像撒了一层薄盐。沈砚把那半枚青铜钥匙举到灯下，缺口处的纹路忽然与记忆里某个画面重合。走廊尽头传来脚步声，不急不缓，恰好停在门外。他没有回头，只把钥匙攥紧，听见自己的呼吸一点点沉下去。';
-    case 'consistency':
-      return '一致性检查：\n1. 「青铜钥匙」的缺口方向与第三章描述一致，未发现矛盾。\n2. 时间线仍是雪夜，前文提过「天亮前必须出城」，建议续写时呼应。\n3. 人物称呼统一为「沈砚」，没有混用字号。';
-    case 'polish':
-      return selection
-        ? `雪落下来的时候，${selection.replace(/^他/, '沈砚')}，凉意顺着指缝一路钻到腕骨。`
-        : '雪落下来的时候，沈砚正把那半枚青铜钥匙按进掌心，凉意顺着指缝一路钻到腕骨。';
-    default:
-      return `就「${request.prompt}」，我的建议是：先让冲突落到一个具体物件上，再让人物做一次不可逆的选择。这样下一段既有推进，也留得住悬念。`;
-  }
+  return `就「${request.prompt}」，我的建议是：先让冲突落到一个具体物件上，再让人物做一次不可逆的选择。这样下一段既有推进，也留得住悬念。`;
 }
 
 // ---------- mock 设定集 ----------
@@ -772,70 +821,6 @@ function mockMaterialize(db: MockDb, bookId: string, payload: CodexProposal['pay
   }
 }
 
-/** 搭设 mock：把世界观描述拆成一批提案入队，返回提案数量。 */
-function mockProposeSetup(db: MockDb, bookId: string): number {
-  const chapterNumber =
-    (Object.values(db.chapters).flat().at(-1)?.orderIndex ?? 0) + 1;
-  const drafts: CodexProposal['payload'][] = [
-    {
-      type: 'entity',
-      category: 'faction',
-      name: '听风楼',
-      aliases: ['风楼'],
-      summary: '盘踞江北的情报组织，明面上做镖局生意',
-    },
-    {
-      type: 'entity',
-      category: 'character',
-      name: '苏浅',
-      aliases: [],
-      summary: '听风楼的少主，精通易容与追踪',
-    },
-    {
-      type: 'relation',
-      fromName: '苏浅',
-      toName: '听风楼',
-      relation: '少主',
-      kind: 'belonging',
-      note: '',
-      fromChapter: 0,
-    },
-    {
-      type: 'event',
-      entityName: '听风楼',
-      kind: 'found',
-      title: '听风楼立楼',
-      detail: '二十年前由上一代楼主创立',
-      chapterIndex: null,
-      storyTime: '前史',
-    },
-    {
-      type: 'event',
-      entityName: '苏浅',
-      kind: 'join',
-      title: '苏浅接手楼务',
-      detail: '在主角入城前后开始活动',
-      chapterIndex: chapterNumber,
-      storyTime: '',
-    },
-  ];
-  const list = db.codexProposals[bookId] ?? [];
-  const inserted: CodexProposal[] = drafts.map((payload, index) => ({
-    id: newId(),
-    bookId,
-    payload,
-    evidence: index % 2 === 0 ? '世界观描述：势力设定' : '世界观描述：人物设定',
-    duplicateOf: null,
-    status: 'pending',
-    source: 'chat',
-    createdAt: now(),
-    updatedAt: now(),
-  }));
-  db.codexProposals[bookId] = [...list, ...inserted];
-  saveMock(db);
-  return inserted.length;
-}
-
 const mockApi: typeof tauriApi = {
   appInfo: async () => ({
     dataDir: '浏览器预览（localStorage mock）',
@@ -994,6 +979,7 @@ const mockApi: typeof tauriApi = {
     const db = loadMock();
     db.books = db.books.filter((book) => book.id !== id);
     delete db.chapters[id];
+    delete db.drafts[id];
     delete db.codexEntities[id];
     delete db.codexEntries[id];
     delete db.codexRelations[id];
@@ -1002,6 +988,56 @@ const mockApi: typeof tauriApi = {
     saveMock(db);
   },
   listChapters: async (bookId) => loadMock().chapters[bookId] ?? [],
+  listDrafts: async (bookId) => loadMock().drafts[bookId] ?? [],
+  createDraft: async (bookId) => {
+    const db = loadMock();
+    if (!db.books.some((book) => book.id === bookId)) {
+      throw { code: 'not_found', message: '书籍不存在' };
+    }
+    const draft: Draft = {
+      id: newId(),
+      bookId,
+      title: '',
+      content: '',
+      createdAt: now(),
+      updatedAt: now(),
+    };
+    db.drafts[bookId] = [draft, ...(db.drafts[bookId] ?? [])];
+    saveMock(db);
+    return draft;
+  },
+  updateDraft: async (id, input) => {
+    const db = loadMock();
+    let found: Draft | null = null;
+    for (const bookId of Object.keys(db.drafts)) {
+      const list = db.drafts[bookId];
+      const index = list.findIndex((draft) => draft.id === id);
+      if (index < 0) continue;
+      const updated: Draft = {
+        ...list[index],
+        title: input.title ?? list[index].title,
+        content: input.content ?? list[index].content,
+        updatedAt: now(),
+      };
+      list[index] = updated;
+      found = updated;
+      break;
+    }
+    if (!found) throw { code: 'not_found', message: '草稿不存在' };
+    // 列表按 updatedAt 倒序，与 Rust 侧 ORDER BY 保持一致。
+    for (const bookId of Object.keys(db.drafts)) {
+      db.drafts[bookId].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    }
+    saveMock(db);
+    return found;
+  },
+  deleteDraft: async (id) => {
+    const db = loadMock();
+    for (const bookId of Object.keys(db.drafts)) {
+      db.drafts[bookId] = db.drafts[bookId].filter((draft) => draft.id !== id);
+    }
+    saveMock(db);
+  },
   createChapter: async (bookId, title) => {
     const db = loadMock();
     if (!db.books.some((book) => book.id === bookId)) {
@@ -1344,20 +1380,52 @@ const mockApi: typeof tauriApi = {
     saveMock(db);
     return { pending, posted: 1, dropped: 0 } satisfies CodexExtractResult;
   },
-  generateChapterPlan: async (bookId, chapterId, intent) => {
-    void bookId;
-    return {
-      chapterId,
-      bookId,
-      intent: intent ?? '',
-      goal: '查明青铜短剑的来历',
-      cast: [],
-      locationId: null,
-      threads: [],
-      endingMood: '压抑',
-      conflicts: '[]',
-      updatedAt: now(),
-    };
+  extractCodexDraft: async (bookId, draftId) => {
+    const db = loadMock();
+    const draft = (db.drafts[bookId] ?? []).find((item) => item.id === draftId);
+    if (!draft?.content?.trim()) {
+      throw { code: 'validation', message: '这份草稿还没有内容，无法提取设定' };
+    }
+    // 预览环境没有真实模型：模拟「草稿提取全部进待确认队列」的行为。
+    const pending: CodexProposal[] = [
+      {
+        id: newId(),
+        bookId,
+        payload: {
+          type: 'entity',
+          category: 'character',
+          name: '苏浅',
+          aliases: ['浅姐'],
+          summary: '草稿里反复出现的女性角色，身手利落',
+        },
+        evidence: draft.content.slice(0, 20),
+        duplicateOf: null,
+        status: 'pending',
+        source: 'extract',
+        createdAt: now(),
+        updatedAt: now(),
+      },
+      {
+        id: newId(),
+        bookId,
+        payload: {
+          type: 'entity',
+          category: 'faction',
+          name: '听风楼',
+          aliases: [],
+          summary: '草稿提到的情报组织',
+        },
+        evidence: draft.content.slice(0, 20),
+        duplicateOf: null,
+        status: 'pending',
+        source: 'extract',
+        createdAt: now(),
+        updatedAt: now(),
+      },
+    ];
+    db.codexProposals[bookId] = [...(db.codexProposals[bookId] ?? []), ...pending];
+    saveMock(db);
+    return { pending, posted: 0, dropped: 0 } satisfies CodexExtractResult;
   },
   codexInbox: async (bookId) => {
     void bookId;
@@ -1725,29 +1793,6 @@ const mockApi: typeof tauriApi = {
     }
     return null;
   },
-  saveCodexChapterPlan: async (bookId, input) => {
-    const db = loadMock();
-    const list = db.codexChapterPlans[bookId] ?? [];
-    const existing = list.find((item) => item.chapterId === input.chapterId);
-    const record: CodexChapterPlan = {
-      chapterId: input.chapterId,
-      bookId,
-      intent: input.intent ?? existing?.intent ?? '',
-      goal: input.goal ?? existing?.goal ?? '',
-      cast: input.cast ?? existing?.cast ?? [],
-      locationId: input.locationId ?? existing?.locationId ?? null,
-      threads: input.threads ?? existing?.threads ?? [],
-      endingMood: input.endingMood ?? existing?.endingMood ?? '',
-      conflicts: input.conflicts ?? existing?.conflicts ?? '[]',
-      updatedAt: now(),
-    };
-    db.codexChapterPlans[bookId] = [
-      ...list.filter((item) => item.chapterId !== input.chapterId),
-      record,
-    ];
-    saveMock(db);
-    return record;
-  },
   codexStyleProfile: async (bookId) => loadMock().codexStyleProfile[bookId] ?? null,
   saveCodexStyleProfile: async (bookId, input) => {
     const db = loadMock();
@@ -1844,62 +1889,20 @@ const mockApi: typeof tauriApi = {
       };
     }
 
-    // 统一管线：所有动作都模拟工具过程；码字动作提交续写/改写卡。
-    if (request.action === 'setup') {
-      mockProposeSetup(db, request.bookId);
-    }
+    // 讨论模式：模拟一次设定集查询，正文改写走改写卡（预览不模拟卡片流）。
     if (onStep) {
-      const isWrite = request.action === 'continue' || request.action === 'polish';
-      const steps: Pick<AgentStep, 'kind' | 'label'>[] = isWrite
-        ? []
-        : request.action === 'setup'
-          ? [
-              { kind: 'tool_call', label: '查询设定集：已有设定' },
-              { kind: 'tool_result', label: '暂无重复实体' },
-              { kind: 'tool_call', label: '提交提案：新实体·听风楼' },
-              { kind: 'tool_result', label: '已入待确认队列' },
-            ]
-          : [
-              { kind: 'tool_call', label: '查询设定集：陈默' },
-              { kind: 'tool_result', label: '命中 1 条实体' },
-            ];
+      const steps: Pick<AgentStep, 'kind' | 'label'>[] = [
+        { kind: 'tool_call', label: '查询设定集：陈默' },
+        { kind: 'tool_result', label: '命中 1 条实体' },
+      ];
       for (const step of steps) {
         await sleep(120);
         onStep({ ...step, generationId });
       }
-      if (isWrite) {
-        await sleep(120);
-        const cardKind = request.action === 'polish' ? 'rewrite' : 'continue';
-        const label = request.action === 'polish' ? '改写卡' : '续写卡';
-        const cardText = mockReply(request);
-        // 模拟真实链路的卡片流式：card_delta 分段累计，末尾终卡定型。
-        const stepSize = Math.max(4, Math.ceil(cardText.length / 3));
-        for (let end = stepSize; end < cardText.length; end += stepSize) {
-          await sleep(150);
-          onStep({
-            generationId,
-            kind: 'card_delta',
-            label,
-            card: { kind: cardKind, text: cardText.slice(0, end) },
-          });
-        }
-        await sleep(150);
-        onStep({
-          generationId,
-          kind: 'card',
-          label,
-          card: {
-            kind: cardKind,
-            text: cardText,
-            anchor: request.action === 'polish' ? request.selection?.trim() || null : null,
-          },
-        });
-      }
     }
 
-    // 码字的正文只在卡里，气泡里流一句简短回执；其余动作流正文。
-    const isWriteAction = request.action === 'continue' || request.action === 'polish';
-    const text = isWriteAction ? '已提交到卡片，确认后写入正文。' : mockReply(request);
+    // 气泡里流式输出讨论回答。
+    const text = mockReply(request);
     const started = Date.now();
     mockStreams.set(generationId, { cancelled: false });
     let content = '';
@@ -1925,7 +1928,7 @@ const mockApi: typeof tauriApi = {
       modelName: picked.model.name,
       bookId: request.bookId,
       chapterId: request.chapterId,
-      action: request.action,
+      action: 'chat',
       status: cancelled ? 'cancelled' : 'ok',
       promptTokens,
       completionTokens,
@@ -1956,9 +1959,172 @@ const mockApi: typeof tauriApi = {
     const entry = mockStreams.get(generationId);
     if (entry) entry.cancelled = true;
   },
+  // 正文流水线（ADR 0007）：预览页只提供只读存储，无启动入口（03 接入）。
+  getProseRun: async (runId) => {
+    const db = loadMock();
+    for (const list of Object.values(db.proseRuns)) {
+      const hit = list.find((item) => item.id === runId);
+      if (hit) return hit;
+    }
+    throw { code: 'not_found', message: `未找到流水线运行 ${runId}` };
+  },
+  listProseRuns: async (chapterId) => {
+    const db = loadMock();
+    const runs: ProseRun[] = [];
+    for (const list of Object.values(db.proseRuns)) {
+      runs.push(...list.filter((item) => item.chapterId === chapterId));
+    }
+    return runs;
+  },
+  cancelProseRun: async (runId) => {
+    const db = loadMock();
+    for (const [bookId, list] of Object.entries(db.proseRuns)) {
+      const hit = list.find((item) => item.id === runId);
+      if (!hit) continue;
+      if (hit.state !== 'finished' && hit.state !== 'blocked') {
+        hit.state = 'blocked';
+        hit.log = [
+          ...hit.log,
+          {
+            seq: hit.log.length + 1,
+            kind: 'blocked',
+            beat: hit.beatIndex,
+            payload: { reason: '用户取消' },
+          },
+        ];
+        db.proseRuns[bookId] = list;
+        saveMock(db);
+      }
+      return hit;
+    }
+    throw { code: 'not_found', message: `未找到流水线运行 ${runId}` };
+  },
+  // 状态变更命令：预览环境只做状态机的最小模拟（无模型调用）。
+  startProseRun: async (input) => {
+    const db = loadMock();
+    const runs = db.proseRuns[input.bookId] ?? [];
+    if (runs.some((item) => item.state !== 'finished' && item.state !== 'blocked')) {
+      throw { code: 'validation', message: '本章已有进行中的写作' };
+    }
+    const run: ProseRun = {
+      id: newId(),
+      bookId: input.bookId,
+      chapterId: input.chapterId,
+      tier: input.tier,
+      state: 'choosing',
+      beatIndex: 0,
+      beatCount: 1,
+      sampleText: input.tier === 'daily' ? (input.sample ?? null) : null,
+      log: [],
+    };
+    db.proseRuns[input.bookId] = [...runs, run];
+    saveMock(db);
+    return { run };
+  },
+  confirmProseCard: async (runId) => {
+    const run = await mockApi.getProseRun(runId);
+    run.state = 'choosing';
+    run.log = [
+      ...run.log,
+      { seq: run.log.length + 1, kind: 'choice', beat: 0, payload: { confirmedCard: true } },
+    ];
+    mockUpsertRun(run);
+    return { run };
+  },
+  chooseOutline: async (runId, optionId) => {
+    const run = await mockApi.getProseRun(runId);
+    run.state = 'drafting';
+    run.log = [
+      ...run.log,
+      {
+        seq: run.log.length + 1,
+        kind: 'choice',
+        beat: run.beatIndex,
+        payload: { optionId, summary: '', offPlan: false, by: 'user' },
+      },
+    ];
+    mockUpsertRun(run);
+    return { run };
+  },
+  resolveCapped: async (runId, action) => {
+    const run = await mockApi.getProseRun(runId);
+    if (action === 'accept') {
+      run.state = 'finished';
+    } else {
+      run.state = 'revising';
+    }
+    mockUpsertRun(run);
+    return { run };
+  },
+  resumeProseRun: async (runId) => {
+    const run = await mockApi.getProseRun(runId);
+    run.state = 'drafting';
+    mockUpsertRun(run);
+    return { run };
+  },
+  reviseLastBeat: async (bookId, chapterId, feedback) => {
+    const db = loadMock();
+    const runs = db.proseRuns[bookId] ?? [];
+    const original = [...runs].reverse().find((item) => item.tier === 'daily');
+    const landed = original?.log.filter((entry) => entry.kind === 'landed').at(-1);
+    if (!original || !landed) {
+      throw { code: 'validation', message: '没有可以重写的段落' };
+    }
+    const run: ProseRun = {
+      id: newId(),
+      bookId,
+      chapterId,
+      tier: 'daily',
+      state: 'drafting',
+      beatIndex: original.beatIndex,
+      beatCount: original.beatCount,
+      sampleText: null,
+      log: [
+        {
+          seq: 1,
+          kind: 'choice',
+          beat: original.beatIndex,
+          payload: { reviseOfRunId: original.id, feedback },
+        },
+      ],
+    };
+    db.proseRuns[bookId] = [...runs, run];
+    saveMock(db);
+    return { run };
+  },
+  rollbackProseRun: async (runId, toBeat) => {
+    const run = await mockApi.getProseRun(runId);
+    run.beatIndex = toBeat;
+    run.state = 'choosing';
+    run.log = [
+      ...run.log.filter((entry) => entry.beat < toBeat),
+      {
+        seq: run.log.filter((entry) => entry.beat < toBeat).length + 1,
+        kind: 'rollback',
+        beat: toBeat,
+        payload: { toBeat },
+      },
+    ];
+    mockUpsertRun(run);
+    return { run };
+  },
 };
 
 export const api = isTauri ? tauriApi : mockApi;
+
+/**
+ * 前端关键状态上报：写进后端同一份日志文件（app_data_dir/logs/agent.log.*），
+ * 用于对照「后端已完成但前端未复位」类卡死问题。浏览器预览模式只打 console。
+ */
+export const frontendLog = (level: 'info' | 'warn' | 'error', message: string): void => {
+  if (!isTauri) {
+    console[level](`[frontend] ${message}`);
+    return;
+  }
+  void call<void>('frontend_log', { level, message }).catch(() => {
+    console.warn(`[frontend] 日志上报失败：${message}`);
+  });
+};
 
 /** 把 Rust 的 { code, message } 或任意异常转成可展示文案。 */
 export function errorMessage(error: unknown): string {

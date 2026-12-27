@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from '../api/client';
+import { api, frontendLog } from '../api/client';
 import { useCodexStore } from '../stores/codexStore';
 import { useProposalStore } from '../stores/proposalStore';
-import type { ChapterQuote } from '../stores/editorStore';
+import type { ChapterQuote, DraftQuote } from '../stores/editorStore';
 import type {
   AgentStep,
   Book,
   Chapter,
   ChatTurn,
-  GenerationAction,
+  CodexExtractResult,
   GenerationCard,
 } from '../api/types';
 
@@ -64,12 +64,15 @@ export function generationErrorInfo(error: unknown): GenerationErrorInfo {
   }
 }
 
-/** 过程条步骤：思考（带累计文本，进行中滚动）或工具调用。 */
+/** 过程条步骤：思考（带滑动窗口文本，进行中滚动 + 活性指示）或工具调用。 */
 export interface ChatStep {
   kind: 'thinking' | 'tool';
   label: string;
   detail?: string;
   running?: boolean;
+  /** thinking 活性指示：本轮思考累计字数 / 已耗时（毫秒）。 */
+  thinkingTotalChars?: number;
+  thinkingElapsedMs?: number;
   /** 工具执行失败：过程条上显示 ✗，detail 是错误摘要。 */
   failed?: boolean;
 }
@@ -78,10 +81,13 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  /** 快捷动作的展示标签；自由对话时为空。 */
-  action?: GenerationAction;
+  /** 历史消息的动作标签来源；新消息不再写动作，仅旧记录里的旧值会显示「对话」。 */
+  action?: string;
   /** 用户消息附带的正文引用：气泡上显示徽标，上下文里拼引用块。 */
   quote?: ChapterQuote;
+  /** 用户消息附带的草稿引用，可多条（ADR 0006）：随消息持久化进上下文。
+      旧消息的单条 draftQuote 字段在加载时已归一成单元素数组。 */
+  draftQuotes?: DraftQuote[];
   streaming?: boolean;
   cancelled?: boolean;
   /** react 工具轮次耗尽被截断：消息下方挂「轮次耗尽」提示与继续入口。 */
@@ -142,32 +148,43 @@ function loadStoredMessages(key: string | null): ChatMessage[] {
     // 旧版 steps 是 string[]：归一成结构化 ChatStep；旧坏数据里字面 \n
     // （模型不守协议时漏出的转义序列）清洗成真实换行，Markdown 才能分段。
     // 流式中断留下的 streaming 卡：清掉标记恢复按钮（部分正文可确认/丢弃）。
-    return (parsed as ChatMessage[]).map((message) => ({
-      ...message,
-      content: message.content?.replace(/\\n/g, '\n'),
-      steps: Array.isArray(message.steps)
-        ? message.steps.map((step) =>
-            typeof step === 'string' ? { kind: 'tool' as const, label: step } : step,
-          )
-        : undefined,
-      cards: message.cards?.map((card) =>
-        card.streaming ? { ...card, streaming: false } : card,
-      ),
-    }));
+    return (parsed as ChatMessage[]).map((message) => {
+      // 旧版草稿引用是单条 draftQuote：归一成 draftQuotes 数组，历史消息照常显示。
+      const { draftQuote, ...rest } = message as ChatMessage & {
+        draftQuote?: DraftQuote;
+      };
+      const normalized: ChatMessage = { ...rest } as ChatMessage;
+      if (draftQuote && !normalized.draftQuotes) {
+        normalized.draftQuotes = [draftQuote];
+      }
+      return {
+        ...normalized,
+        content: normalized.content?.replace(/\\n/g, '\n'),
+        steps: Array.isArray(normalized.steps)
+          ? normalized.steps.map((step) =>
+              typeof step === 'string' ? { kind: 'tool' as const, label: step } : step,
+            )
+          : undefined,
+        cards: normalized.cards?.map((card) =>
+          card.streaming ? { ...card, streaming: false } : card,
+        ),
+      };
+    });
   } catch {
     return [];
   }
 }
 
-export const ACTION_LABEL: Record<GenerationAction, string> = {
+/** 动作标签：生成动作已收缩到「讨论」一项；历史记录里的旧动作值统一显示「对话」。 */
+export const ACTION_LABEL: Record<string, string> = {
   chat: '讨论',
-  continue: '续写',
-  consistency: '审核',
-  polish: '修订',
-  setup: '搭设',
-  omni: '全能',
-  extract: '取设定',
 };
+
+/** 气泡标题：旧动作值不再有对应模式，统一归「对话」。 */
+export function messageActionLabel(action?: string): string {
+  if (!action) return 'Agent';
+  return ACTION_LABEL[action] ?? '对话';
+}
 
 /** 引用块：拼在用户输入之前进入 Agent 上下文，也在后续轮次的历史里原样保留。 */
 export function composeQuoteBlock(quote: ChapterQuote): string {
@@ -175,6 +192,19 @@ export function composeQuoteBlock(quote: ChapterQuote): string {
     `用户引用了 第${quote.chapterNo}章，第${quote.startLine}行 ～ 第${quote.endLine}行的内容，` +
     `原始文本如下：\n\n\`\`\`\n${quote.text}\n\`\`\`\n\n`
   );
+}
+
+/** 草稿引用块：明确告知这是讨论草稿而非正文，避免模型当成稿件内容。 */
+export function composeDraftBlock(draft: DraftQuote): string {
+  return (
+    `用户引用了「讨论草稿」《${draft.title}》，这是作者记录的想法/提纲，不是正文，` +
+    `全文如下：\n\n\`\`\`\n${draft.text}\n\`\`\`\n\n`
+  );
+}
+
+/** 多份草稿引用按引用顺序各拼一个块。 */
+function composeDraftBlocks(drafts?: DraftQuote[]): string {
+  return (drafts ?? []).map(composeDraftBlock).join('');
 }
 
 /** 自动提取兜底开关的 localStorage 键；值 'off' 表示关闭，默认开启。 */
@@ -186,6 +216,18 @@ export function autoExtractEnabled(): boolean {
   } catch {
     return true;
   }
+}
+
+/** 独立的设定提取：调用后端后刷新提案队列与设定集。
+    每轮讨论结束后（自动提取）与章节定稿后（workspaceStore）两处调用。 */
+export async function extractCodex(
+  bookId: string,
+  chapterId: string,
+): Promise<CodexExtractResult> {
+  const result = await api.extractCodex(bookId, chapterId);
+  await useProposalStore.getState().loadBook(bookId);
+  void useCodexStore.getState().loadBook(bookId);
+  return result;
 }
 
 /** 把一步过程事件应用到消息上（纯函数，供批量刷新循环使用）。 */
@@ -245,14 +287,20 @@ function applyStep(message: ChatMessage, step: AgentStep): ChatMessage {
   }
   const steps = message.steps ?? [];
   if (step.kind === 'thinking') {
-    // 同一轮思考原地替换：文本滚动、状态保持进行中。
+    // 同一轮思考原地替换：滑动窗口文本滚动、活性指示跟进、状态保持进行中。
     const last = steps[steps.length - 1];
     if (last?.kind === 'thinking') {
       return {
         ...message,
         steps: [
           ...steps.slice(0, -1),
-          { ...last, detail: step.detail ?? last.detail, running: true },
+          {
+            ...last,
+            detail: step.detail ?? last.detail,
+            thinkingTotalChars: step.thinkingTotalChars ?? last.thinkingTotalChars,
+            thinkingElapsedMs: step.thinkingElapsedMs ?? last.thinkingElapsedMs,
+            running: true,
+          },
         ],
       };
     }
@@ -260,7 +308,14 @@ function applyStep(message: ChatMessage, step: AgentStep): ChatMessage {
       ...message,
       steps: [
         ...steps,
-        { kind: 'thinking', label: step.label, detail: step.detail ?? undefined, running: true },
+        {
+          kind: 'thinking',
+          label: step.label,
+          detail: step.detail ?? undefined,
+          thinkingTotalChars: step.thinkingTotalChars ?? undefined,
+          thinkingElapsedMs: step.thinkingElapsedMs ?? undefined,
+          running: true,
+        },
       ],
     };
   }
@@ -305,7 +360,10 @@ export function useChat({
   const [isStreaming, setIsStreaming] = useState(false);
   const generationRef = useRef<string | null>(null);
   const messagesRef = useRef(messages);
-  messagesRef.current = messages;
+  // ref 只在 effect 里同步（渲染期写 ref 会打断 React Compiler 的优化假设）。
+  useEffect(() => {
+    messagesRef.current = messages;
+  });
   const chatKeyRef = useRef<string | null>(
     chatStorageKey(book?.id ?? null, chapter?.id ?? null),
   );
@@ -393,88 +451,37 @@ export function useChat({
 
   const send = useCallback(
     async (
-      action: GenerationAction,
       prompt: string,
       modelId?: string | null,
       quote?: ChapterQuote | null,
+      draftQuotes?: DraftQuote[] | null,
+      thinkingEffort?: 'off' | 'low' | 'medium' | 'high' | null,
     ) => {
       if (!book || !chapter || isStreaming) return;
       const trimmed = prompt.trim();
       if (
-        (action === 'chat' || action === 'setup' || action === 'omni') &&
         !trimmed &&
-        !(quote && quote.text.trim())
+        !(quote && quote.text.trim()) &&
+        !(draftQuotes && draftQuotes.some((draft) => draft.text.trim()))
       )
         return;
 
       const assistantId = newId();
       const generationId = newId();
 
-      // 提取走独立的非流式命令，结果只进提案队列等确认，不产生候选稿。
-      if (action === 'extract') {
-        setMessages((prev) => [
-          ...prev,
-          { id: newId(), role: 'user', content: '扫描本章设定', action },
-          { id: assistantId, role: 'assistant', content: '', action, streaming: true },
-        ]);
-        setIsStreaming(true);
-        try {
-          const result = await api.extractCodex(book.id, chapter.id);
-          // 新增类已自动入账：刷新提案队列与设定集数据（右栏候选与注入预览跟手）。
-          await useProposalStore.getState().loadBook(book.id);
-          void useCodexStore.getState().loadBook(book.id);
-          const postedNote = result.posted
-            ? `，其中 ${result.posted} 条新增已直接入账（可在收件箱查看与撤销）`
-            : '';
-          const pendingNote = result.pending.length
-            ? `，${result.pending.length} 条待确认`
-            : '';
-          setMessages((prev) =>
-            prev.map((message) =>
-              message.id === assistantId
-                ? {
-                    ...message,
-                    content: result.pending.length || result.posted
-                      ? `本章记账完成${postedNote}${pendingNote}。`
-                      : '本章没有提取到值得记录的新变化。',
-                    streaming: false,
-                    extracted: true,
-                  }
-                : message,
-            ),
-          );
-        } catch (error) {
-          const info = generationErrorInfo(error);
-          setMessages((prev) =>
-            prev.map((message) =>
-              message.id === assistantId
-                ? {
-                    ...message,
-                    streaming: false,
-                    errorCode: info.code,
-                    errorTitle: info.title,
-                    errorText: info.message,
-                  }
-                : message,
-            ),
-          );
-        } finally {
-          setIsStreaming(false);
-        }
-        return;
-      }
-
-      // 用户气泡显示输入内容；纯动作发送（无输入）时显示动作标签。
-      const label = trimmed || ACTION_LABEL[action];
-      // 引用块只进 Agent 上下文（本轮 prompt 与后续轮次的历史），
+      // 用户气泡显示输入内容；纯引用发送（无输入）时显示模式标签。
+      const label = trimmed || '讨论';
+      // 引用块与草稿块只进 Agent 上下文（本轮 prompt 与后续轮次的历史），
       // 气泡正文保持用户原文，引用以徽标形式单独展示。
-      const quotedPrompt = quote
-        ? `${composeQuoteBlock(quote)}${trimmed}`
-        : trimmed;
+      const quotedPrompt =
+        composeDraftBlocks(draftQuotes ?? undefined) +
+        (quote ? composeQuoteBlock(quote) : '') +
+        trimmed;
       // 被否决的提交卡进历史：让模型知道这段内容作者没有采纳，不要原样重提。
+      // 历史不做前端截断：条数限制会与模型上下文窗口脱节，超窗裁剪统一由
+      // 后端 fit_context 按模型 context_window 的 80% 预算处理。
       const history: ChatTurn[] = messagesRef.current
         .filter((message) => !message.errorText && !message.streaming)
-        .slice(-6)
         .map((message) => {
           const rejected = (message.cards ?? [])
             .filter((card) => card.status === 'discarded' && card.text.trim())
@@ -483,9 +490,12 @@ export function useChat({
               return `【被否决的${kind}】（作者未采纳，不要原样重复提交）\n${card.text.trim()}`;
             })
             .join('\n\n');
-          const base = message.quote
-            ? `${composeQuoteBlock(message.quote)}${message.content}`
-            : message.content;
+          const base =
+            composeDraftBlocks(
+              (message.draftQuotes ?? []).filter((draft) => draft.text.trim()),
+            ) +
+            (message.quote ? composeQuoteBlock(message.quote) : '') +
+            message.content;
           return {
             role: message.role,
             content: rejected ? `${base}\n\n${rejected}` : base,
@@ -494,70 +504,71 @@ export function useChat({
 
       setMessages((prev) => [
         ...prev,
-        { id: newId(), role: 'user', content: label, action, quote: quote ?? undefined },
+        {
+          id: newId(),
+          role: 'user',
+          content: label,
+          quote: quote ?? undefined,
+          draftQuotes: draftQuotes?.length ? draftQuotes : undefined,
+        },
         {
           id: assistantId,
           role: 'assistant',
           content: '',
-          action,
           streaming: true,
           steps: [],
         },
       ]);
       setIsStreaming(true);
       generationRef.current = generationId;
+      frontendLog(
+        'info',
+        `[chat] 前端发送 run=${generationId} prompt=${quotedPrompt.length}字 ` +
+          `quote=${quote ? '有' : '无'} draftQuotes=${draftQuotes?.length ?? 0} history=${history.length}`,
+      );
+      let firstDelta = true;
 
-      // 全部动作统一走流式 react 工具循环：讨论/搭设/审核挂设定集工具，
-      // 码字挂续写卡/改写卡工具，差别只在后端装配。
+      // 讨论模式走流式 react 工具循环：只读检索工具 + 正文工具 + 改写卡，
+      // 作者要求润色/改写引用片段时由 Agent 提交改写卡。
       try {
         const result = await api.generateStream(
           generationId,
           {
             bookId: book.id,
             chapterId: chapter.id,
-            action,
             modelId: modelId ?? null,
-            // 码字的补充要求与审核的检查重点都走 prompt，后端装配进任务指令。
             prompt: quotedPrompt,
-            selection: action === 'polish' ? selection.trim() || null : null,
             chapterContent,
             history,
+            thinkingEffort: thinkingEffort ?? null,
           },
           (delta) => {
+            if (firstDelta) {
+              firstDelta = false;
+              frontendLog('info', `[chat] 收到首个正文增量 run=${generationId}`);
+            }
             queueStreamEvent(assistantId, { kind: 'delta', delta });
           },
           (step) => {
             queueStreamEvent(assistantId, { kind: 'step', step });
           },
         );
+        frontendLog(
+          'info',
+          `[chat] generateStream 已返回 run=${generationId} content=${result.content.length}字 ` +
+            `cancelled=${result.cancelled} exhausted=${result.exhausted} elapsed=${result.elapsedMs}ms`,
+        );
         // 流结束先清空缓冲：最终回写要基于完整累计内容。
         flushStreamBuffer();
-        // 搭设完成后刷新提案队列与设定集，右栏候选与注入预览跟手。
-        if (action === 'setup') {
-          await useProposalStore.getState().loadBook(book.id);
-          void useCodexStore.getState().loadBook(book.id);
-        }
         setMessages((prev) =>
           prev.map((message) => {
             if (message.id !== assistantId) return message;
-            // 搭设没有提出新提案时补一句说明；有提案走底部常驻提案 Banner。
-            let note = '';
-            if (action === 'setup') {
-              const pending = useProposalStore
-                .getState()
-                .proposals.filter((proposal) => proposal.status === 'pending')
-                .length;
-              if (pending === 0) {
-                note = '\n\n这次没有提出新提案。';
-              }
-            }
-            // 码字的续写/改写正文通过卡片工具提交（ai://step 的 card 事件），
-            // 这里不再由 action 映射卡片。流式增量已累计在气泡里：结束时不能
-            // 回写成 result.content——react 循环里它只是最后一轮的正文，仅在
-            // 没收到任何增量时用 result 兜底。
+            // 改写正文通过卡片工具提交（ai://step 的 card 事件）。流式增量已
+            // 累计在气泡里：结束时不能回写成 result.content——react 循环里它
+            // 只是最后一轮的正文，仅在没收到任何增量时用 result 兜底。
             return {
               ...message,
-              content: (message.content || result.content) + note,
+              content: message.content || result.content,
               // 流结束：思考步骤全部收尾。
               steps: message.steps?.map((item) =>
                 item.kind === 'thinking' ? { ...item, running: false } : item,
@@ -575,29 +586,22 @@ export function useChat({
             };
           }),
         );
-        // 轮次结束统一刷一次提案列表：讨论/审核挂设定集工具，轮内可能提交了提案。
-        // 关闭自动提取时立即拉；开着时先兜底提取，再把工具提案与提取提案一次拉回
-        // （提取失败也照样拉，不丢工具提案）。每种情况一轮恰好拉取一次，不重复拉。
-        // 续写/修订挂卡片工具、轮内不产生提案；修订的提案只可能来自兜底提取，
-        // 提取完成后自带这一次拉取。
-        // 全能模式自带提案工具，轮内可能提交了提案，结束后刷一次即可（无需兜底提取）。
-        if (action === 'omni') {
-          void useProposalStore.getState().loadBook(book.id);
-        }
-        if (action === 'chat' || action === 'consistency' || action === 'polish') {
-          const refreshProposals = () => useProposalStore.getState().loadBook(book.id);
-          if (autoExtractEnabled()) {
-            void api
-              .extractCodex(book.id, chapter.id)
-              .then(refreshProposals, refreshProposals);
-          } else if (action !== 'polish') {
-            void refreshProposals();
-          }
+        // 轮次结束后兜底提取设定：开着自动提取先提取再刷新，关着直接刷新
+        // （轮内没有提案工具，列表只可能因卡片确认而变化）。
+        const refreshProposals = () => useProposalStore.getState().loadBook(book.id);
+        if (autoExtractEnabled()) {
+          void extractCodex(book.id, chapter.id).then(refreshProposals, refreshProposals);
+        } else {
+          void refreshProposals();
         }
       } catch (error) {
         // 出错路径同样先清缓冲，已生成内容完整保留后再挂错误信息。
         flushStreamBuffer();
         const info = generationErrorInfo(error);
+        frontendLog(
+          'error',
+          `[chat] generateStream 抛错 run=${generationId} code=${info.code} ${info.title}: ${info.message}`,
+        );
         setMessages((prev) =>
           prev.map((message) =>
             message.id === assistantId
@@ -615,16 +619,21 @@ export function useChat({
           ),
         );
       } finally {
+        frontendLog(
+          'info',
+          `[chat] 前端状态复位（isStreaming=false） run=${generationId} 首增量=${!firstDelta}`,
+        );
         generationRef.current = null;
         setIsStreaming(false);
       }
     },
-    [book, chapter, chapterContent, isStreaming, selection],
+    [book, chapter, chapterContent, isStreaming, queueStreamEvent, flushStreamBuffer],
   );
 
   const stop = useCallback(() => {
     const generationId = generationRef.current;
     if (!generationId) return;
+    frontendLog('warn', `[chat] 用户点击停止 run=${generationId}`);
     void api.cancelGeneration(generationId);
   }, []);
 

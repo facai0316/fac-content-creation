@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use genai::chat::{
-    ChatOptions, ChatRequest as GenaiChatRequest, ChatRole, ChatStreamEvent, ContentPart, Tool,
+    ChatOptions, ChatRequest as GenaiChatRequest, ChatRole, ChatStreamEvent, ContentPart, ReasoningEffort, Tool,
     ToolCall as GenaiToolCall, ToolResponse,
 };
 use genai::resolver::{AuthData, Endpoint, ProviderConfig};
@@ -154,7 +154,7 @@ fn block_on<F: std::future::Future>(fut: F) -> F::Output {
 
 /// genai 错误 → 领域错误：401/403 归为 Key 问题，前端据此引导重新填 Key。
 fn map_error(error: genai::Error) -> AppError {
-    match error {
+    let mapped = match error {
         genai::Error::HttpError { status, body, .. } => {
             let detail = body.chars().take(400).collect::<String>();
             let code = status.as_u16();
@@ -172,6 +172,29 @@ fn map_error(error: genai::Error) -> AppError {
             AppError::Network(webc_error.to_string())
         }
         other => AppError::Provider(other.to_string()),
+    };
+    tracing::error!(code = mapped.code(), detail = %mapped, "LLM 调用出错");
+    mapped
+}
+
+/// 思考档位 → ChatOptions：双通道下发——`reasoning_effort` 走 OpenAI 标准
+/// 字段，`extra_body(thinking)` 走 GLM/火山方舟开关；供应商各取其认识的那个，
+/// 双发让同一档位在不同供应商上都有机会生效。None = 跟随模型默认，不发参数。
+fn apply_thinking_effort(options: ChatOptions, effort: Option<&str>) -> ChatOptions {
+    match effort {
+        Some("off") => options
+            .with_reasoning_effort(ReasoningEffort::Zero)
+            .with_extra_body(serde_json::json!({"thinking": {"type": "disabled"}})),
+        Some("low") => options
+            .with_reasoning_effort(ReasoningEffort::Low)
+            .with_extra_body(serde_json::json!({"thinking": {"type": "enabled"}})),
+        Some("medium") => options
+            .with_reasoning_effort(ReasoningEffort::Medium)
+            .with_extra_body(serde_json::json!({"thinking": {"type": "enabled"}})),
+        Some("high") => options
+            .with_reasoning_effort(ReasoningEffort::High)
+            .with_extra_body(serde_json::json!({"thinking": {"type": "enabled"}})),
+        _ => options,
     }
 }
 
@@ -179,10 +202,35 @@ impl ModelGateway for GenaiGateway {
     fn chat(&self, request: ChatRequest) -> AppResult<ChatResponse> {
         let target = self.resolve_target(&request.model)?;
         let genai_request = Self::build_request(&request);
-        let options = ChatOptions::default().with_capture_content(true);
-        let response = block_on(self.client.exec_chat(target, genai_request, Some(&options)))
-            .map_err(map_error)?;
+        let options =
+            apply_thinking_effort(ChatOptions::default().with_capture_content(true), request.thinking_effort.as_deref());
+        // 非流式没有事件可观察，给总时长上限：上游挂起时设定提取/作战图
+        // 也不至于无限期阻塞（spawn_blocking 线程被占死）。
+        const CHAT_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+        tracing::info!(model = %request.model, "LLM 非流式请求开始");
+        let response = match block_on(tokio::time::timeout(
+            CHAT_TOTAL_TIMEOUT,
+            self.client.exec_chat(target, genai_request, Some(&options)),
+        )) {
+            Ok(result) => result.map_err(map_error)?,
+            Err(_) => {
+                tracing::error!(
+                    model = %request.model,
+                    timeout_secs = CHAT_TOTAL_TIMEOUT.as_secs(),
+                    "LLM 非流式请求总超时"
+                );
+                return Err(AppError::Network(format!(
+                    "模型调用超过 {} 秒无响应",
+                    CHAT_TOTAL_TIMEOUT.as_secs()
+                )));
+            }
+        };
         let usage = &response.usage;
+        tracing::info!(
+            model = %request.model,
+            content_chars = response.first_text().map(|t| t.chars().count()).unwrap_or(0),
+            "LLM 非流式请求结束"
+        );
         Ok(ChatResponse {
             content: response.first_text().unwrap_or_default().to_string(),
             tool_calls: response
@@ -215,12 +263,15 @@ impl ModelGateway for GenaiGateway {
         // 事件级空闲超时：心跳等原始帧会不断重置传输层读超时，但解析不出
         // 事件就等于没有进展——空闲超过预算即判为停摆，报错交由前端重试。
         const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-        let options = ChatOptions::default()
-            .with_capture_content(true)
-            .with_capture_tool_calls(true)
-            .with_capture_usage(true)
-            .with_stream_header_timeout(STREAM_HEADER_TIMEOUT)
-            .with_stream_read_timeout(STREAM_READ_TIMEOUT);
+        let options = apply_thinking_effort(
+            ChatOptions::default()
+                .with_capture_content(true)
+                .with_capture_tool_calls(true)
+                .with_capture_usage(true)
+                .with_stream_header_timeout(STREAM_HEADER_TIMEOUT)
+                .with_stream_read_timeout(STREAM_READ_TIMEOUT),
+            request.thinking_effort.as_deref(),
+        );
         let response =
             block_on(self.client.exec_chat_stream(target, genai_request, Some(&options)))
                 .map_err(map_error)?;
@@ -228,13 +279,26 @@ impl ModelGateway for GenaiGateway {
         let mut stream = response.stream;
         let cancel = request.cancel.clone();
         let started = std::time::Instant::now();
-        eprintln!("[llm] stream 开始 model={}", request.model);
+        tracing::info!(
+            model = %request.model,
+            messages = request.messages.len(),
+            tools = request.tools.len(),
+            "LLM 流式请求开始"
+        );
         block_on(async move {
             use futures::StreamExt;
             let mut first_logged = false;
             let mut reasoning_count = 0u32;
             let mut chunk_count = 0u32;
             let mut tool_count = 0u32;
+            // 无内容事件计数：心跳 / Start / 签名帧解析得出但不含任何正文，
+            // 上游挂起却持续保活时它们会一直到达——复盘日志里据此区分
+            // 「连接活着但模型无输出」与「连接彻底断了」。
+            let mut ignored_events = 0u64;
+            // 内容进度时钟：只有承载内容的事件（正文/推理/工具入参）才重置，
+            // 心跳类不算进展——否则上游挂起 + 心跳保活会变成永久挂死（实测复现过）。
+            let mut progress_deadline =
+                tokio::time::Instant::now() + EVENT_IDLE_TIMEOUT;
             // 取消轮询：事件间隙每 300ms 查一次标记，断流停摆时 stop 也能生效。
             let mut cancel_check = tokio::time::interval(Duration::from_millis(300));
             cancel_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -249,29 +313,42 @@ impl ModelGateway for GenaiGateway {
                         }
                         continue;
                     }
-                    event = tokio::time::timeout(EVENT_IDLE_TIMEOUT, stream.next()) => match event {
-                        Ok(Some(Ok(event))) => event,
-                        Ok(Some(Err(error))) => break Some(Err(map_error(error))),
-                        Ok(None) => break None,
-                        Err(_) => {
-                            eprintln!(
-                                "[llm] stream 事件空闲超 {}s，判为停摆中断",
-                                EVENT_IDLE_TIMEOUT.as_secs()
-                            );
-                            break Some(Err(AppError::Network(format!(
-                                "流超过 {} 秒没有收到任何事件，连接已停摆",
-                                EVENT_IDLE_TIMEOUT.as_secs()
-                            ))));
-                        }
+                    _ = tokio::time::sleep_until(progress_deadline) => {
+                        tracing::error!(
+                            model = %request.model,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            idle_timeout_secs = EVENT_IDLE_TIMEOUT.as_secs(),
+                            ignored_events,
+                            reasoning_chunks = reasoning_count,
+                            content_chunks = chunk_count,
+                            tool_chunks = tool_count,
+                            "流内容空闲超时：预算内没有任何正文/推理/工具事件，判为上游停摆"
+                        );
+                        break Some(Err(AppError::Network(format!(
+                            "流超过 {} 秒没有收到任何内容（模型无输出，期间 {} 个保活帧不算进展），连接已停摆",
+                            EVENT_IDLE_TIMEOUT.as_secs(),
+                            ignored_events
+                        ))));
+                    }
+                    event = stream.next() => match event {
+                        Some(Ok(event)) => event,
+                        Some(Err(error)) => break Some(Err(map_error(error))),
+                        None => break None,
                     },
                 };
                 if !first_logged {
                     first_logged = true;
-                    eprintln!("[llm] stream 首事件 {}ms", started.elapsed().as_millis());
+                    tracing::info!(
+                        model = %request.model,
+                        first_event_ms = started.elapsed().as_millis() as u64,
+                        "LLM 流收到首个事件"
+                    );
                 }
                 match event {
                     ChatStreamEvent::Chunk(chunk) => {
                         chunk_count += 1;
+                        progress_deadline =
+                            tokio::time::Instant::now() + EVENT_IDLE_TIMEOUT;
                         if !on_delta(&chunk.content) {
                             // 上层要求中断：停止读取，保留已累积内容
                             cancelled = true;
@@ -280,9 +357,16 @@ impl ModelGateway for GenaiGateway {
                     }
                     ChatStreamEvent::End(end) => {
                         let usage = end.captured_usage.as_ref();
-                        eprintln!(
-                            "[llm] stream 正常结束 {}ms reasoning={reasoning_count} content={chunk_count} tool={tool_count}",
-                            started.elapsed().as_millis()
+                        tracing::info!(
+                            model = %request.model,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            reasoning_chunks = reasoning_count,
+                            content_chunks = chunk_count,
+                            tool_chunks = tool_count,
+                            ignored_events,
+                            prompt_tokens = usage.and_then(|u| u.prompt_tokens),
+                            completion_tokens = usage.and_then(|u| u.completion_tokens),
+                            "LLM 流正常结束（收到 End 事件）"
                         );
                         break Some(Ok(ChatResponse {
                             content: end
@@ -307,11 +391,15 @@ impl ModelGateway for GenaiGateway {
                     }
                     ChatStreamEvent::ReasoningChunk(chunk) => {
                         reasoning_count += 1;
+                        progress_deadline =
+                            tokio::time::Instant::now() + EVENT_IDLE_TIMEOUT;
                         // 推理模型的思考增量走独立回调，不进正文。
                         on_reasoning(&chunk.content);
                     }
                     ChatStreamEvent::ToolCallChunk(chunk) => {
                         tool_count += 1;
+                        progress_deadline =
+                            tokio::time::Instant::now() + EVENT_IDLE_TIMEOUT;
                         // capture_tool_calls 开启时 chunk.fn_arguments 是截至目前的
                         // 累计入参 JSON 字符串（供应商支持入参流式才逐段触发）。
                         // name 在首个含名增量前可能为空串，原样上交由上层聚合。
@@ -323,19 +411,38 @@ impl ModelGateway for GenaiGateway {
                             );
                         }
                     }
-                    // Start / ThoughtSignatureChunk / Heartbeat：忽略
-                    _ => {}
+                    // Start / ThoughtSignatureChunk / Heartbeat：不含内容，只计数
+                    _ => {
+                        ignored_events += 1;
+                    }
                 }
             };
             match outcome {
                 Some(result) => result,
                 // 无 End 事件（取消或流异常结束）：内容以外层聚合为准，空占位。
                 None => {
-                    eprintln!(
-                        "[llm] stream {} 结束 {}ms reasoning={reasoning_count} content={chunk_count} tool={tool_count}",
-                        if cancelled { "取消" } else { "提前断流" },
-                        started.elapsed().as_millis()
-                    );
+                    if cancelled {
+                        tracing::info!(
+                            model = %request.model,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            reasoning_chunks = reasoning_count,
+                            content_chunks = chunk_count,
+                            tool_chunks = tool_count,
+                            "LLM 流被用户取消"
+                        );
+                    } else {
+                        // 静默失败的关键特征：上游没有 End 事件就结束（非取消），
+                        // 这里返回 Ok(空响应)，编排层视为空最终回答。复盘卡死/空回复
+                        // 时优先对照本条日志与相邻的 react 轮次记录。
+                        tracing::warn!(
+                            model = %request.model,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            reasoning_chunks = reasoning_count,
+                            content_chunks = chunk_count,
+                            tool_chunks = tool_count,
+                            "LLM 流提前断流：未收到 End 事件且非取消，返回空响应"
+                        );
+                    }
                     Ok(ChatResponse {
                         content: String::new(),
                         tool_calls: Vec::new(),
@@ -395,6 +502,7 @@ mod tests {
             ],
             tools: Vec::new(),
             cancel: None,
+            thinking_effort: None,
         };
         let genai_request = GenaiGateway::build_request(&request);
         assert_eq!(genai_request.messages.len(), 2);

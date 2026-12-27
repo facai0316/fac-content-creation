@@ -1,10 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Text } from '@astryxdesign/core/Text';
 import { Button } from '@astryxdesign/core/Button';
 import { Icon } from '@astryxdesign/core/Icon';
-import { TextArea } from '@astryxdesign/core/TextArea';
-import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { BookOpenIcon } from '@heroicons/react/24/outline';
 import { errorMessage } from '../api/client';
@@ -18,6 +16,7 @@ import { useEditorStore } from '../stores/editorStore';
 import { useCodexStore } from '../stores/codexStore';
 import { useChapterPlanStore } from '../stores/chapterPlanStore';
 import { useStyleStore } from '../stores/styleStore';
+import { useProseRunStore } from '../stores/proseRunStore';
 import type { CodexBriefTokens } from '../api/types';
 
 /** 注入层 → 展示名（顺序即装配顺序）。 */
@@ -31,8 +30,8 @@ const TOKEN_LAYER_LABEL: Record<keyof CodexBriefTokens, string> = {
   tail: '收尾',
 };
 
-/** 右栏「作战图」tab：作战图、本次注入与文风预览三区。
-    预览与续写同源（codexPreview），所见即所得「AI 这次续写知道什么」。 */
+/** 右栏「作战图」tab：作战卡只读呈现、本次注入与文风预览三区。
+    作战卡统一由流水线补卡产出，这里只做呈现与确认（ADR 0007 §9）。 */
 export function CodexSidePanel() {
   // 维护耗时埋点：改作战图分项。
   useMaintenanceTimer('plan');
@@ -46,21 +45,18 @@ export function CodexSidePanel() {
   const loadPlanBook = useChapterPlanStore((state) => state.loadBook);
   const loadChapterData = useChapterPlanStore((state) => state.loadChapter);
   const chapterPlan = useChapterPlanStore((state) => state.chapterPlan);
-  const generatePlan = useChapterPlanStore((state) => state.generatePlan);
-  const saveChapterPlan = useChapterPlanStore((state) => state.saveChapterPlan);
   const loadStyleBook = useStyleStore((state) => state.loadBook);
   const profile = useStyleStore((state) => state.profile);
   const samples = useStyleStore((state) => state.samples);
+  // 本章流水线运行：停在接受作战卡时，这里承接确认。
+  const chapterRuns = useProseRunStore((state) =>
+    chapter ? state.runsByChapter[chapter.id] : undefined,
+  );
+  const confirmCard = useProseRunStore((state) => state.confirmCard);
+  const awaitingRun = (chapterRuns ?? []).find(
+    (run) => run.state === 'awaiting_card',
+  );
   const showToast = useToast();
-
-  // 意向输入与可编辑字段草稿：换章/重新生成后以最新作战图为准。
-  const [intent, setIntent] = useState('');
-  const [goal, setGoal] = useState('');
-  const [castInput, setCastInput] = useState('');
-  const [locationInput, setLocationInput] = useState('');
-  const [threadsInput, setThreadsInput] = useState('');
-  const [endingMood, setEndingMood] = useState('');
-  const [isGenerating, setIsGenerating] = useState(false);
 
   useEffect(() => {
     void loadCodex(book?.id ?? null);
@@ -79,27 +75,13 @@ export function CodexSidePanel() {
 
   const codexThreads = useCodexStore((state) => state.threads);
 
-  // 作战图变化（生成 / 保存 / 换章）后重置字段草稿。
+  // 运行停在 awaiting_card 时补卡刚落库：重拉作战卡，展示补出的卡与冲突。
+  const awaitingRunId = awaitingRun?.id ?? null;
   useEffect(() => {
-    setGoal(chapterPlan?.goal ?? '');
-    setEndingMood(chapterPlan?.endingMood ?? '');
-    setCastInput(
-      (chapterPlan?.cast ?? [])
-        .map((id) => entities.find((entity) => entity.id === id)?.name ?? id)
-        .join('、'),
-    );
-    setLocationInput(
-      chapterPlan?.locationId
-        ? entities.find((entity) => entity.id === chapterPlan.locationId)?.name ?? ''
-        : '',
-    );
-    setThreadsInput(
-      (chapterPlan?.threads ?? [])
-        .map((id) => codexThreads.find((thread) => thread.id === id)?.title ?? id)
-        .join('、'),
-    );
+    if (!awaitingRunId) return;
+    void loadChapterData(chapter?.id ?? null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterPlan?.updatedAt, chapterPlan?.chapterId]);
+  }, [awaitingRunId]);
 
   if (!book || !chapter) {
     return (
@@ -112,82 +94,28 @@ export function CodexSidePanel() {
     );
   }
 
-  const conflicts: string[] = (() => {
+  // 后端写前检查的冲突项是 { type, name, message } 对象。
+  const conflicts: { type: string; name: string; message: string }[] = (() => {
     try {
-      return JSON.parse(chapterPlan?.conflicts ?? '[]') as string[];
+      return JSON.parse(chapterPlan?.conflicts ?? '[]') as {
+        type: string;
+        name: string;
+        message: string;
+      }[];
     } catch {
       return [];
     }
   })();
 
-  /** 名字（含别名）→ 实体 id；匹配不上丢弃，与后端口径一致。 */
-  const resolveCast = (input: string) =>
-    input
-      .split(/[、,，]/)
-      .map((item) => item.trim())
-      .filter(Boolean)
-      .map((name) =>
-        entities.find(
-          (entity) =>
-            entity.name === name || entity.aliases.some((alias) => alias === name),
-        )?.id ?? null,
-      )
-      .filter((id): id is string => id !== null);
-
-  const resolveLocation = (input: string) => {
-    const name = input.trim();
-    if (!name) return null;
-    return (
-      entities.find((entity) => entity.name === name) ??
-      entities.find(
-        (entity) =>
-          entity.category === 'location' &&
-          entity.aliases.some((alias) => alias === name),
-      )
-    )?.id ?? null;
-  };
-
-  /** 剧情线标题 → id；匹配不上丢弃。 */
-  const resolveThreads = (input: string) =>
-    input
-      .split(/[、,，]/)
-      .map((item) => item.trim())
-      .filter(Boolean)
-      .map((title) => codexThreads.find((thread) => thread.title === title)?.id ?? null)
-      .filter((id): id is string => id !== null);
-
-  const generate = async () => {
-    setIsGenerating(true);
-    try {
-      await generatePlan(book.id, chapter.id, intent.trim() || null);
-    } catch (err) {
-      showToast({ body: errorMessage(err), type: 'error', uniqueID: 'battle-plan' });
-    } finally {
-      setIsGenerating(false);
-    }
-  };
-
-  const savePlan = async () => {
-    try {
-      await saveChapterPlan(book.id, {
-        chapterId: chapter.id,
-        goal: goal.trim() || null,
-        cast: resolveCast(castInput),
-        locationId: resolveLocation(locationInput),
-        threads: resolveThreads(threadsInput),
-        endingMood: endingMood.trim() || null,
-      });
-      const tail = `${chapter.title}\n${content.slice(-2000)}`;
-      await loadPreview(chapter.id, tail);
-      showToast({ body: '作战图已保存', type: 'info', uniqueID: 'battle-plan' });
-    } catch (err) {
-      showToast({ body: errorMessage(err), type: 'error', uniqueID: 'battle-plan' });
-    }
-  };
-
   const activeSample = samples.find((sample) => sample.active);
   const castNames = (chapterPlan?.cast ?? []).map(
     (id) => entities.find((entity) => entity.id === id)?.name ?? id,
+  );
+  const locationName = chapterPlan?.locationId
+    ? entities.find((entity) => entity.id === chapterPlan.locationId)?.name ?? ''
+    : '';
+  const threadTitles = (chapterPlan?.threads ?? []).map(
+    (id) => codexThreads.find((thread) => thread.id === id)?.title ?? id,
   );
   const castVoices = (profile?.characterVoice ?? []).filter((voice) => {
     if (!voice.entityId) return false;
@@ -204,51 +132,103 @@ export function CodexSidePanel() {
       <Text type="label" color="secondary">
         作战图
       </Text>
-      <TextArea
-        label="本章意向"
-        value={intent}
-        onChange={setIntent}
-        rows={2}
-        placeholder="一到三句：这一章要发生什么？"
-      />
-      <Button
-        label={isGenerating ? '生成中…' : '生成作战图'}
-        size="sm"
-        variant="primary"
-        isDisabled={isGenerating}
-        onClick={() => void generate()}
-      />
       {chapterPlan ? (
         <Stack direction="vertical" gap={1.5}>
-          <TextInput label="目标" value={goal} onChange={setGoal} />
-          <TextInput
-            label="出场人物（、分隔）"
-            value={castInput}
-            onChange={setCastInput}
-          />
-          <TextInput label="地点" value={locationInput} onChange={setLocationInput} />
-          <TextInput
-            label="要接的剧情线（标题、分隔）"
-            value={threadsInput}
-            onChange={setThreadsInput}
-          />
-          <TextInput label="情绪落点" value={endingMood} onChange={setEndingMood} />
-          <Stack direction="horizontal" hAlign="end">
-            <Button label="保存" size="sm" variant="primary" onClick={() => void savePlan()} />
-          </Stack>
+          {chapterPlan.intent ? (
+            <Text type="supporting" color="secondary">
+              意向：{chapterPlan.intent}
+            </Text>
+          ) : null}
+          {chapterPlan.goal ? (
+            <Text type="supporting" color="secondary">
+              目标：{chapterPlan.goal}
+            </Text>
+          ) : null}
+          {castNames.length > 0 ? (
+            <Text type="supporting" color="secondary">
+              出场：{castNames.join('、')}
+            </Text>
+          ) : null}
+          {locationName ? (
+            <Text type="supporting" color="secondary">
+              地点：{locationName}
+            </Text>
+          ) : null}
+          {threadTitles.length > 0 ? (
+            <Text type="supporting" color="secondary">
+              剧情线：{threadTitles.join('、')}
+            </Text>
+          ) : null}
+          {chapterPlan.endingMood ? (
+            <Text type="supporting" color="secondary">
+              情绪落点：{chapterPlan.endingMood}
+            </Text>
+          ) : null}
           {conflicts.length > 0 ? (
             <Stack className="codex-card" direction="vertical" gap={0.5}>
               {conflicts.map((conflict) => (
-                <Text key={conflict} type="supporting" color="secondary">
-                  冲突：{conflict}
+                <Text key={`${conflict.type}:${conflict.name}`} type="supporting" color="secondary">
+                  冲突：{conflict.message}
                 </Text>
               ))}
+            </Stack>
+          ) : null}
+          {/* 禁令与节拍只读呈现：作战卡是流水线的输入，这里不放生成正文的按钮。 */}
+          {(chapterPlan?.constraints ?? []).length > 0 ||
+          (chapterPlan?.beats ?? []).length > 0 ? (
+            <Stack direction="vertical" gap={1}>
+              {(chapterPlan?.constraints ?? []).length > 0 ? (
+                <Stack direction="vertical" gap={0.5}>
+                  {chapterPlan!.constraints.map((constraint, index) => (
+                    <Text key={index} type="supporting" color="secondary">
+                      禁令：{constraint}
+                    </Text>
+                  ))}
+                </Stack>
+              ) : null}
+              {(chapterPlan?.beats ?? []).map((beat, index) => (
+                <Stack key={index} className="codex-card" direction="vertical" gap={0.5}>
+                  <Text type="supporting">
+                    第 {index + 1} 拍 ·{' '}
+                    {beat.cast
+                      .map((id) => entities.find((entity) => entity.id === id)?.name ?? id)
+                      .join('、')}
+                  </Text>
+                  <Text type="supporting" color="secondary">
+                    目标：{beat.goal}
+                  </Text>
+                  <Text type="supporting" color="secondary">
+                    阻碍：{beat.obstacle}
+                  </Text>
+                  <Text type="supporting" color="secondary">
+                    离场：{beat.exitState}
+                  </Text>
+                </Stack>
+              ))}
+            </Stack>
+          ) : null}
+          {/* 运行停在接受作战卡：写前检查冲突已在上文展示，这里承接确认。 */}
+          {awaitingRun ? (
+            <Stack direction="vertical" gap={1}>
+              <Button
+                label="确认作战卡，继续写作"
+                size="sm"
+                variant="primary"
+                onClick={() => {
+                  void confirmCard(awaitingRun.id).catch((err: unknown) =>
+                    showToast({ body: errorMessage(err), type: 'error', uniqueID: 'battle-plan' }),
+                  );
+                }}
+              />
+              <Text type="supporting" color="secondary">
+                确认后以当前作战卡继续；不想按这张卡写，可在聊天面板停止运行。
+              </Text>
             </Stack>
           ) : null}
         </Stack>
       ) : (
         <Text type="supporting" color="secondary">
-          还没有作战图。写一句意向点「生成」，或直接开写。
+          还没有作战卡。在聊天栏用「日常 / 偷懒 / 全托」模式开写时会自动补卡。
         </Text>
       )}
 

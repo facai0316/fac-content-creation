@@ -34,8 +34,8 @@ pub use maintenance::{insert_maintenance, maintenance_rows, MaintenanceRow, MAIN
 pub use plan::{
     delete_chapter_plan, delete_volume_plan, find_chapter_plan, find_volume_plan,
     insert_chapter_plan, insert_volume_plan, list_chapter_plans, list_volume_plans,
-    update_chapter_plan, update_volume_plan, upsert_chapter_plan, ChapterPlanRecord,
-    VolumePlanRecord,
+    parse_beats, parse_constraints, update_chapter_plan, update_volume_plan, upsert_chapter_plan,
+    validate_beats, validate_constraints, Beat, ChapterPlanRecord, VolumePlanRecord,
 };
 pub use proposal::*;
 pub use range::{chapter_id_at_order, chapter_order, is_valid_at};

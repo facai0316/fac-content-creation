@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Button } from '@astryxdesign/core/Button';
@@ -18,44 +18,79 @@ import {
   ChatMessageBubble,
   ChatMessageList,
   ChatToolCalls,
+  type ChatComposerTrigger,
 } from '@astryxdesign/core/Chat';
-import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import {
+  DropdownMenu,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+} from '@astryxdesign/core/DropdownMenu';
+import {
+  createStaticSource,
+  TypeaheadItem,
+  type SearchableItem,
+} from '@astryxdesign/core/Typeahead';
+import {
+  BookOpenIcon,
   ChatBubbleLeftRightIcon,
+  CheckIcon,
+  ClipboardDocumentCheckIcon,
+  ClipboardDocumentIcon,
   CpuChipIcon,
+  LightBulbIcon,
+  LinkIcon,
+  PencilSquareIcon,
   SparklesIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import type { Book, Chapter, GenerationAction, Model } from '../api/types';
-import { api } from '../api/client';
-import { useEditorStore } from '../stores/editorStore';
-import type { ChapterQuote } from '../stores/editorStore';
+import type { Book, Chapter, ProviderWithModels } from '../api/types';
+import { api, errorMessage } from '../api/client';
+import { useEditorStore, countWords } from '../stores/editorStore';
+import type { ChapterQuote, DraftQuote } from '../stores/editorStore';
+import { draftLabel, useDraftStore } from '../stores/draftStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProposalStore } from '../stores/proposalStore';
+import { useProseRunStore } from '../stores/proseRunStore';
 import { normalizeMarkdown } from '../lib/markdownText';
 import {
-  ACTION_LABEL,
+  messageActionLabel,
   useChat,
   autoExtractEnabled,
   type ChatMessage as ChatMessageModel,
   type ChatStep,
 } from '../hooks/useChat';
 import { GenerationCardView } from './GenerationCardView';
+import { ProseRunView } from './ProseRunView';
+import { useToast } from '@astryxdesign/core/Toast';
 
-/* composer 模式：讨论/码字/全能统一走 react 工具循环，差别在后端装配
-   （讨论/审核=设定集与正文只读查询，码字=续写卡+改写卡，全能=全部工具）。
-   码字按有无选区自动路由为修订或续写，最终提哪种卡由模型选工具。
-   搭设/审核是 header 快捷方式（幽灵按钮、最小尺寸），取设定由自动提取兜底。 */
-type ComposerMode = 'discuss' | 'write' | 'omni';
+/* composer 模式：讨论走 Agent（改写卡在讨论里提交）；日常/偷懒/全托三个
+   写作模式直接启动对应档位的流水线，不经过 Agent（ADR 0007）。
+   模式选择持久化到 localStorage，重进工作台保持上次的档位。 */
+type ComposerMode = 'discuss' | 'daily' | 'lazy' | 'auto';
 
 const COMPOSER_MODES: { value: ComposerMode; label: string }[] = [
   { value: 'discuss', label: '讨论' },
-  { value: 'write', label: '码字' },
-  { value: 'omni', label: '全能' },
+  { value: 'daily', label: '日常' },
+  { value: 'lazy', label: '偷懒' },
+  { value: 'auto', label: '全托' },
 ];
+
+/* 模式选择的持久化键。 */
+const COMPOSER_MODE_KEY = 'writers-studio.composerMode';
 
 /* 自动提取兜底开关的持久化键；与 useChat 的读取保持一致。 */
 const AUTO_EXTRACT_KEY = 'writers-studio.autoExtract';
+
+/* 思考档位：off=关闭思考，low/medium/high 映射 reasoning_effort + GLM thinking 开关；
+   null = 跟随模型默认（不下发参数）。localStorage 持久化，随每次发送传递。 */
+type ThinkingEffort = 'off' | 'low' | 'medium' | 'high';
+const THINKING_EFFORT_KEY = 'writers-studio.thinkingEffort';
+const THINKING_EFFORTS: { value: ThinkingEffort; label: string }[] = [
+  { value: 'off', label: '关闭思考' },
+  { value: 'low', label: '低' },
+  { value: 'medium', label: '中' },
+  { value: 'high', label: '高' },
+];
 
 /* composer 外壳圆角：对齐项目卡片（Card）的 --radius-container，
    与正文区其他卡片保持一致。 */
@@ -70,10 +105,19 @@ function AgentStepsBar({ steps }: { steps: ChatStep[] }) {
   const calls = steps.map((step, index) => {
     if (step.kind === 'thinking') {
       const detail = step.detail?.trim();
+      // 呈现：「思考 · xx秒 · xxk 丨 滚动片段」——不给 running 状态（去掉
+      // spinner loading 动画），活性由秒数与字数跳动表达；展开看全文不变。
+      const seconds =
+        step.thinkingElapsedMs != null ? Math.round(step.thinkingElapsedMs / 1000) : null;
+      const header =
+        seconds != null
+          ? `思考 · ${seconds}秒 · ${formatThinkingChars(step.thinkingTotalChars ?? 0)}`
+          : step.label;
+      const preview = detail ? thinkingPreview(detail, 48) : undefined;
       return {
         key: `${index}-thinking`,
-        name: step.label,
-        target: detail ? tailChars(detail, 48) : undefined,
+        name: preview ? `${header} 丨 ${preview}` : header,
+        countKey: step.label,
         status: step.running ? ('running' as const) : ('complete' as const),
         resultDetail: detail ? <Markdown density="compact">{normalizeMarkdown(detail)}</Markdown> : undefined,
       };
@@ -85,6 +129,7 @@ function AgentStepsBar({ steps }: { steps: ChatStep[] }) {
       target: rest.join('：') || undefined,
       status: step.failed ? ('error' as const) : ('complete' as const),
       errorMessage: step.failed ? step.detail : undefined,
+      countKey: name,
     };
   });
   const running = steps.some((step) => step.kind === 'thinking' && step.running);
@@ -94,9 +139,9 @@ function AgentStepsBar({ steps }: { steps: ChatStep[] }) {
   );
 }
 
-/** 折叠摘要：同类动作合并计数；有动作在跑时以最新一条结尾。 */
+/** 折叠摘要：按 countKey 聚合计数（思考行不计入滚动片段），有动作在跑时以最新一条结尾。 */
 function summarizeSteps(
-  calls: { name: string; target?: string; status: string }[],
+  calls: { name: string; countKey: string; target?: string; status: string }[],
   running: boolean,
 ): string | undefined {
   if (calls.length <= 1) {
@@ -104,10 +149,11 @@ function summarizeSteps(
   }
   const counts = new Map<string, number>();
   for (const call of calls) {
+    // running 的那条不计数，循环外以「xx…」结尾表达进行中。
     if (call.status === 'running') {
       continue;
     }
-    counts.set(call.name, (counts.get(call.name) ?? 0) + 1);
+    counts.set(call.countKey, (counts.get(call.countKey) ?? 0) + 1);
   }
   const parts = [...counts.entries()].map(([name, count]) =>
     count > 1 ? `${name} ×${count}` : name,
@@ -115,45 +161,83 @@ function summarizeSteps(
   if (running) {
     const current = calls.findLast((call) => call.status === 'running');
     if (current) {
-      parts.push(`${current.name}…`);
+      parts.push(`${current.countKey}…`);
     }
   }
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
-/** 取文本尾部做单行滚动展示。 */
-function tailChars(text: string, max: number): string {
+/** 思考字数格式化：≤300 显示原数，超过自动换算 k（如 0.5k、12.3k、100k）。 */
+function formatThinkingChars(n: number): string {
+  if (n <= 300) {
+    return `${n}`;
+  }
+  const k = n / 1000;
+  const fixed = k >= 100 ? k.toFixed(0) : k.toFixed(1);
+  return `${fixed.endsWith('.0') ? fixed.slice(0, -2) : fixed}k`;
+}
+
+/** 思考滚动片段：取尾部，开头不加省略号，仅在发生截断（尾部折叠）时补 "..."。 */
+function thinkingPreview(text: string, max: number): string {
   const compact = text.replace(/\s+/g, ' ');
-  return compact.length <= max ? compact : `…${compact.slice(-max)}`;
+  return compact.length <= max ? compact : `${compact.slice(-max)}...`;
 }
 
-/* From Uiverse.io by mahdisad19 - https://uiverse.io/mahdisad19/young-fish-14
-   MIT License, Copyright (c) mobinkakei (Mobeen), mahdisad19 */
-/** 「正在生成」的几何形 loading（圆/三角/方 + 游走圆点）：SVG 动画装饰，
-    原样用原生元素还原，不走 astryx 布局组件；样式见 app.css 的 .shape-loader-*。 */
-function ShapeLoader() {
-  return (
-    <div className="shape-loader-group" role="status" aria-label="正在生成">
-      <div className="shape-loader">
-        <svg viewBox="0 0 80 80">
-          <circle r="32" cy="40" cx="40" />
-        </svg>
-      </div>
-      <div className="shape-loader shape-loader--triangle">
-        <svg viewBox="0 0 86 80">
-          <polygon points="43 8 79 72 7 72" />
-        </svg>
-      </div>
-      <div className="shape-loader">
-        <svg viewBox="0 0 80 80">
-          <rect height="64" width="64" y="8" x="8" />
-        </svg>
-      </div>
-    </div>
-  );
+/** 长粘贴转 token 的默认阈值（useChatPasteAsToken 的 default），超过则交给内置 token 流程。 */
+const PASTE_TOKEN_THRESHOLD = 200;
+
+/** 多行文本粘贴：显式插 <br>（与 Shift+Enter 同构），而不是含 \n 的纯文本节点。
+    Chrome 会在后续编辑（继续打字/IME 上屏）把 \n 文本节点规范化成块级 <div>，
+    而 ChatComposerInput 的 serialize 只认 <br>，<div> 会被拍平——气泡里换行就丢了。
+    返回 true 表示本处理器已接管，内置粘贴流程不再执行。 */
+function handleComposerPaste(
+  event: ClipboardEvent<HTMLDivElement>,
+  text: string,
+): boolean {
+  if (!text.includes('\n') || text.length > PASTE_TOKEN_THRESHOLD) {
+    return false;
+  }
+  event.preventDefault();
+  const editable = event.currentTarget;
+  const selection = window.getSelection();
+  const range = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+  if (!range || !editable.contains(range.startContainer)) {
+    // 选区异常时不接管，退回内置粘贴路径。
+    return false;
+  }
+  range.deleteContents();
+  const fragment = document.createDocumentFragment();
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const insertedNodes: Node[] = [];
+  lines.forEach((line, index) => {
+    if (index > 0) {
+      const br = document.createElement('br');
+      fragment.appendChild(br);
+      insertedNodes.push(br);
+    }
+    if (line) {
+      const textNode = document.createTextNode(line);
+      fragment.appendChild(textNode);
+      insertedNodes.push(textNode);
+    }
+  });
+  range.insertNode(fragment);
+  // 光标落进插入内容末尾（不是 editable 末尾——中间粘贴时两者不同）；
+  // 落点是文本节点内部时，保证 IME 接着输入不出错。
+  const lastInserted = lines.length > 0 ? insertedNodes[insertedNodes.length - 1] : null;
+  if (lastInserted && lastInserted.nodeType === Node.TEXT_NODE) {
+    range.setStart(lastInserted, lastInserted.nodeValue?.length ?? 0);
+  } else if (lastInserted) {
+    range.setStartAfter(lastInserted);
+  }
+  range.collapse(true);
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+  return true;
 }
 
-/** 引用徽标：composer 输入框上方与用户气泡里共用；带 onRemove 的仅是 composer 那份。 */
+/** 引用徽标：composer 输入框上方与用户气泡里共用；带 onRemove 的仅是 composer 那份。
+    正文引用用 BookOpenIcon + 默认 muted 底色，与草稿引用区分。 */
 function QuoteChip({
   quote,
   onRemove,
@@ -163,7 +247,8 @@ function QuoteChip({
 }) {
   return (
     <Stack className="quote-chip" direction="horizontal" gap={1} vAlign="center">
-      <Text type="supporting" color="secondary">
+      <Icon icon={BookOpenIcon} size="xsm" color="inherit" />
+      <Text type="supporting" color="inherit">
         引用 · 第{quote.chapterNo}章 第{quote.startLine}～{quote.endLine}行
       </Text>
       {onRemove ? (
@@ -173,11 +258,70 @@ function QuoteChip({
           size="sm"
           variant="ghost"
           tooltip="移除引用"
+          /* sm 按钮自带 28px 最小高度会把徽标撑高，压到一行文字高与气泡徽标一致。 */
+          style={{ height: '1lh', width: '1lh', minHeight: 0 }}
           icon={<Icon icon={XMarkIcon} size="xsm" color="inherit" />}
           onClick={onRemove}
         />
       ) : null}
     </Stack>
+  );
+}
+
+/** 草稿引用徽标（ADR 0006）：与正文引用徽标同构；气泡里与 composer 里共用。
+    草稿用 PencilSquareIcon + violet/orange 底色（与草稿编辑区同口径），与正文引用区分。 */
+function DraftQuoteChip({
+  draft,
+  onRemove,
+}: {
+  draft: DraftQuote;
+  onRemove?: () => void;
+}) {
+  return (
+    <Stack className="quote-chip quote-chip--draft" direction="horizontal" gap={1} vAlign="center">
+      <Icon icon={PencilSquareIcon} size="xsm" color="inherit" />
+      <Text type="supporting" color="inherit">
+        草稿 · {draft.title}
+      </Text>
+      {onRemove ? (
+        <Button
+          label="移除草稿引用"
+          isIconOnly
+          size="sm"
+          variant="ghost"
+          tooltip="移除草稿引用"
+          /* sm 按钮自带 28px 最小高度会把徽标撑高，压到一行文字高与气泡徽标一致。 */
+          style={{ height: '1lh', width: '1lh', minHeight: 0 }}
+          icon={<Icon icon={XMarkIcon} size="xsm" color="inherit" />}
+          onClick={onRemove}
+        />
+      ) : null}
+    </Stack>
+  );
+}
+
+/** 消息气泡复制按钮：幽灵态图标按钮，复制原文，成功后短暂切换为对勾反馈。 */
+function CopyMessageButton({ content }: { content: string }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+  const copy = () => {
+    navigator.clipboard.writeText(content).then(() => {
+      setCopied(true);
+      window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  const disabled = !content.trim();
+  return (
+    <Icon
+      icon={copied ? ClipboardDocumentCheckIcon : ClipboardDocumentIcon}
+      size="xsm"
+      className="chat-copy-icon"
+      label={copied ? '已复制' : '复制全文'}
+      style={{ cursor: disabled ? 'default' : 'pointer' }}
+      onClick={disabled ? undefined : copy}
+    />
   );
 }
 
@@ -209,12 +353,15 @@ function AssistantBody({
           // 气泡宽度走 app.css（.astryx-chat-message-bubble[data-sender='assistant']）：
           // 与过程条统一钳在 --chat-w，这里的 width prop 是内联样式会压过 CSS。
           <ChatMessageBubble>
-            <Markdown density="compact">{normalizeMarkdown(message.content)}</Markdown>
+            <Stack direction="vertical" gap={0.5}>
+              <Markdown density="compact">
+                {normalizeMarkdown(message.content)}
+              </Markdown>
+              <Stack direction="horizontal" hAlign="end">
+                <CopyMessageButton content={message.content} />
+              </Stack>
+            </Stack>
           </ChatMessageBubble>
-        ) : message.streaming ? (
-          <Stack className="chat-generating" direction="horizontal" vAlign="center">
-            <ShapeLoader />
-          </Stack>
         ) : null
       ) : null}
 
@@ -268,6 +415,9 @@ export function ChatPanel({
   const selection = useEditorStore((state) => state.selection);
   const quote = useEditorStore((state) => state.quote);
   const clearQuote = useEditorStore((state) => state.clearQuote);
+  const draftQuotes = useEditorStore((state) => state.draftQuotes);
+  const clearDraftQuote = useEditorStore((state) => state.clearDraftQuote);
+  const quoteDraft = useEditorStore((state) => state.quoteDraft);
   const onInsert = useEditorStore((state) => state.insertText);
   const replaceText = useEditorStore((state) => state.replaceText);
   const replaceLines = useEditorStore((state) => state.replaceLines);
@@ -291,7 +441,28 @@ export function ChatPanel({
     replaceContent,
   });
   const [input, setInput] = useState('');
-  const [mode, setMode] = useState<ComposerMode>('discuss');
+  // 当前章节的流水线运行（store 里按创建时间升序），消息列表末尾渲染过程卡。
+  const chapterRuns = useProseRunStore((state) =>
+    chapter ? state.runsByChapter[chapter.id] : undefined,
+  );
+  const [mode, setMode] = useState<ComposerMode>(() => {
+    try {
+      const raw = localStorage.getItem(COMPOSER_MODE_KEY);
+      return COMPOSER_MODES.some((item) => item.value === raw)
+        ? (raw as ComposerMode)
+        : 'discuss';
+    } catch {
+      return 'discuss';
+    }
+  });
+  const changeMode = (value: ComposerMode) => {
+    setMode(value);
+    try {
+      localStorage.setItem(COMPOSER_MODE_KEY, value);
+    } catch {
+      // 存储失败不阻断交互
+    }
+  };
   // 提案「去查看」：跳回工作台，右侧副栏自动展开并切到「提案」。
   const navigate = useNavigate();
   const viewProposals = () => {
@@ -317,8 +488,34 @@ export function ChatPanel({
   // 滚动容器边缘，composer 的阴影才能溢出栏边铺到底板（包含块由 .chat-side 的
   // transform 提供，见 app.css）。
   const listScrollRef = useRef<HTMLDivElement>(null);
-  const [models, setModels] = useState<Model[]>([]);
+  // 模型列表按供应商分组展示（供应商名做菜单分组标题）。
+  const [providerGroups, setProviderGroups] = useState<ProviderWithModels[]>([]);
+  const models = useMemo(
+    () => providerGroups.flatMap((group) => group.models),
+    [providerGroups],
+  );
   const [modelId, setModelId] = useState<string | null>(null);
+  const [thinkingEffort, setThinkingEffort] = useState<ThinkingEffort | null>(() => {
+    try {
+      const raw = localStorage.getItem(THINKING_EFFORT_KEY);
+      return THINKING_EFFORTS.some((item) => item.value === raw)
+        ? (raw as ThinkingEffort)
+        : null;
+    } catch {
+      return null;
+    }
+  });
+  const thinkingLabel =
+    THINKING_EFFORTS.find((item) => item.value === thinkingEffort)?.label ?? '默认';
+  const changeThinkingEffort = (value: ThinkingEffort | null) => {
+    setThinkingEffort(value);
+    try {
+      if (value) localStorage.setItem(THINKING_EFFORT_KEY, value);
+      else localStorage.removeItem(THINKING_EFFORT_KEY);
+    } catch {
+      // 存储失败不阻断交互
+    }
+  };
   // 回复后自动提取兜底：默认开，写 localStorage，与 useChat 的读取保持一致。
   const [autoExtract, setAutoExtract] = useState(() => autoExtractEnabled());
   const toggleAutoExtract = () => {
@@ -337,7 +534,7 @@ export function ChatPanel({
   useEffect(() => {
     let alive = true;
     void api.listProviders().then((groups) => {
-      if (alive) setModels(groups.flatMap((group) => group.models));
+      if (alive) setProviderGroups(groups);
     });
     return () => {
       alive = false;
@@ -345,6 +542,125 @@ export function ChatPanel({
   }, [location.pathname]);
 
   const activeModel = models.find((model) => model.id === modelId) ?? null;
+
+  // 草稿列表跟随书加载（ADR 0006）：引用按钮与 @ 触发共用这份数据；
+  // 与草稿页共用同一个 store，同一本书只拉一次。
+  const drafts = useDraftStore((state) => state.drafts);
+  useEffect(() => {
+    void useDraftStore.getState().open(book.id);
+  }, [book.id]);
+  // 空草稿没有可引用的正文，不出现在引用入口里。
+  const quotableDrafts = useMemo(
+    () => drafts.filter((draft) => draft.content.trim().length > 0),
+    [drafts],
+  );
+  const draftQuoteSource = useMemo(
+    () =>
+      createStaticSource(
+        quotableDrafts.map((draft) => ({
+          id: draft.id,
+          label: draftLabel(draft.title),
+          auxiliaryData: { text: draft.content },
+        })),
+      ),
+    [quotableDrafts],
+  );
+  // 输入 @ 唤起草稿 typeahead：上下选择、回车确认，选中即登记为草稿引用
+  // （徽标挂在输入框上方），返回空串把 @查询文本从输入框里抹掉。
+  const draftQuoteTrigger: ChatComposerTrigger = {
+    character: '@',
+    searchSource: draftQuoteSource,
+    renderItem: (item: SearchableItem) => (
+      <TypeaheadItem
+        item={item}
+        description={`${countWords((item.auxiliaryData as { text: string }).text)} 字`}
+      />
+    ),
+    onSelect: (item: SearchableItem) => {
+      quoteDraft({
+        id: item.id,
+        title: item.label,
+        text: (item.auxiliaryData as { text: string }).text,
+      });
+      return '';
+    },
+  };
+
+  // 「和 Agent 讨论」桥（ADR 0006）：草稿页发起，这里消费——能发就直接发一轮
+  // 纯草稿讨论；正在生成或没有章节时 toast 说明并放弃，请求置空只处理一次。
+  const showToast = useToast();
+  const draftDiscussRequest = useUiStore((state) => state.draftDiscussRequest);
+  const clearDraftDiscuss = useUiStore((state) => state.clearDraftDiscuss);
+  useEffect(() => {
+    if (!draftDiscussRequest) return;
+    clearDraftDiscuss();
+    if (!chapter) {
+      showToast({ body: '先在正文区新建一章，再和 Agent 讨论草稿', type: 'error', uniqueID: 'draft-discuss' });
+      return;
+    }
+    if (isStreaming) {
+      showToast({ body: '正在生成中，等这轮结束后再讨论草稿', type: 'error', uniqueID: 'draft-discuss' });
+      return;
+    }
+    void send(
+      '',
+      modelId,
+      null,
+      [
+        {
+          draftId: draftDiscussRequest.draftId,
+          title: draftDiscussRequest.title,
+          text: draftDiscussRequest.text,
+        },
+      ],
+      thinkingEffort,
+    );
+  }, [
+    draftDiscussRequest,
+    chapter,
+    isStreaming,
+    modelId,
+    thinkingEffort,
+    send,
+    clearDraftDiscuss,
+    showToast,
+  ]);
+
+  // 三个写作模式的启动：日常档打样（选区优先，否则取正文最后一个非空段落），
+  // 偷懒/全托不打样。同一章已有未结束的运行时后端会拒绝，错误弹 Toast。
+  const startWriting = (tier: 'daily' | 'lazy' | 'auto', intent: string) => {
+    if (!chapter) {
+      showToast({ body: '先在正文区新建一章，再启动写作', type: 'error', uniqueID: 'prose-start' });
+      return;
+    }
+    if (isStreaming) {
+      showToast({ body: 'Agent 还在回复，等这轮结束后再启动写作', type: 'error', uniqueID: 'prose-start' });
+      return;
+    }
+    // 日常档打样：编辑器有选区用选区文本，否则取正文最后一个非空段落。
+    const lastParagraph =
+      chapterContent
+        .split('\n')
+        .filter((line) => line.trim())
+        .at(-1) ?? null;
+    const sample = tier === 'daily' ? (selection.trim() || lastParagraph || null) : null;
+    void useProseRunStore
+      .getState()
+      .start({
+        bookId: book.id,
+        chapterId: chapter.id,
+        tier,
+        sample,
+        intent: intent || null,
+        chapterContent,
+      })
+      .then(() => {
+        // 启动成功：编辑器进入只读（联动在工作台页面按运行状态计算）。
+      })
+      .catch((error: unknown) => {
+        showToast({ body: errorMessage(error), type: 'error', uniqueID: 'prose-start' });
+      });
+  };
 
   const emptyState = !chapter ? (
     <Stack direction="vertical" gap={2} hAlign="center" vAlign="center">
@@ -396,9 +712,24 @@ export function ChatPanel({
             style={COMPOSER_RADIUS}
             input={
               <Stack direction="vertical" gap={1}>
-                {/* 引用徽标挂在输入框上方；移除后本轮发送不再携带引用。 */}
-                {quote ? <QuoteChip quote={quote} onRemove={clearQuote} /> : null}
-                <ChatComposerInput style={{ minHeight: INPUT_MIN_HEIGHT }} />
+                {/* 引用徽标挂在输入框上方，横排放不下自动换行；移除后本轮发送不再携带引用。 */}
+                {quote || draftQuotes.length > 0 ? (
+                  <Stack direction="horizontal" gap={1} vAlign="center" wrap="wrap">
+                    {quote ? <QuoteChip quote={quote} onRemove={clearQuote} /> : null}
+                    {draftQuotes.map((draft) => (
+                      <DraftQuoteChip
+                        key={draft.draftId}
+                        draft={draft}
+                        onRemove={() => clearDraftQuote(draft.draftId)}
+                      />
+                    ))}
+                  </Stack>
+                ) : null}
+                <ChatComposerInput
+                  style={{ minHeight: INPUT_MIN_HEIGHT }}
+                  onPaste={handleComposerPaste}
+                  triggers={[draftQuoteTrigger]}
+                />
               </Stack>
             }
             value={input}
@@ -406,81 +737,50 @@ export function ChatPanel({
             placeholder={
               !chapter
                 ? '先新建一章'
-                : mode === 'write'
-                  ? selection.trim()
-                    ? '要怎么改选中片段？可留空直接润色…'
-                    : '要写成什么样？续写、改写都行，可留空直接续写…'
-                  : mode === 'omni'
-                    ? '续写、改写、提案、查证都能做，直接说需求…'
-                    : '问点什么，或直接说你想怎么写…'
+                : mode === 'discuss'
+                  ? '问点什么，或直接说你想怎么写…'
+                  : mode === 'daily'
+                    ? '写完一段后发送：AI 给出几个走向，你选一个，它接着写'
+                    : mode === 'lazy'
+                      ? '说说这一章的要求，也可以留空直接发送；AI 会写完整章，每一拍等你选走向'
+                      : '说说这一章的要求，也可以留空直接发送；AI 会不停顿地写完整章'
             }
             isDisabled={!chapter}
             isStopShown={isStreaming}
             onStop={stop}
             onSubmit={(value) => {
               const prompt = value.trim();
-              if (
-                !prompt &&
-                (mode === 'discuss' || mode === 'omni') &&
-                !(quote && quote.text.trim())
-              )
-                return;
+              const hasQuote = (quote && quote.text.trim()) || draftQuotes.some((draft) => draft.text.trim());
+              // 讨论模式：必须有输入或引用；三个写作模式的输入是「本章的要求」，可以为空。
+              if (!prompt && mode === 'discuss' && !hasQuote) return;
               setInput('');
+              // 三个写作模式不经过 Agent：正文引用、草稿引用不参与发送，发送前清空。
+              const startRun = mode !== 'discuss';
+              if (startRun) {
+                clearQuote();
+                clearDraftQuote();
+                void startWriting(mode, prompt);
+                return;
+              }
               clearQuote();
-              // 码字的路由：有选区改选中片段，无选区从正文末尾续写。
-              const action: GenerationAction =
-                mode === 'omni'
-                  ? 'omni'
-                  : mode === 'discuss'
-                    ? 'chat'
-                    : selection.trim()
-                      ? 'polish'
-                      : 'continue';
-              void send(action, prompt, modelId, quote);
+              clearDraftQuote();
+              void send(prompt, modelId, quote, draftQuotes, thinkingEffort);
             }}
-            /* 快捷方式（搭设/审核/新会话）放输入框上方一行的左上角，outline 描边、最小尺寸；
-               模式选择在同一行的右上角；模型选择留在左下角。 */
             headerActions={
-              <>
-                <Button
-                  label="搭设"
-                  size="sm"
-                  variant="ghost"
-                  isDisabled={!input.trim()}
-                  tooltip="把输入框里的世界观描述拆成设定提案"
-                  onClick={() => {
-                    const prompt = input.trim();
-                    if (!prompt) return;
-                    setInput('');
-                    void send('setup', prompt, modelId);
-                  }}
-                />
-                <Button
-                  label="审核"
-                  size="sm"
-                  variant="ghost"
-                  tooltip="检查本章与设定集的一致性"
-                  onClick={() => {
-                    const prompt = input.trim();
-                    setInput('');
-                    void send('consistency', prompt, modelId);
-                  }}
-                />
-                <Button
-                  label="新会话"
-                  size="sm"
-                  variant="ghost"
-                  isDisabled={!chapter || isStreaming}
-                  tooltip="归档当前对话并清空上下文，开始新一轮"
-                  onClick={startNewConversation}
-                />
-              </>
+              <Button
+                label="新会话"
+                size="sm"
+                variant="ghost"
+                isDisabled={!chapter || isStreaming}
+                tooltip="归档当前对话并清空上下文，开始新一轮"
+                onClick={startNewConversation}
+              />
             }
             headerContext={
               <SegmentedControl
                 size="sm"
                 value={mode}
-                onChange={(value) => setMode(value as ComposerMode)}
+                onChange={(value) => changeMode(value as ComposerMode)}
                 label="对话模式">
                 {COMPOSER_MODES.map((item) => (
                   <SegmentedControlItem
@@ -493,6 +793,36 @@ export function ChatPanel({
             }
             footerActions={
               <>
+                {/* 引用草稿：弹出本书草稿列表，点选即挂引用徽标，挂在抽取按钮左边。 */}
+                <DropdownMenu
+                  button={{
+                    label: '引用草稿',
+                    isIconOnly: true,
+                    variant: 'ghost',
+                    size: 'sm',
+                    tooltip: '引用一份草稿，随下一条消息发给 AI',
+                    icon: <Icon icon={LinkIcon} size="sm" color="inherit" />,
+                  }}
+                  hasChevron={false}
+                  placement="above"
+                  menuWidth={240}
+                  menuMaxHeight={320}
+                  items={
+                    quotableDrafts.length > 0
+                      ? quotableDrafts.map((draft) => ({
+                          id: draft.id,
+                          label: draftLabel(draft.title),
+                          description: `${countWords(draft.content)} 字`,
+                          onClick: () =>
+                            quoteDraft({
+                              id: draft.id,
+                              title: draftLabel(draft.title),
+                              text: draft.content,
+                            }),
+                        }))
+                      : [{ label: '还没有可引用的草稿', isDisabled: true }]
+                  }
+                />
                 <Button
                   label="自动提取设定"
                   isIconOnly
@@ -506,6 +836,38 @@ export function ChatPanel({
                   icon={<Icon icon={SparklesIcon} size="sm" color="inherit" />}
                   onClick={toggleAutoExtract}
                 />
+                <DropdownMenu
+                  button={{
+                    label: `思考：${thinkingLabel}`,
+                    variant: 'ghost',
+                    size: 'sm',
+                    icon: <Icon icon={LightBulbIcon} size="sm" />,
+                    children: `思考：${thinkingLabel}`,
+                  }}
+                  menuWidth={160}
+                  placement="above">
+                  <DropdownMenuItem
+                    label="默认（跟随模型）"
+                    endContent={
+                      thinkingEffort === null ? (
+                        <Icon icon={CheckIcon} size="xsm" color="inherit" />
+                      ) : undefined
+                    }
+                    onClick={() => changeThinkingEffort(null)}
+                  />
+                  {THINKING_EFFORTS.map((item) => (
+                    <DropdownMenuItem
+                      key={item.value}
+                      label={item.label}
+                      endContent={
+                        thinkingEffort === item.value ? (
+                          <Icon icon={CheckIcon} size="xsm" color="inherit" />
+                        ) : undefined
+                      }
+                      onClick={() => changeThinkingEffort(item.value)}
+                    />
+                  ))}
+                </DropdownMenu>
                 {models.length > 0 ? (
                   <DropdownMenu
                     button={{
@@ -516,11 +878,29 @@ export function ChatPanel({
                       children: activeModel?.displayName ?? '默认模型',
                     }}
                     menuWidth={220}
-                    items={models.map((model) => ({
-                      label: model.displayName,
-                      onClick: () => setModelId(model.id),
-                    }))}
-                  />
+                    menuMaxHeight={320}
+                    placement="above">
+                    {providerGroups
+                      .filter((group) => group.models.length > 0)
+                      .map((group) => (
+                        <DropdownMenuGroup
+                          key={group.provider.id}
+                          title={group.provider.name}>
+                          {group.models.map((model) => (
+                            <DropdownMenuItem
+                              key={model.id}
+                              label={model.displayName}
+                              endContent={
+                                model.id === modelId ? (
+                                  <Icon icon={CheckIcon} size="xsm" color="inherit" />
+                                ) : undefined
+                              }
+                              onClick={() => setModelId(model.id)}
+                            />
+                          ))}
+                        </DropdownMenuGroup>
+                      ))}
+                  </DropdownMenu>
                 ) : null}
               </>
             }
@@ -537,21 +917,34 @@ export function ChatPanel({
                 {/* 宽度钳制与底色区分走 app.css（astryx-chat-message-bubble[data-sender='user']）：
                     width prop 会把 max-width 归零并定宽，不适合做「内容自适应 + px 上限」。 */}
                 <ChatMessageBubble>
-                  {message.quote ? <QuoteChip quote={message.quote} /> : null}
-                  <Markdown density="compact">
-                    {normalizeMarkdown(message.content)}
-                  </Markdown>
+                  <Stack direction="vertical" gap={1}>
+                    {message.quote || (message.draftQuotes?.length ?? 0) > 0 ? (
+                      <Stack
+                        className="quote-chip-row"
+                        direction="horizontal"
+                        gap={1}
+                        vAlign="center"
+                        wrap="wrap">
+                        {message.quote ? <QuoteChip quote={message.quote} /> : null}
+                        {(message.draftQuotes ?? []).map((draft) => (
+                          <DraftQuoteChip key={draft.draftId} draft={draft} />
+                        ))}
+                      </Stack>
+                    ) : null}
+                    <Markdown density="compact">
+                      {normalizeMarkdown(message.content)}
+                    </Markdown>
+                    <Stack direction="horizontal" hAlign="end">
+                      <CopyMessageButton content={message.content} />
+                    </Stack>
+                  </Stack>
                 </ChatMessageBubble>
               </ChatMessage>
             ) : (
               <ChatMessage
                 key={message.id}
                 sender="assistant"
-                name={
-                  message.action && message.action !== 'chat'
-                    ? ACTION_LABEL[message.action]
-                    : 'Agent'
-                }
+                name={messageActionLabel(message.action)}
                 metadata={
                   message.model ? (
                     <Text type="supporting" color="secondary">
@@ -566,11 +959,17 @@ export function ChatPanel({
                   message={message}
                   onConfirmCard={confirmCard}
                   onDiscardCard={discardCard}
-                  onContinue={() => void send('chat', '请继续', modelId)}
+                  onContinue={() =>
+                    void send('请继续', modelId, null, null, thinkingEffort)
+                  }
                 />
               </ChatMessage>
             ),
           )}
+          {/* 当前章节的流水线运行过程卡：按创建时间升序，终态保留显示。 */}
+          {(chapterRuns ?? []).map((run) => (
+            <ProseRunView key={run.id} run={run} />
+          ))}
         </ChatMessageList>
       </ChatLayout>
     </div>

@@ -57,6 +57,7 @@ export function SettingsPage() {
   }, []);
 
   useEffect(() => {
+    // eslint-disable-next-line react/set-state-in-effect -- 初始加载刷新列表
     void refresh();
     api
       .appInfo()
@@ -238,7 +239,7 @@ export function SettingsPage() {
                                     label="删除模型"
                                     variant="ghost"
                                     size="sm"
-                                    icon={<Icon icon={TrashIcon} size="sm" />}
+                                    icon={<Icon icon={TrashIcon} size="sm" color="error" />}
                                     onClick={() => void deleteModel(model.id)}
                                   />
                                 </Stack>

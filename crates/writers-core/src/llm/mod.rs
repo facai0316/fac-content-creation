@@ -111,6 +111,9 @@ pub struct ChatRequest {
     /// 流式读取期间的取消标记：gateway 在事件间隙轮询它，断流停摆时取消也能生效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel: Option<Arc<AtomicBool>>,
+    /// 思考档位：None 跟随模型默认；"off"/"low"/"medium"/"high" 映射为
+    /// reasoning_effort 与 extra_body(thinking) 双通道（供应商取其认识的那个）。
+    pub thinking_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +149,30 @@ pub trait ModelGateway: Send + Sync {
     }
 
     fn list_models(&self) -> AppResult<Vec<RemoteModelDto>>;
+}
+
+/// `Arc<dyn ModelGateway>` 本身也是网关：trait object 无法直接放进
+/// `AgentService<G>` 的泛型位（非 Sized）， Arc 包装让它可以被共享与克隆
+/// （写作编排 Agent 复用 discuss 槽位网关，ADR 0008）。
+impl ModelGateway for Arc<dyn ModelGateway> {
+    fn chat(&self, request: ChatRequest) -> AppResult<ChatResponse> {
+        self.as_ref().chat(request)
+    }
+
+    fn chat_stream(
+        &self,
+        request: ChatRequest,
+        on_delta: &mut dyn FnMut(&str) -> bool,
+        on_reasoning: &mut dyn FnMut(&str),
+        on_tool_args: &mut dyn FnMut(&str, &str, &str),
+    ) -> AppResult<ChatResponse> {
+        self.as_ref()
+            .chat_stream(request, on_delta, on_reasoning, on_tool_args)
+    }
+
+    fn list_models(&self) -> AppResult<Vec<RemoteModelDto>> {
+        self.as_ref().list_models()
+    }
 }
 
 /// 粗略 token 估算：CJK 约 1.6 字/token，拉丁按 4 字符/token。

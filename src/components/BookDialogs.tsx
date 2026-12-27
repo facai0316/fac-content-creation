@@ -24,6 +24,7 @@ export function NewBookDialog({
 
   useEffect(() => {
     if (isOpen) {
+      // eslint-disable-next-line react/set-state-in-effect -- 弹窗打开时重置表单是既定行为
       setTitle('');
       setSubtitle('');
       setSynopsis('');
@@ -123,11 +124,12 @@ export function EditBookDialog({
 
   /* 换目标书时重填表单（对话框按 id 挂载，通常整轮卸载，这里兜底）。 */
   useEffect(() => {
+    // eslint-disable-next-line react/set-state-in-effect -- 换书重填表单是既定行为
     setTitle(book.title);
     setSubtitle(book.subtitle ?? '');
     setSynopsis(book.synopsis ?? '');
     setError(null);
-  }, [book.id]);
+  }, [book.id, book.title, book.subtitle, book.synopsis]);
 
   const handleSubmit = async () => {
     if (!title.trim()) {

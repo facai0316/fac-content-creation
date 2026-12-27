@@ -12,6 +12,7 @@ import './app.css';
 import './styles/semi-tokens.css';
 
 /** 外观模式走 uiStore（appbar 按钮/设置页都能切），root Theme 同步 data-theme。 */
+// eslint-disable-next-line react/only-export-components -- 入口文件不参与 HMR 边界
 function Root() {
   const mode = useUiStore((state) => state.themeMode);
 
@@ -25,7 +26,9 @@ function Root() {
 
   return (
     <Theme theme={themes.studio} mode={mode}>
-      <LayerProvider>
+      {/* Toast 顶部居中：position 只有四角可选，顶端落 topStart，
+          水平居中由 app.css 覆盖视口的 align-items 实现。 */}
+      <LayerProvider toast={{ position: 'topStart' }}>
         <App />
       </LayerProvider>
     </Theme>

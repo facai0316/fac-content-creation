@@ -13,7 +13,7 @@ pub struct EntityRecord {
     pub category: String,
     pub name: String,
     pub aliases: String,
-    /// 一句话简介（不超过 30 字）。
+    /// 一句话简介（不超过 100 字）。
     pub summary: String,
     pub status: String,
     /// 是否基石。

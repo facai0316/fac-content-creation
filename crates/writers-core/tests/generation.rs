@@ -5,7 +5,7 @@ use std::sync::Arc;
 use writers_core::commands::AppContext;
 use writers_core::llm::secrets::{MemorySecretStore, SecretStore};
 use writers_core::shared::dto::{
-    BookInput, GenerationAction, GenerationRequest, ModelInput, ProviderInput,
+    BookInput, GenerationRequest, ModelInput, ProviderInput,
 };
 use writers_core::store::{usage, Store};
 
@@ -37,11 +37,10 @@ fn request(book_id: &str, chapter_id: &str, prompt: &str) -> GenerationRequest {
         model_id: None,
         book_id: book_id.to_string(),
         chapter_id: chapter_id.to_string(),
-        action: GenerationAction::Chat,
         prompt: prompt.to_string(),
-        selection: None,
         chapter_content: None,
         history: Vec::new(),
+        thinking_effort: None,
     }
 }
 
@@ -114,7 +113,7 @@ fn usage_rows_are_listed_newest_first() {
         model_name: "deepseek-chat".to_string(),
         book_id: Some("b".to_string()),
         chapter_id: Some("c".to_string()),
-        action: "continue".to_string(),
+        action: "chat".to_string(),
         status: "ok".to_string(),
         prompt_tokens: 100,
         completion_tokens: 40,
@@ -133,6 +132,6 @@ fn usage_rows_are_listed_newest_first() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].id, "u2");
     assert_eq!(rows[0].total_tokens, 140);
-    assert_eq!(rows[1].action, "continue");
+    assert_eq!(rows[1].action, "chat");
     assert_eq!(rows[0].status, "ok");
 }

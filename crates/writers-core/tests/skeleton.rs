@@ -398,6 +398,7 @@ fn task() -> AgentTask {
         system: None,
         prompt: "写一句开头".to_string(),
         history: Vec::new(),
+        thinking_effort: None,
     }
 }
 

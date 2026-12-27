@@ -56,6 +56,31 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "metrics",
         sql: include_str!("../../migrations/0009_metrics.sql"),
     },
+    Migration {
+        version: 10,
+        name: "draft",
+        sql: include_str!("../../migrations/0010_draft.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "draft_title",
+        sql: include_str!("../../migrations/0011_draft_title.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "prose_pipeline",
+        sql: include_str!("../../migrations/0012_prose_pipeline.sql"),
+    },
+    Migration {
+        version: 13,
+        name: "drop_omni_slot",
+        sql: include_str!("../../migrations/0013_drop_omni_slot.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "agent_messages",
+        sql: include_str!("../../migrations/0014_agent_messages.sql"),
+    },
 ];
 
 pub fn current_version(conn: &Connection) -> AppResult<i32> {

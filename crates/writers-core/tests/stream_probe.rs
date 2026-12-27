@@ -65,6 +65,7 @@ fn probe_genai_stream_delivers_incremental_deltas() {
         messages: vec![ChatMessage::user("写一句")],
         tools: Vec::new(),
         cancel: None,
+        thinking_effort: None,
     };
 
     let started = Instant::now();

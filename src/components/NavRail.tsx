@@ -2,9 +2,9 @@ import { NavLink } from 'react-router';
 import { Icon } from '@astryxdesign/core/Icon';
 import { Bot } from 'lucide-react';
 import {
-  BookOpenIcon,
   ChartBarIcon,
   Cog6ToothIcon,
+  LightBulbIcon,
   MoonIcon,
   Squares2X2Icon,
   SunIcon,
@@ -14,8 +14,8 @@ import { useUiStore } from '../stores/uiStore';
 
 const TOP_ITEMS: { to: string; label: string; icon: typeof Squares2X2Icon }[] = [
   { to: '/workbench', label: '工作台', icon: Squares2X2Icon },
-  { to: '/codex', label: '设定集', icon: BookOpenIcon },
-  { to: '/style', label: '文风', icon: SwatchIcon },
+  { to: '/drafts', label: '草稿', icon: LightBulbIcon },
+  { to: '/codex', label: '设定集', icon: SwatchIcon },
   { to: '/ops', label: '运营&数据', icon: ChartBarIcon },
 ];
 

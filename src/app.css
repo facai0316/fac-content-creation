@@ -59,13 +59,15 @@ body {
 }
 
 /* AppBar：叠在底板上的图标栏，底色走主题的重点色 token（light 品牌深蓝 /
-   dark 琥珀黄，见 studioTheme.ts），占满窗口全高。 */
+   dark 琥珀黄，见 studioTheme.ts），占满窗口全高。
+   圆角取宽度的一半（40px 宽 → 20px），两端呈胶囊状。 */
 .appbar {
   flex: 0 0 var(--size-appbar);
   width: var(--size-appbar);
-  border-radius: var(--radius-container);
+  border-radius: calc(var(--size-appbar) / 2);
   background: var(--color-appbar);
-  box-shadow: var(--shadow-low);
+  /* 与卡片阴影同色相但浓度加倍的专用档（--shadow-low 在 appbar 的窄露边上不可见）。 */
+  box-shadow: var(--shadow-appbar);
 }
 
 /* 列表区：没有自己的底色，收窄时直接裁掉内容。 */
@@ -93,25 +95,27 @@ body {
 }
 
 /* ---------- AppBar 图标 ---------- */
-/* 内边距与图标间距统一 4px（--spacing-1）：上下左右各 4px，图标间 4px。 */
+/* 内边距 6px（--spacing-1-5），图标间距 12px（--spacing-3）。 */
 .rail {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: var(--spacing-1);
-  padding: var(--spacing-1);
+  gap: var(--spacing-3);
+  padding: var(--spacing-1-5);
   box-sizing: border-box;
   color: var(--color-appbar-icon-muted);
 }
 
+/* 图标按钮为正方形（--spacing-8），圆角取 50% 呈圆形；hover 与选中态共用
+   同一元素，保持圆形不变。 */
 .rail-item {
   position: relative;
   width: var(--spacing-8);
   height: var(--spacing-8);
   flex: 0 0 var(--spacing-8);
-  border-radius: var(--radius-element);
+  border-radius: 50%;
   border: 0;
   background: transparent;
   color: var(--color-appbar-icon-muted);
@@ -196,7 +200,7 @@ body {
   margin-inline-end: var(--spacing-3);
 }
 
-/* 选书触发器：avatar + 书名 + 下拉箭头的奶油色胶囊。 */
+/* 选书触发器：avatar + 书名 + 下拉箭头的色系胶囊（浅色 violet / 深色 orange）。 */
 .topbar-book {
   display: inline-flex;
   align-items: center;
@@ -206,11 +210,10 @@ body {
   padding: 0 var(--spacing-3);
   border: 0;
   border-radius: var(--radius-element);
-  /* 淡奶油 30% 透明：磨砂底板透出来。 */
-  background: color-mix(
-    in srgb,
-    color-mix(in srgb, var(--color-background-yellow) 45%, var(--color-background-surface)) 30%,
-    transparent
+  /* 一层透明度直接出底色：浅色 violet-2 30%，深色 --semi-orange-2 30%。 */
+  background: light-dark(
+    rgba(var(--semi-violet-2), 0.3),
+    rgba(var(--semi-orange-2), 0.3)
   );
   color: var(--color-text-primary);
   cursor: pointer;
@@ -761,7 +764,10 @@ body {
   background: transparent;
   font-family: var(--studio-serif);
   font-size: 17.5px;
-  line-height: 2.05;
+  /* 1.75 实测最佳：行距正常，段落空行自然形成大间距。 */
+  line-height: 1.75;
+  /* 下划线光标：内核不支持时自动忽略，回落默认竖线。 */
+  caret-shape: underscore;
   letter-spacing: 0.01em;
   color: var(--color-text-primary);
 }
@@ -775,6 +781,95 @@ body {
   position: relative;
   flex: 1;
   min-height: 0;
+}
+
+/* ---------- 讨论草稿（ADR 0006，独立页面 /drafts） ---------- */
+
+.drafts-body {
+  flex: 1;
+  min-height: 0;
+  /* 与 ws-header 的 --spacing-3 呼吸感一致，内容不贴卡片边缘。 */
+  padding: 0 var(--spacing-3) var(--spacing-3);
+}
+
+.draft-layout {
+  flex: 1;
+  min-height: 0;
+}
+
+/* 左侧草稿列表窄栏；列表可滚，空态引导占满。 */
+.draft-side {
+  flex: 0 0 224px;
+  min-height: 0;
+  overflow: auto;
+}
+
+.draft-side-empty {
+  flex: 1;
+  min-height: 120px;
+  padding: var(--spacing-3);
+  border: 1px dashed var(--color-border);
+  border-radius: var(--radius-container);
+  text-align: center;
+}
+
+/* 右侧编辑区：一层透明度色底与透明正文编辑区一眼区分——这里写的是想法，不是稿件。
+   浅色 violet-2 / 深色 orange-2，与选书触发器同口径。 */
+.draft-main {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  padding: var(--spacing-3);
+  background: light-dark(
+    rgba(var(--semi-violet-1), 0.2),
+    rgba(var(--semi-orange-1), 0.05)
+  );
+  border-radius: var(--radius-container);
+}
+
+.draft-editor-head {
+  flex: 0 0 auto;
+  padding-block-end: var(--spacing-2);
+}
+
+.draft-editor-head .spacer {
+  flex: 1;
+}
+
+/* 草稿标题：静态长得像标题文字，hover 提示可点；点击变输入框，失焦保存。 */
+.draft-title {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: var(--studio-serif);
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  cursor: text;
+}
+
+.draft-title:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-color: var(--color-border);
+}
+
+.draft-title-input {
+  min-width: 160px;
+  padding: 0 var(--spacing-1);
+  border: 1px solid var(--color-border-candidate);
+  border-radius: var(--radius-inner);
+  background: var(--color-background-surface);
+  font-family: var(--studio-serif);
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  outline: none;
+}
+
+/* 草稿 textarea 与正文同一套排版，只去掉正文的透明底（由面板提供区分）。 */
+.prose-input--draft {
+  background: transparent;
 }
 
 /* 选区浮层：贴在选区末尾行下方的「引用位置到正文」按钮，坐标由 JS 测量写入。 */
@@ -881,15 +976,25 @@ body {
    右列是顶栏 + 内容区。折叠时侧栏彻底消失（0 宽、分隔线一并收起），
    展开入口换到顶栏。侧栏与右列的间距用 margin，收起时归零不留残缝。 */
 .codex-shell {
+  min-height: 100%;
   overflow: hidden;
 }
 
+/* 侧栏：去右边框竖线，改为圆角叠色面板——与选书器/草稿编辑区同款
+   （浅色 semi-violet-2 30% / 深色 semi-orange-2 30%），内滚列表裁进圆角。
+   折叠时整体淡出归零宽。 */
 .codex-sidebar {
   flex: 0 0 240px;
   min-width: 0;
   min-height: 0;
-  margin-right: var(--spacing-3);
-  border-right: 1px solid var(--color-border);
+  /* 左、下与卡片边缘留白，右侧间距对接内容区。 */
+  margin: 0 var(--spacing-3) var(--spacing-2) var(--spacing-2);
+  border-radius: var(--radius-container);
+  background: light-dark(
+    rgba(var(--semi-violet-2), 0.3),
+    rgba(var(--semi-orange-2), 0.3)
+  );
+  overflow: hidden;
   opacity: 1;
   visibility: visible;
   transition: flex-basis var(--duration-medium) var(--ease-standard),
@@ -901,8 +1006,7 @@ body {
 
 .codex-sidebar.is-collapsed {
   flex-basis: 0;
-  margin-right: 0;
-  border-right-width: 0;
+  margin: 0;
   opacity: 0;
   pointer-events: none;
   visibility: hidden;
@@ -957,7 +1061,13 @@ body {
   flex-wrap: wrap;
 }
 
-/* 详情 grid 卡片视图：自动换列，卡片可点开详情弹窗。
+/* 弹窗里的章节跨度选择器：两个控件各占一半、填满表单宽度。 */
+.chapter-range-row > * {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* 详情 grid 卡片视图：自动换列，点卡片进编辑弹窗（事实 / 状态 / 关系分页内）。
    卡片底色复用 .codex-card 的 Semi 色卡方案（-0 亮盘 / -8 深盘 30% 透明）。 */
 .codex-grid {
   display: grid;
@@ -993,9 +1103,14 @@ body {
   overflow: hidden;
 }
 
-/* 卡片底栏：删除按钮钉在右下角（grid 等高时对齐）。 */
+/* 卡片底栏：删除按钮钉在右下角（grid 等高时对齐）；开关标签不换行，
+   空间不足由网格换列消化，避免「钉住 / 锁定」竖排变形。 */
 .codex-card-foot {
   margin-top: auto;
+}
+
+.codex-card-foot span {
+  white-space: nowrap;
 }
 
 /* 紧凑账目行（收件箱 / 事实 / 状态 / 关系 / 卷计划 / 时间线）：
@@ -1033,6 +1148,11 @@ body {
 /* 五页签内容区：页签切换后不再有左列，补齐与卡片两缘对齐的留白。 */
 .codex-detail--flat {
   padding-left: var(--spacing-4);
+}
+
+/* 人物与实体页签：自带侧栏与 header 的留白，外层贴卡片边缘。 */
+.codex-detail--flush {
+  padding: 0;
 }
 
 /* ---------- 设定集图谱 / 时间轴 ---------- */
@@ -1226,15 +1346,30 @@ body {
 
 /* 引用徽标：composer 输入框上方与用户气泡内共用；muted 底与行内代码 chip 同语言。 */
 .quote-chip {
-  padding: 0.1em 0.5em;
+  /* padding 用 token 不用 em：composer density=compact 会缩小字号，
+     em padding 跟着缩水，导致徽标比气泡里显得挤；token 值全场景一致。 */
+  padding: var(--spacing-1) var(--spacing-2);
   border-radius: var(--radius-inner);
   background: var(--color-background-muted);
   width: fit-content;
+  /* composer 徽标行横排换行时整块下移，不被压缩出两行。 */
+  flex-shrink: 0;
+  /* 深色下 secondary 文字叠在浅色底上对比度不足，换主色。 */
+  color: light-dark(var(--color-text-secondary), var(--color-text-primary));
 }
 
-/* 气泡内的引用徽标与正文拉开间距；composer 里那份由输入框 gap 控制不需要。 */
-.chat-scroll .astryx-chat-message-bubble .quote-chip {
+/* 气泡内的引用徽标与正文拉开间距；composer 里那份由输入框 gap 控制不需要。
+   间距挂在整行容器上：徽标横排换行时行内不产生错位 margin。 */
+.chat-scroll .astryx-chat-message-bubble .quote-chip-row {
   margin-block-end: var(--spacing-2);
+}
+
+/* 草稿引用徽标底色：与草稿编辑区同口径，浅色 violet-2 30% / 深色 orange-2 30%。 */
+.quote-chip--draft {
+  background: light-dark(
+    rgba(var(--semi-violet-2), 0.3),
+    rgba(var(--semi-orange-2), 0.3)
+  );
 }
 
 /* 气泡内行内代码 chip：浅色底 + 圆角，文件名/函数名在叙述里一眼可辨
@@ -1259,174 +1394,6 @@ body {
 .chat-scroll .astryx-chat-layout > div > div,
 .chat-scroll .astryx-chat-layout > div > div > div {
   min-width: 0;
-}
-
-/* 正在生成的几何形 loading：贴左、定宽（随内容的自然宽度），不居中。 */
-.chat-generating {
-  width: fit-content;
-}
-
-/* ---------- 正在生成：几何形 loading ---------- */
-/* From Uiverse.io by mahdisad19 - https://uiverse.io/mahdisad19/young-fish-14
-   MIT License, Copyright (c) mobinkakei (Mobeen), mahdisad19
-   移植说明：类名加 shape-loader- 前缀防撞；原硬编码色换成 semi 色卡
-   （描边≈orange-4、圆点≈green-5），尺寸/动画参数保持原样
-   （动画几何用 px 表达，不走 spacing token）。 */
-.shape-loader-group {
-  display: flex;
-  align-items: center;
-}
-
-.shape-loader {
-  /* 描边与圆点随深浅模式切换：light 黑描边 + violet 圆点，
-     dark 白描边 + orange 圆点（黑/白用 grey-9/grey-0 色卡，不写死 hex）。 */
-  --shape-path: light-dark(
-    rgba(var(--semi-grey-9), 1),
-    rgba(var(--semi-grey-0), 1)
-  );
-  --shape-dot: light-dark(
-    rgba(var(--semi-violet-5), 1),
-    rgba(var(--semi-orange-4), 1)
-  );
-  --shape-duration: 3s;
-  /* 原版 44/48px 整体缩小一倍：22/24px，圆点与位移同比例减半。 */
-  width: 22px;
-  height: 22px;
-  position: relative;
-  display: inline-block;
-  margin: 0 8px;
-}
-
-.shape-loader:before {
-  content: '';
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  position: absolute;
-  display: block;
-  background: var(--shape-dot);
-  top: 18.5px;
-  left: 9.5px;
-  transform: translate(-9px, -9px);
-  animation: shape-dot-rect var(--shape-duration)
-    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
-}
-
-.shape-loader svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.shape-loader svg rect,
-.shape-loader svg polygon,
-.shape-loader svg circle {
-  fill: none;
-  stroke: var(--shape-path);
-  stroke-width: 10px;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-}
-
-.shape-loader svg polygon {
-  stroke-dasharray: 145 76 145 76;
-  stroke-dashoffset: 0;
-  animation: shape-path-triangle var(--shape-duration)
-    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
-}
-
-.shape-loader svg rect {
-  stroke-dasharray: 192 64 192 64;
-  stroke-dashoffset: 0;
-  animation: shape-path-rect var(--shape-duration)
-    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
-}
-
-.shape-loader svg circle {
-  stroke-dasharray: 150 50 150 50;
-  stroke-dashoffset: 75;
-  animation: shape-path-circle var(--shape-duration)
-    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
-}
-
-.shape-loader--triangle {
-  width: 24px;
-}
-
-.shape-loader--triangle:before {
-  left: 10.5px;
-  transform: translate(-5px, -9px);
-  animation: shape-dot-triangle var(--shape-duration)
-    cubic-bezier(0.785, 0.135, 0.15, 0.86) infinite;
-}
-
-@keyframes shape-path-triangle {
-  33% {
-    stroke-dashoffset: 74;
-  }
-  66% {
-    stroke-dashoffset: 147;
-  }
-  100% {
-    stroke-dashoffset: 221;
-  }
-}
-
-@keyframes shape-dot-triangle {
-  33% {
-    transform: translate(0, 0);
-  }
-  66% {
-    transform: translate(5px, -9px);
-  }
-  100% {
-    transform: translate(-5px, -9px);
-  }
-}
-
-@keyframes shape-path-rect {
-  25% {
-    stroke-dashoffset: 64;
-  }
-  50% {
-    stroke-dashoffset: 128;
-  }
-  75% {
-    stroke-dashoffset: 192;
-  }
-  100% {
-    stroke-dashoffset: 256;
-  }
-}
-
-@keyframes shape-dot-rect {
-  25% {
-    transform: translate(0, 0);
-  }
-  50% {
-    transform: translate(9px, -9px);
-  }
-  75% {
-    transform: translate(0, -18px);
-  }
-  100% {
-    transform: translate(-9px, -9px);
-  }
-}
-
-@keyframes shape-path-circle {
-  25% {
-    stroke-dashoffset: 125;
-  }
-  50% {
-    stroke-dashoffset: 175;
-  }
-  75% {
-    stroke-dashoffset: 225;
-  }
-  100% {
-    stroke-dashoffset: 275;
-  }
 }
 
 /* ---------- 续写/改写提交卡 ---------- */
@@ -1485,4 +1452,270 @@ body {
   color: rgba(var(--_gen-hue-6), 1);
   background: color-mix(in srgb, rgba(var(--_gen-hue-5), 0.14), transparent);
   border: 1px solid color-mix(in srgb, rgba(var(--_gen-hue-6), 0.4), transparent);
+}
+
+/* 流水线过程卡：底色与改写卡一致（violet 淡底）；深色模式用
+   semi-violet-8 30% 透明度，避免贴底色看不清。 */
+.prose-run-card {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--spacing-2) var(--spacing-3);
+  border-radius: var(--radius-container);
+  background: light-dark(
+    color-mix(in srgb, rgba(var(--semi-violet-5), 0.12), var(--color-neutral)),
+    rgba(var(--semi-violet-8), 0.3)
+  );
+}
+
+/* 过程卡内的补充说明 / 重写意见输入行：与正文排版同源的小输入区。 */
+.prose-run-supplement {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 3lh;
+  padding: var(--spacing-2) var(--spacing-3);
+  border-radius: var(--radius-container);
+  border: 1px solid color-mix(in srgb, var(--color-text-secondary), transparent 70%);
+  background: var(--color-neutral);
+  color: var(--color-text-primary);
+  font: inherit;
+  resize: vertical;
+}
+
+/* 封顶裁决里与按钮同行的意见输入框：占满剩余宽度。 */
+.prose-run-supplement--inline {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.5lh;
+}
+
+/* ---------- Working Out Loud 过程卡（参考 devl.dev working-out-loud，
+   以项目组件与主题 token 原生重写，动画纯 CSS）---------- */
+
+/* 头部：整行可点折叠。原生 button 保证 disclosure 语义，样式复位交给类。 */
+.prose-wol-header {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.prose-wol-header:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-container);
+}
+
+/* 脉冲点：推进中扩散呼吸，终态换 success 色定格，阻塞换 warning。 */
+.prose-wol-dot {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-text-secondary), transparent 88%);
+}
+.prose-wol-dot::after {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--color-info);
+  transition: background-color 0.3s ease;
+}
+.prose-wol-dot[data-status="running"]::before {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-info), transparent 60%);
+  animation: prose-wol-pulse 1.6s ease-out infinite;
+}
+.prose-wol-dot[data-status="done"]::after {
+  background: var(--color-success);
+}
+.prose-wol-dot[data-status="blocked"]::after,
+.prose-wol-dot[data-status="waiting"]::after {
+  background: var(--color-warning);
+}
+@keyframes prose-wol-pulse {
+  0% { transform: scale(1); opacity: 0.5; }
+  100% { transform: scale(1.9); opacity: 0; }
+}
+
+/* 头部标题块：占满剩余宽度，超长省略。 */
+.prose-wol-title {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 等宽计时钟：tabular-nums 防跳动。 */
+.prose-wol-clock {
+  flex-shrink: 0;
+  min-width: 5ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+/* 折叠箭头：展开时旋转 180°。 */
+.prose-wol-chevron {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-element, 8px);
+  color: var(--color-text-secondary);
+  transition: transform 0.2s ease;
+}
+.prose-wol-chevron[data-open="true"] {
+  transform: rotate(180deg);
+}
+.prose-wol-chevron svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* 折叠面板：grid rows 0fr/1fr 技巧实现 height:auto 过渡。 */
+.prose-wol-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.25s ease, opacity 0.25s ease;
+  opacity: 0;
+}
+.prose-wol-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.prose-wol-collapse > * {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* 垂直轨道：左侧竖线 + 各步状态点。 */
+.prose-wol-rail {
+  position: relative;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid color-mix(in srgb, var(--color-text-secondary), transparent 78%);
+}
+.prose-wol-rail-item {
+  position: relative;
+  display: flex;
+  gap: var(--spacing-2);
+  padding-top: var(--spacing-2);
+  padding-bottom: var(--spacing-2);
+}
+.prose-wol-rail-item:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  top: 24px;
+  bottom: 0;
+  width: 1px;
+  background: color-mix(in srgb, var(--color-text-secondary), transparent 78%);
+}
+
+/* 状态点：done 实心打勾 / active 旋转描边 / pending 淡描边。 */
+.prose-wol-mark {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--color-text-secondary), transparent 55%);
+  color: var(--color-neutral);
+  transition: background-color 0.3s ease, border-color 0.3s ease;
+}
+.prose-wol-mark[data-state="done"] {
+  background: var(--color-success);
+  border-color: var(--color-success);
+}
+.prose-wol-mark[data-state="active"] {
+  border-color: color-mix(in srgb, var(--color-text-secondary), transparent 78%);
+}
+.prose-wol-mark[data-state="active"]::after {
+  content: "";
+  position: absolute;
+  inset: -1.5px;
+  border-radius: 50%;
+  border: 1.5px solid transparent;
+  border-top-color: var(--color-text-primary);
+  animation: prose-wol-spin 0.8s linear infinite;
+}
+@keyframes prose-wol-spin {
+  to { transform: rotate(360deg); }
+}
+.prose-wol-check {
+  width: 10px;
+  height: 10px;
+}
+
+/* 流式详情框（思考窗口 / 补卡产出 / 出文增量）：滑入 + 限高自动滚到底。 */
+.prose-wol-detail {
+  flex: 1;
+  min-width: 0;
+  margin-top: var(--spacing-1);
+  padding: var(--spacing-2) var(--spacing-3);
+  border-radius: var(--radius-container);
+  background: color-mix(in srgb, var(--color-text-secondary), transparent 92%);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 12lh;
+  overflow-y: auto;
+  animation: prose-wol-slide-in 0.3s ease;
+}
+@keyframes prose-wol-slide-in {
+  from { transform: translateY(6px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+/* 折叠呼吸减弱：系统开启减弱动效时全部动画降为瞬时。 */
+@media (prefers-reduced-motion: reduce) {
+  .prose-wol-dot[data-status="running"]::before,
+  .prose-wol-mark[data-state="active"]::after {
+    animation: none;
+  }
+  .prose-wol-mark[data-state="active"]::after {
+    border-top-color: var(--color-text-secondary);
+  }
+  .prose-wol-collapse,
+  .prose-wol-chevron,
+  .prose-wol-mark,
+  .prose-wol-dot::after {
+    transition: none;
+  }
+  .prose-wol-detail {
+    animation: none;
+  }
+}
+
+/* 消息气泡右下角的裸图标复制按钮（直接挂在 svg 上）：无底色无描边，仅靠颜色变化做反馈。 */
+.chat-copy-icon {
+  cursor: pointer;
+  color: var(--color-text-secondary);
+  transition: color 0.15s ease;
+}
+
+.chat-copy-icon:hover {
+  color: var(--color-text-primary);
+}
+
+/* Toast 顶部居中：视口本体是 topStart 位置的弹出层（顶端 + 左对齐），
+   这里把水平对齐改成居中；!important 压过 stylex 的原子类。 */
+[popover='manual'][role='region'] {
+  align-items: center !important;
 }

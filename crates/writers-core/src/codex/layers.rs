@@ -1,6 +1,6 @@
 //! 分层渲染：system 与 user 提示的文本结构（ADR 0005 §4）。
 //!
-//! 层没有内容就不渲染、不凑数。同一组渲染函数同时供续写消息装配与
+//! 层没有内容就不渲染、不凑数。同一组渲染函数同时供讨论消息装配与
 //! 右栏逐层 token 估算使用。
 
 use super::brief::{
@@ -29,7 +29,7 @@ pub fn append_style(system: &str, style: &str) -> String {
     format!("{system}\n\n[文风]\n{style}")
 }
 
-/// user 消息里随动作变化的动态片段（Brief 之外的上下文）。
+/// user 消息里随请求变化的动态片段（Brief 之外的上下文）。
 pub struct RenderContext<'a> {
     pub book_title: &'a str,
     pub synopsis: Option<&'a str>,
@@ -37,9 +37,7 @@ pub struct RenderContext<'a> {
     pub chapter_line: &'a str,
     /// 正文尾部（已按段落对齐截断）。
     pub tail: &'a str,
-    /// 待润色片段（Polish 动作才有）。
-    pub polish: Option<&'a str>,
-    /// 任务指令（task_instruction 的产出）。
+    /// 任务指令。
     pub task: &'a str,
 }
 
@@ -72,9 +70,6 @@ pub fn render_user(brief: &Brief, ctx: &RenderContext<'_>) -> String {
         "【正文最近内容】{}\n{}\n",
         ctx.chapter_line, ctx.tail
     ));
-    if let Some(polish) = ctx.polish.map(str::trim).filter(|text| !text.is_empty()) {
-        user.push_str(&format!("【待润色片段】\n{polish}\n"));
-    }
     user.push_str(&format!("【任务】\n{}", ctx.task));
     user
 }

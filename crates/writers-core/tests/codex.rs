@@ -1,6 +1,8 @@
-//! codex 行为测试：迁移、CRUD、注入装配、提案物化、提取解析与 Agent 工具。
+//! codex 行为测试：迁移、CRUD、注入装配、提案入库与物化、提取解析。
 
-use writers_core::commands::codex::{codex_agent_tools, materialize, parse_extract_output};
+use writers_core::commands::codex::{
+    insert_proposal_record, materialize, parse_extract_output, InsertOutcome,
+};
 use writers_core::commands::AppContext;
 use writers_core::shared::dto::{
     BookInput, CodexEntityInput, CodexEntryInput, CodexEventInput, CodexProposalDecision,
@@ -8,6 +10,18 @@ use writers_core::shared::dto::{
 };
 use writers_core::shared::error::AppError;
 use writers_core::store::{codex, Store};
+
+/// 提案入库捷径：走 insert_proposal_record（自动提取写回的同一道闸）。
+fn submit(
+    ctx: &AppContext,
+    book_id: &str,
+    payload: CodexProposalPayload,
+    evidence: &str,
+) -> Result<InsertOutcome, AppError> {
+    ctx.store().with_conn(|conn| {
+        insert_proposal_record(conn, book_id, &payload, evidence, "extract")
+    })
+}
 
 fn ctx_in_memory() -> AppContext {
     AppContext::from_parts(
@@ -307,31 +321,29 @@ fn decide_proposal_confirms_and_discards() {
 /// 确认（物化）时不应再有任何枚举障碍。
 #[test]
 fn proposal_ingestion_validates_and_normalizes() {
-    use writers_core::agent::AgentTool;
-
     let (ctx, book_id, _, _) = fixture();
-    let tool = codex_agent_tools(ctx.store(), 1)
-        .into_iter()
-        .find(|tool| tool.name() == "propose_codex")
-        .expect("propose_codex 工具");
 
     // 中文类别「人物」入库即归一为 character，确认直接成功。
-    let output = tool
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","evidence":"他出场了","type":"entity","category":"人物","name":"陆迟","summary":"男主"}}"#
-        ))
-        .expect("中文类别提案应入库");
-    for proposal in ctx.codex_proposals(&book_id).expect("提案列表") {
-        println!("DEBUG stored payload: {:?}", proposal.payload);
-    }
-    let proposal_id = serde_json::from_str::<serde_json::Value>(&output)
-        .expect("输出 JSON")["proposal_id"]
-        .as_str()
-        .expect("proposal_id")
-        .to_string();
+    let outcome = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::Entity {
+            category: "人物".to_string(),
+            name: "陆迟".to_string(),
+            aliases: vec![],
+            summary: "男主".to_string(),
+            bio: String::new(),
+            chapter: 0,
+        },
+        "他出场了",
+    )
+    .expect("中文类别提案应入库");
+    let InsertOutcome::Inserted(record) = outcome else {
+        panic!("首次入库应返回 Inserted");
+    };
     ctx.decide_codex_proposal(
         &book_id,
-        &proposal_id,
+        &record.id,
         CodexProposalDecision {
             confirmed: true,
             patch: None,
@@ -347,11 +359,20 @@ fn proposal_ingestion_validates_and_normalizes() {
     assert_eq!(lu.category, "character", "中文类别应归一为规范值");
 
     // 未知类别在入库前就拒绝，队列里不出现不合格数据。
-    let err = tool
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","evidence":"门派设定","type":"entity","category":"门派","name":"听风楼","summary":"情报组织"}}"#
-        ))
-        .unwrap_err();
+    let err = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::Entity {
+            category: "门派".to_string(),
+            name: "听风楼".to_string(),
+            aliases: vec![],
+            summary: "情报组织".to_string(),
+            bio: String::new(),
+            chapter: 0,
+        },
+        "门派设定",
+    )
+    .unwrap_err();
     assert!(matches!(err, AppError::Validation(_)));
     assert!(
         ctx.codex_proposals(&book_id)
@@ -363,26 +384,28 @@ fn proposal_ingestion_validates_and_normalizes() {
 
 #[test]
 fn proposal_ingestion_dedupes_pending_duplicates() {
-    use writers_core::agent::AgentTool;
-
     let (ctx, book_id, _, _) = fixture();
-    let tool = codex_agent_tools(ctx.store(), 1)
-        .into_iter()
-        .find(|tool| tool.name() == "propose_codex")
-        .expect("propose_codex 工具");
+    let entity = |name: &str, category: &str, summary: &str| CodexProposalPayload::Entity {
+        category: category.to_string(),
+        name: name.to_string(),
+        aliases: vec![],
+        summary: summary.to_string(),
+        bio: String::new(),
+        chapter: 0,
+    };
 
     // 实体：首次入库，同名（含中文类别变体、空白差异）第二次命中去重回执。
-    tool.call(&format!(
-        r#"{{"book_id":"{book_id}","evidence":"出场了","type":"entity","category":"character","name":"重生者","summary":"外来者"}}"#
-    ))
-    .expect("首次入库");
-    let second = tool
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","evidence":"又出场了","type":"entity","category":"人物","name":" 重生者 ","summary":"另一种描述"}}"#
-        ))
-        .expect("重复提交应返回回执而非报错");
-    let value = serde_json::from_str::<serde_json::Value>(&second).expect("输出 JSON");
-    assert_eq!(value["duplicate"], serde_json::json!(true), "应判重");
+    let outcome = submit(&ctx, &book_id, entity("重生者", "character", "外来者"), "出场了")
+        .expect("首次入库");
+    assert!(matches!(outcome, InsertOutcome::Inserted(_)));
+    let second = submit(
+        &ctx,
+        &book_id,
+        entity(" 重生者 ", "人物", "另一种描述"),
+        "又出场了",
+    )
+    .expect("重复提交应返回回执而非报错");
+    assert!(matches!(second, InsertOutcome::Duplicate(_)), "应判重");
     assert_eq!(
         ctx.codex_proposals(&book_id).expect("提案列表").len(),
         1,
@@ -390,38 +413,38 @@ fn proposal_ingestion_dedupes_pending_duplicates() {
     );
 
     // 条目：同一实体名 + 标题判重，不同标题不拦。
-    tool.call(&format!(
-        r#"{{"book_id":"{book_id}","evidence":"依据","type":"entry","entityName":"重生者","title":"出身","content":"来自平行空间"}}"#
-    ))
-    .expect("条目首次入库");
-    let entry_dup = tool
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","evidence":"依据","type":"entry","entityName":"重生者","title":" 出身 ","content":"换个说法"}}"#
-        ))
+    let entry = |title: &str, content: &str| CodexProposalPayload::Entry {
+        entity_name: "重生者".to_string(),
+        kind: "profile".to_string(),
+        title: title.to_string(),
+        content: content.to_string(),
+        from_chapter: 0,
+    };
+    let outcome = submit(&ctx, &book_id, entry("出身", "来自平行空间"), "依据").expect("条目首次入库");
+    assert!(matches!(outcome, InsertOutcome::Inserted(_)));
+    let entry_dup = submit(&ctx, &book_id, entry(" 出身 ", "换个说法"), "依据")
         .expect("条目重复返回回执");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&entry_dup).expect("输出 JSON")["duplicate"],
-        serde_json::json!(true)
-    );
-    tool.call(&format!(
-        r#"{{"book_id":"{book_id}","evidence":"依据","type":"entry","entityName":"重生者","title":"能力","content":"时间回溯"}}"#
-    ))
-    .expect("不同标题的条目应正常入库");
+    assert!(matches!(entry_dup, InsertOutcome::Duplicate(_)));
+    let outcome = submit(&ctx, &book_id, entry("能力", "时间回溯"), "依据")
+        .expect("不同标题的条目应正常入库");
+    assert!(matches!(outcome, InsertOutcome::Inserted(_)));
 
     // 关系：无序端点对 + 关系描述判重，交换 from/to 也算同一条。
-    tool.call(&format!(
-        r#"{{"book_id":"{book_id}","evidence":"依据","type":"relation","fromName":"重生者","toName":"沈砚","relation":"对手","kind":"hostile"}}"#
-    ))
-    .expect("关系首次入库");
-    let relation_dup = tool
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","evidence":"依据","type":"relation","fromName":"沈砚","toName":"重生者","relation":"对手"}}"#
-        ))
+    let relation = |from: &str, to: &str| CodexProposalPayload::Relation {
+        from_name: from.to_string(),
+        to_name: to.to_string(),
+        relation: "对手".to_string(),
+        kind: "hostile".to_string(),
+        note: String::new(),
+        from_chapter: 0,
+        is_secret: false,
+        evidence: String::new(),
+    };
+    let outcome = submit(&ctx, &book_id, relation("重生者", "沈砚"), "依据").expect("关系首次入库");
+    assert!(matches!(outcome, InsertOutcome::Inserted(_)));
+    let relation_dup = submit(&ctx, &book_id, relation("沈砚", "重生者"), "依据")
         .expect("关系重复返回回执");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&relation_dup).expect("输出 JSON")["duplicate"],
-        serde_json::json!(true)
-    );
+    assert!(matches!(relation_dup, InsertOutcome::Duplicate(_)));
 
     // 队列最终只有 4 条：实体 1 + 条目 2 + 关系 1。
     assert_eq!(
@@ -564,39 +587,60 @@ fn entry_close_proposal_expires_existing_entry() {
 }
 
 #[test]
-fn propose_tool_accepts_entry_interval_and_close() {
+fn entry_interval_and_close_proposals_ingest_and_materialize() {
     let (ctx, book_id, _, _) = fixture();
-    let tool = codex_agent_tools(ctx.store(), 1)
-        .into_iter()
-        .find(|tool| tool.name() == "propose_codex")
-        .expect("propose_codex 工具");
 
     // 条目提案带 fromChapter。
-    tool.call(&format!(
-        r#"{{"book_id":"{book_id}","evidence":"他上大学了","type":"entry","entityName":"沈砚","title":"身份","content":"在校大学生","fromChapter":1}}"#
-    ))
+    let first = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::Entry {
+            entity_name: "沈砚".to_string(),
+            kind: "profile".to_string(),
+            title: "身份".to_string(),
+            content: "在校大学生".to_string(),
+            from_chapter: 1,
+        },
+        "他上大学了",
+    )
     .expect("条目提案入库");
 
     // 条目过期提案。
-    tool.call(&format!(
-        r#"{{"book_id":"{book_id}","evidence":"他毕业了","type":"entry_close","entityName":"沈砚","title":"身份","toChapter":11}}"#
-    ))
+    let second = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::EntryClose {
+            entity_name: "沈砚".to_string(),
+            title: "身份".to_string(),
+            to_chapter: 11,
+        },
+        "他毕业了",
+    )
     .expect("过期提案入库");
 
-    // snake_case 字段别名同样接受。
-    tool.call(&format!(
-        r#"{{"book_id":"{book_id}","evidence":"换了新工作","type":"entry","entity_name":"沈砚","title":"身份","content":"出版社编辑","from_chapter":12}}"#
-    ))
-    .expect("snake_case 条目提案入库");
+    // 换内容的条目提案，fromChapter 再推进。
+    let third = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::Entry {
+            entity_name: "沈砚".to_string(),
+            kind: "profile".to_string(),
+            title: "身份".to_string(),
+            content: "出版社编辑".to_string(),
+            from_chapter: 12,
+        },
+        "换了新工作",
+    )
+    .expect("第二条条目提案入库");
 
-    let proposals = ctx.codex_proposals(&book_id).expect("提案列表");
-    assert_eq!(proposals.len(), 3, "三条提案都应入队");
-
-    // 逐条确认，物化不应报错。
-    for proposal in proposals {
+    let ids = [first, second, third];
+    for outcome in ids {
+        let InsertOutcome::Inserted(record) = outcome else {
+            panic!("三条提案都应入队");
+        };
         ctx.decide_codex_proposal(
             &book_id,
-            &proposal.id,
+            &record.id,
             CodexProposalDecision {
                 confirmed: true,
                 patch: None,
@@ -760,7 +804,7 @@ fn edit_and_delete_proposals_materialize() {
 }
 
 #[test]
-fn edit_delete_tools_submit_and_dedupe() {
+fn edit_delete_proposals_ingest_dedupe_and_materialize() {
     let (ctx, book_id, _, chen_id) = fixture();
     ctx.save_codex_entry(
         &book_id,
@@ -776,35 +820,45 @@ fn edit_delete_tools_submit_and_dedupe() {
         },
     )
     .expect("建条目");
-    let tools = codex_agent_tools(ctx.store(), 1);
-    let edit = tools
-        .into_iter()
-        .find(|tool| tool.name() == "edit_codex")
-        .expect("edit_codex 工具");
-    let delete = codex_agent_tools(ctx.store(), 1)
-        .into_iter()
-        .find(|tool| tool.name() == "delete_codex")
-        .expect("delete_codex 工具");
 
-    // 编辑提案（camelCase）与删除提案。
-    edit.call(&format!(
-        r#"{{"book_id":"{book_id}","evidence":"他毕业了","type":"entry_edit","entityName":"陈默","title":"身份","content":"出版社编辑"}}"#
-    ))
+    // 编辑提案与删除提案入库。
+    let edit = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::EntryEdit {
+            entity_name: "陈默".to_string(),
+            title: "身份".to_string(),
+            new_title: None,
+            kind: None,
+            content: Some("出版社编辑".to_string()),
+        },
+        "他毕业了",
+    )
     .expect("编辑提案入库");
-    delete
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","evidence":"测试冗余实体","type":"entity_delete","name":"沈砚"}}"#
-        ))
-        .expect("删除提案入库");
+    let delete = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::EntityDelete {
+            name: "沈砚".to_string(),
+        },
+        "测试冗余实体",
+    )
+    .expect("删除提案入库");
 
     // 相同的删除提案再次提交 → 去重回执，不重复入队。
-    let output = delete
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","evidence":"又一次","type":"entity_delete","name":"沈砚"}}"#
-        ))
-        .expect("重复删除提案");
-    assert!(output.contains("duplicate"));
+    let duplicate = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::EntityDelete {
+            name: "沈砚".to_string(),
+        },
+        "又一次",
+    )
+    .expect("重复删除提案");
+    assert!(matches!(duplicate, InsertOutcome::Duplicate(_)));
 
+    assert!(matches!(edit, InsertOutcome::Inserted(_)));
+    assert!(matches!(delete, InsertOutcome::Inserted(_)));
     let proposals = ctx.codex_proposals(&book_id).expect("提案列表");
     assert_eq!(proposals.len(), 2, "重复提案应被去重");
 
@@ -854,23 +908,27 @@ fn extract_output_parser_is_lenient() {
 }
 
 #[test]
-fn agent_tools_propose_submits_and_dedupes() {
+fn entity_proposal_marks_duplicate_of_existing() {
     let (ctx, book_id, _, _) = fixture();
-    let tools = codex_agent_tools(ctx.store(), 1);
-    let tool = |name: &str| {
-        tools
-            .iter()
-            .find(|candidate| candidate.name() == name)
-            .expect("工具应已注册")
-    };
 
-    // propose_codex：入队 + 别名去重（陈默已存在，duplicate_of 指向它）。
-    let result = tool("propose_codex")
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","type":"entity","category":"character","name":"老陈","aliases":[],"summary":"重名提案","evidence":"依据"}}"#
-        ))
-        .expect("提案");
-    assert!(result.contains("proposal_id"));
+    // 别名去重：陈默已存在，重名提案入队并标记 duplicate_of 指向它。
+    let outcome = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::Entity {
+            category: "character".to_string(),
+            name: "老陈".to_string(),
+            aliases: vec![],
+            summary: "重名提案".to_string(),
+            bio: String::new(),
+            chapter: 0,
+        },
+        "依据",
+    )
+    .expect("提案");
+    let InsertOutcome::Inserted(record) = outcome else {
+        panic!("首次入库应返回 Inserted");
+    };
     let proposals = ctx.codex_proposals(&book_id).expect("提案列表");
     assert_eq!(proposals.len(), 1);
     let chen = ctx
@@ -884,31 +942,128 @@ fn agent_tools_propose_submits_and_dedupes() {
         Some(chen.id.as_str()),
         "重名提案应标记 duplicate_of"
     );
+    assert_eq!(proposals[0].id, record.id);
 }
 
 #[test]
-fn agent_tools_propose_rejects_invalid_data_at_submit_time() {
+fn invalid_proposal_rejected_at_ingestion_time() {
     let (ctx, book_id, _, _) = fixture();
-    let tools = codex_agent_tools(ctx.store(), 1);
-    let tool = tools
-        .iter()
-        .find(|candidate| candidate.name() == "propose_codex")
-        .expect("工具应已注册");
 
-    // 检验前置：超长简介在工具提交时即被拒绝，报错返回给模型，而非入库物化时才炸。
-    let summary = "一".repeat(42);
-    let error = tool
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","type":"entity","category":"character","name":"沈易真","aliases":[],"summary":"{summary}","evidence":"依据"}}"#
-        ))
-        .expect_err("超长简介应提交失败");
-    assert!(error.to_string().contains("实体简介不能超过 30 字"));
+    // 检验前置：超长简介在入库时即被拒绝，报错返回给调用方，而非确认物化时才炸。
+    let summary = "一".repeat(101);
+    let error = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::Entity {
+            category: "character".to_string(),
+            name: "沈易真".to_string(),
+            aliases: vec![],
+            summary,
+            bio: String::new(),
+            chapter: 0,
+        },
+        "依据",
+    )
+    .expect_err("超长简介应入库失败");
+    assert!(error.to_string().contains("实体简介不能超过 100 字"));
 
     // 合格提案正常入队。
-    let result = tool
-        .call(&format!(
-            r#"{{"book_id":"{book_id}","type":"entity","category":"character","name":"沈易真","aliases":[],"summary":"败家子","evidence":"依据"}}"#
-        ))
-        .expect("合格提案");
-    assert!(result.contains("proposal_id"));
+    let outcome = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::Entity {
+            category: "character".to_string(),
+            name: "沈易真".to_string(),
+            aliases: vec![],
+            summary: "败家子".to_string(),
+            bio: String::new(),
+            chapter: 0,
+        },
+        "依据",
+    )
+    .expect("合格提案");
+    assert!(matches!(outcome, InsertOutcome::Inserted(_)));
+}
+
+#[test]
+fn missing_targets_rejected_at_ingestion_time() {
+    let (ctx, book_id, _, chen_id) = fixture();
+    ctx.save_codex_event(
+        &book_id,
+        CodexEventInput {
+            id: None,
+            entity_id: chen_id,
+            kind: "custom".to_string(),
+            title: "雪夜来访".to_string(),
+            detail: None,
+            chapter_index: None,
+            story_time: None,
+            importance: None,
+        },
+    )
+    .expect("建事件");
+
+    // 删不存在的事件（幻觉标题）：入库即拒绝，不进待确认队列。
+    let error = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::EventDelete {
+            entity_name: "陈默".to_string(),
+            title: "例汤".to_string(),
+        },
+        "",
+    )
+    .expect_err("不存在的事件应入库失败");
+    assert!(error.to_string().contains("没有「例汤」事件"));
+
+    // 删不存在的实体：同样拒绝。
+    let error = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::EntityDelete {
+            name: "不存在的人".to_string(),
+        },
+        "",
+    )
+    .expect_err("不存在的实体应入库失败");
+    assert!(error.to_string().contains("实体「不存在的人」不存在"));
+
+    // 删不存在的有效关系：拒绝。
+    let error = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::RelationDelete {
+            from_name: "沈砚".to_string(),
+            to_name: "陈默".to_string(),
+            relation: "敌对".to_string(),
+        },
+        "",
+    )
+    .expect_err("不存在的关系应入库失败");
+    assert!(error.to_string().contains("没有「敌对」的有效关系"));
+
+    // 合法的删除提案不受影响，正常入队且能确认物化。
+    let outcome = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::EventDelete {
+            entity_name: "陈默".to_string(),
+            title: "雪夜来访".to_string(),
+        },
+        "",
+    )
+    .expect("合法删除提案");
+    assert!(matches!(outcome, InsertOutcome::Inserted(_)));
+    let proposals = ctx.codex_proposals(&book_id).expect("提案列表");
+    assert_eq!(proposals.len(), 1, "被拒绝的提案不应入队");
+    ctx.decide_codex_proposal(
+        &book_id,
+        &proposals[0].id,
+        CodexProposalDecision {
+            confirmed: true,
+            patch: None,
+        },
+    )
+    .expect("确认提案");
+    assert!(ctx.codex_events(&book_id).expect("事件列表").is_empty());
 }

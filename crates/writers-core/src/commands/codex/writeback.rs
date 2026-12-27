@@ -246,6 +246,88 @@ pub fn check_locked(conn: &Connection, book_id: &str, payload: &CodexProposalPay
     }
 }
 
+/// 目标存在性校验：修改/删除类提案的目标必须能定位到（与物化同一坐标）。
+/// 指向不存在目标的提案在入库时拒绝，模型收到报错后可自查现状再重试，
+/// 避免队列里混入确认时必然失败的提案（ADR 0001 检验前置）。
+pub fn check_targets_exist(
+    conn: &Connection,
+    book_id: &str,
+    payload: &CodexProposalPayload,
+) -> AppResult<()> {
+    let hint = "：请先用 get_entity 查现状，确认目标后重试";
+    match payload {
+        CodexProposalPayload::EntityDelete { name } => {
+            if codex::find_entity_by_name(conn, book_id, name)?.is_none() {
+                return Err(AppError::Validation(format!(
+                    "实体「{name}」不存在，无法删除{hint}"
+                )));
+            }
+            Ok(())
+        }
+        CodexProposalPayload::EntryEdit { entity_name, title, .. }
+        | CodexProposalPayload::EntryDelete { entity_name, title } => {
+            let verb = if matches!(payload, CodexProposalPayload::EntryEdit { .. }) {
+                "编辑"
+            } else {
+                "删除"
+            };
+            let entity = codex::find_entity_by_name(conn, book_id, entity_name)?.ok_or_else(|| {
+                AppError::Validation(format!("实体「{entity_name}」不存在，无法{verb}条目{hint}"))
+            })?;
+            if codex::list_open_entries_by_title(conn, book_id, &entity.id, title)?.is_empty() {
+                return Err(AppError::Validation(format!(
+                    "实体「{entity_name}」没有未过期的「{title}」条目可{verb}{hint}"
+                )));
+            }
+            Ok(())
+        }
+        CodexProposalPayload::EventEdit { entity_name, title, .. }
+        | CodexProposalPayload::EventDelete { entity_name, title } => {
+            let verb = if matches!(payload, CodexProposalPayload::EventEdit { .. }) {
+                "编辑"
+            } else {
+                "删除"
+            };
+            let entity = codex::find_entity_by_name(conn, book_id, entity_name)?.ok_or_else(|| {
+                AppError::Validation(format!("实体「{entity_name}」不存在，无法{verb}事件{hint}"))
+            })?;
+            let hit = codex::list_events_by_entity(conn, &entity.id)?
+                .iter()
+                .any(|row| row.title == title.trim());
+            if !hit {
+                return Err(AppError::Validation(format!(
+                    "实体「{entity_name}」没有「{title}」事件可{verb}{hint}"
+                )));
+            }
+            Ok(())
+        }
+        CodexProposalPayload::RelationEdit { from_name, to_name, relation, .. }
+        | CodexProposalPayload::RelationDelete { from_name, to_name, relation } => {
+            let verb = if matches!(payload, CodexProposalPayload::RelationEdit { .. }) {
+                "编辑"
+            } else {
+                "删除"
+            };
+            let from = codex::find_entity_by_name(conn, book_id, from_name)?.ok_or_else(|| {
+                AppError::Validation(format!("实体「{from_name}」不存在，无法{verb}关系{hint}"))
+            })?;
+            let to = codex::find_entity_by_name(conn, book_id, to_name)?.ok_or_else(|| {
+                AppError::Validation(format!("实体「{to_name}」不存在，无法{verb}关系{hint}"))
+            })?;
+            let hit = codex::list_active_between(conn, book_id, &from.id, &to.id)?
+                .iter()
+                .any(|row| row.relation == relation.trim());
+            if !hit {
+                return Err(AppError::Validation(format!(
+                    "「{from_name}」与「{to_name}」之间没有「{relation}」的有效关系可{verb}{hint}"
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 // ---------- 自动入账（带反向操作） ----------
 
 type ReverseOps = Vec<Value>;
@@ -255,10 +337,11 @@ fn reverse_of_insert(kind: &str, new_id: &str) -> Value {
 }
 
 /// 入账一条事实：slot 非空时先记下将被同类替换关闭的旧记录。
+/// `chapter_id` 为 None（草稿提取）时起点与来源章节记空。
 fn post_fact(
     conn: &Connection,
     book_id: &str,
-    chapter_id: &str,
+    chapter_id: Option<&str>,
     payload: &CodexProposalPayload,
     now: &str,
 ) -> AppResult<(String, ReverseOps)> {
@@ -309,9 +392,9 @@ fn post_fact(
             facet: facet.clone(),
             slot: slot.clone(),
             limits: None,
-            from_chapter_id: Some(chapter_id.to_string()),
+            from_chapter_id: chapter_id.map(str::to_string),
             to_chapter_id: None,
-            source_chapter_id: Some(chapter_id.to_string()),
+            source_chapter_id: chapter_id.map(str::to_string),
             evidence: evidence.trim().to_string(),
             origin: "ai".to_string(),
             locked: false,
@@ -642,21 +725,22 @@ pub struct BatchOutcome {
 
 /// 处理一批抽取提案：原句核对 → 屏蔽 → 去重 → 自动入账 / 待确认。
 /// 单条失败只丢弃该条，不毁掉整批。
+/// 自动入账一批提取提案。`source_chapter_id` 为 None（草稿提取）时：
+/// 事实照常入账但起点与来源章节记空，其余章节锚定的类型一律降级为待确认提案。
+/// `content` 是提取来源文本（章节正文或草稿正文），原句核对以它为准。
 pub fn process_extract_batch(
     conn: &Connection,
     book_id: &str,
-    chapter_id: &str,
+    source_chapter_id: Option<&str>,
+    content: &str,
     items: Vec<(CodexProposalPayload, String)>,
 ) -> AppResult<BatchOutcome> {
     let now = now_iso();
     let mut outcome = BatchOutcome { pending: Vec::new(), posted: 0, dropped: 0 };
-    let content = crate::store::chapter::find(conn, chapter_id)?
-        .ok_or_else(|| AppError::NotFound(format!("章节 {chapter_id}")))?
-        .content;
 
     for (payload, evidence) in items {
         // 1. 原句核对。
-        if !verify_evidence(&evidence, &content) {
+        if !verify_evidence(&evidence, content) {
             outcome.dropped += 1;
             continue;
         }
@@ -678,15 +762,23 @@ pub fn process_extract_batch(
             outcome.dropped += 1;
             continue;
         }
-        // 4. 分类处理。
-        let posted = match &payload {
-            CodexProposalPayload::Fact { .. } => Some(post_fact(conn, book_id, chapter_id, &payload, &now)),
-            CodexProposalPayload::State { .. } => Some(post_state(conn, book_id, chapter_id, &payload, &now)),
-            CodexProposalPayload::ThreadBeat { .. } => {
-                Some(post_thread_beat(conn, book_id, chapter_id, &payload, &now))
+        // 4. 分类处理。无来源章节时只有事实能直接入账。
+        let posted = match (&payload, source_chapter_id) {
+            (CodexProposalPayload::Fact { .. }, chapter) => {
+                Some(post_fact(conn, book_id, chapter, &payload, &now))
             }
-            CodexProposalPayload::Summary { .. } => Some(post_summary(conn, book_id, chapter_id, &payload, &now)),
-            CodexProposalPayload::Timeline { .. } => Some(post_timeline(conn, book_id, chapter_id, &payload, &now)),
+            (CodexProposalPayload::State { .. }, Some(chapter)) => {
+                Some(post_state(conn, book_id, chapter, &payload, &now))
+            }
+            (CodexProposalPayload::ThreadBeat { .. }, Some(chapter)) => {
+                Some(post_thread_beat(conn, book_id, chapter, &payload, &now))
+            }
+            (CodexProposalPayload::Summary { .. }, Some(chapter)) => {
+                Some(post_summary(conn, book_id, chapter, &payload, &now))
+            }
+            (CodexProposalPayload::Timeline { .. }, Some(chapter)) => {
+                Some(post_timeline(conn, book_id, chapter, &payload, &now))
+            }
             _ => None,
         };
         match posted {
@@ -696,7 +788,7 @@ pub fn process_extract_batch(
                     &LedgerRecord {
                         id: uuid::Uuid::new_v4().to_string(),
                         book_id: book_id.to_string(),
-                        chapter_id: Some(chapter_id.to_string()),
+                        chapter_id: source_chapter_id.map(str::to_string),
                         proposal_id: None,
                         kind: ledger_kind(&payload).to_string(),
                         summary,
@@ -977,7 +1069,43 @@ pub fn build_chapter_plan_from_output(
         }
     }
 
-    let conflicts = plan_conflicts(
+    // 节拍（beats）：cast 是实体名，按章级 cast 同样的匹配逻辑换成 id；
+    // 匹配不上的名字原样保留，由 validate_beats 剔除并记冲突说明。
+    // 模型没输出 beats 或输出不是数组时存空数组，不报错。
+    let mut beats: Vec<codex::Beat> = Vec::new();
+    for beat_value in value.get("beats").and_then(Value::as_array).into_iter().flatten() {
+        let mut cast = Vec::new();
+        for name in beat_value.get("cast").and_then(Value::as_array).into_iter().flatten() {
+            let Some(name) = name.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let id = match codex::find_entity_by_name(conn, book_id, name)? {
+                Some(entity) => entity.id,
+                None => name.to_string(),
+            };
+            if !cast.contains(&id) {
+                cast.push(id);
+            }
+        }
+        beats.push(codex::Beat {
+            cast,
+            goal: beat_value.get("goal").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+            obstacle: beat_value.get("obstacle").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+            entry_state: beat_value.get("entryState").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+            exit_state: beat_value.get("exitState").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+        });
+    }
+    // 禁令（constraints）：归一校验，不合格报校验错误。
+    let constraints: Vec<String> = value
+        .get("constraints")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    let constraints = codex::validate_constraints(&constraints)?;
+
+    let mut conflicts = plan_conflicts(
         conn,
         book_id,
         chapter_id,
@@ -986,6 +1114,14 @@ pub fn build_chapter_plan_from_output(
         &unmatched_entities,
         &unmatched_threads,
     )?;
+    // 节拍校验：剔除无效实体 id，冲突说明并入 conflicts。
+    let (beats, beat_conflicts) = codex::validate_beats(conn, book_id, &beats)?;
+    for message in beat_conflicts {
+        conflicts.push(json!({
+            "type": "beat_cast_removed",
+            "message": message,
+        }));
+    }
 
     let record = codex::ChapterPlanRecord {
         chapter_id: chapter_id.to_string(),
@@ -997,6 +1133,8 @@ pub fn build_chapter_plan_from_output(
         threads: serde_json::to_string(&thread_ids).unwrap_or_else(|_| "[]".to_string()),
         ending_mood,
         conflicts: serde_json::to_string(&conflicts).unwrap_or_else(|_| "[]".to_string()),
+        beats: serde_json::to_string(&beats).unwrap_or_else(|_| "[]".to_string()),
+        constraints: serde_json::to_string(&constraints).unwrap_or_else(|_| "[]".to_string()),
         updated_at: now_iso(),
     };
     codex::upsert_chapter_plan(conn, &record)?;
@@ -1010,6 +1148,8 @@ pub fn build_chapter_plan_from_output(
         threads: serde_json::from_str(&record.threads).unwrap_or_default(),
         ending_mood: record.ending_mood,
         conflicts: record.conflicts,
+        beats: serde_json::from_str(&record.beats).unwrap_or_default(),
+        constraints: serde_json::from_str(&record.constraints).unwrap_or_default(),
         updated_at: record.updated_at,
     })
 }

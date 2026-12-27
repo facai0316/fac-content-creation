@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Card } from '@astryxdesign/core/Card';
 import { Button } from '@astryxdesign/core/Button';
@@ -21,6 +21,7 @@ import { HeaderDivider } from '../components/HeaderDivider';
 import { countWords, useEditorStore } from '../stores/editorStore';
 import { useUiStore } from '../stores/uiStore';
 import { useStyleStore } from '../stores/styleStore';
+import { useProseRunStore, RUNNING_STATES } from '../stores/proseRunStore';
 import { errorMessage } from '../api/client';
 import { useToast } from '@astryxdesign/core/Toast';
 import { ListPane } from '../layout/ListPane';
@@ -36,7 +37,7 @@ function formatSavedAt(iso: string | null): string {
   ).padStart(2, '0')}`;
 }
 
-/** 「存为样章」：把编辑器选中片段存为本书样章（默认不启用，文风页里开启）。 */
+/** 「存为样章」：把编辑器选中片段存为本书样章（默认不启用，设定集的文风页签里开启）。 */
 function SaveSampleButton({
   bookId,
   chapterId,
@@ -66,7 +67,7 @@ function SaveSampleButton({
           active: false,
         })
           .then(() =>
-            showToast({ body: '已存为样章，到「文风」页启用', type: 'info', uniqueID: 'style-page' }),
+            showToast({ body: '已存为样章，到「设定集」的文风页签启用', type: 'info', uniqueID: 'style-page' }),
           )
           .catch((err: unknown) =>
             showToast({ body: errorMessage(err), type: 'error', uniqueID: 'style-page' }),
@@ -139,6 +140,33 @@ export function WorkbenchPage() {
   /* 选区浮层位置：跟随选区末尾所在行，仅在有选区时非空。 */
   const [quotePop, setQuotePop] = useState<{ top: number; left: number } | null>(
     null,
+  );
+  /* 流水线事件订阅：挂载建立、卸载取消（prose://update / prose://chunk）。 */
+  const subscribeProseRuns = useProseRunStore((state) => state.subscribe);
+  useEffect(() => subscribeProseRuns(), [subscribeProseRuns]);
+  const loadRuns = useProseRunStore((state) => state.loadRuns);
+  const resumeRun = useProseRunStore((state) => state.resume);
+  /* 换章拉取本章运行；已处于推进中的运行恢复推进（刷新/重启后接续）。 */
+  const chapterId = chapter?.id ?? null;
+  useEffect(() => {
+    if (!chapterId) return;
+    void loadRuns(chapterId).then(() => {
+      const runs = useProseRunStore.getState().runsByChapter[chapterId] ?? [];
+      for (const run of runs) {
+        if (RUNNING_STATES.includes(run.state)) {
+          void resumeRun(run.id).catch(() => {
+            // 恢复失败不阻断页面；运行事件到达时会更新状态。
+          });
+        }
+      }
+    });
+  }, [chapterId, loadRuns, resumeRun]);
+  /* 推进中的运行占据本章：编辑器只读，避免未保存的修改覆盖后台写入。 */
+  const chapterRuns = useProseRunStore((state) =>
+    chapter ? state.runsByChapter[chapter.id] : undefined,
+  );
+  const runInProgress = (chapterRuns ?? []).some((run) =>
+    RUNNING_STATES.includes(run.state),
   );
 
   const listLabel = isListCollapsed ? '展开列表' : '收起列表';
@@ -243,7 +271,7 @@ export function WorkbenchPage() {
     body = (
       <EmptyCard
         title="这本书还没有章节"
-        description="新建第一章，就可以开始写正文了。"
+        description="新建第一章，就可以开始写正文了；想法可以先记在「草稿」页。"
         actions={
           <Button
             label="新建第一章"
@@ -288,7 +316,9 @@ export function WorkbenchPage() {
           <Stack className="ws-sub" direction="horizontal" gap={2} vAlign="center">
             <StatusBadge status={chapter.status} />
             <Text type="supporting" color="secondary">
-              自动保存已开启 · 输入后 2 秒落库
+              {runInProgress
+                ? 'AI 正在本章写作，编辑器暂时只读'
+                : '自动保存已开启 · 输入后 2 秒落库'}
             </Text>
           </Stack>
 
@@ -298,6 +328,7 @@ export function WorkbenchPage() {
               aria-label="章节正文"
               value={content}
               placeholder="从第一句开始写。也可以先跟右边说你想写什么。"
+              readOnly={runInProgress}
               onChange={(event) => update(event.target.value)}
               onSelect={(event) => syncSelection(event.currentTarget)}
               onKeyUp={(event) => syncSelection(event.currentTarget)}
