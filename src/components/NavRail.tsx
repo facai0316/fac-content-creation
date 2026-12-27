@@ -4,6 +4,7 @@ import { Bot } from 'lucide-react';
 import {
   ChartBarIcon,
   Cog6ToothIcon,
+  InboxIcon,
   LightBulbIcon,
   MoonIcon,
   Squares2X2Icon,
@@ -11,6 +12,7 @@ import {
   SwatchIcon,
 } from '@heroicons/react/24/outline';
 import { useUiStore } from '../stores/uiStore';
+import { isTaskActive, useTaskStore } from '../stores/taskStore';
 
 const TOP_ITEMS: { to: string; label: string; icon: typeof Squares2X2Icon }[] = [
   { to: '/workbench', label: '工作台', icon: Squares2X2Icon },
@@ -75,6 +77,26 @@ function RailChatToggle() {
   );
 }
 
+/** 后台任务入口：有未结束任务时图标右上角显示提醒点，点开任务抽屉。 */
+function RailTaskToggle() {
+  const isOpen = useUiStore((state) => state.isTaskDrawerOpen);
+  const hasActive = useTaskStore((state) => state.tasks.some(isTaskActive));
+  const label = isOpen ? '收起后台任务' : '查看后台任务';
+  return (
+    <button
+      type="button"
+      className={`rail-item rail-task-toggle${isOpen ? ' is-current' : ''}`}
+      data-label={label}
+      title={label}
+      aria-label={label}
+      aria-expanded={isOpen}
+      onClick={() => useUiStore.getState().toggleTaskDrawer()}>
+      <Icon icon={InboxIcon} size="sm" color="inherit" />
+      {hasActive ? <span className="rail-dot" aria-hidden="true" /> : null}
+    </button>
+  );
+}
+
 /** 右侧深色导航轨：主导航 + 底部对话开合、设置与深浅色切换；选书入口在顶栏。 */
 export function NavRail() {
   return (
@@ -84,6 +106,9 @@ export function NavRail() {
       ))}
 
       <div className="rail-spacer" />
+
+      <RailTaskToggle />
+      <div className="rail-sep" />
 
       <RailChatToggle />
       <div className="rail-sep" />

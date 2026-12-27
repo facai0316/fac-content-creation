@@ -11,6 +11,8 @@ import {
   NewBookDialog,
 } from '../components/BookDialogs';
 import { ChatPane } from './ChatPane';
+import { TaskDrawer } from '../components/TaskDrawer';
+import { useTaskStore } from '../stores/taskStore';
 import {
   selectSelectedChapter,
   useWorkspaceStore,
@@ -56,6 +58,13 @@ export function AppShell() {
     void useWorkspaceStore.getState().bootstrap();
   }, []);
 
+  /* 后台任务登记表：订阅状态变化，并拉一次补齐订阅建立前的任务。 */
+  useEffect(() => {
+    const unsubscribe = useTaskStore.getState().subscribe();
+    void useTaskStore.getState().load();
+    return unsubscribe;
+  }, []);
+
   /* 点浮层外面就收起选书；触发器本身也算内部，否则同一次点击会立刻关掉。 */
   useEffect(() => {
     if (!isBookDropOpen) return;
@@ -92,6 +101,8 @@ export function AppShell() {
       </Stack>
 
       {isBookDropOpen ? <BookDrop /> : null}
+
+      <TaskDrawer />
 
       <NewBookDialog
         isOpen={isNewBookOpen}

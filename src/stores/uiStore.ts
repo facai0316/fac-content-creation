@@ -46,6 +46,10 @@ type UiState = {
   clearDraftDiscuss: () => void;
   /** 待处理的设定集「新建」请求；对应页签消费后置回 null。 */
   codexAddSignal: CodexAddSignal | null;
+  /** 后台任务抽屉（导航轨底部的消息图标点开）。 */
+  isTaskDrawerOpen: boolean;
+  toggleTaskDrawer: () => void;
+  closeTaskDrawer: () => void;
   requestCodexAdd: (signal: CodexAddSignal) => void;
   consumeCodexAdd: () => void;
   toggleBookDrop: () => void;
@@ -83,6 +87,9 @@ export const useUiStore = create<UiState>()((set) => ({
   codexAddSignal: null,
   requestCodexAdd: (signal) => set({ codexAddSignal: signal }),
   consumeCodexAdd: () => set({ codexAddSignal: null }),
+  isTaskDrawerOpen: false,
+  toggleTaskDrawer: () => set((state) => ({ isTaskDrawerOpen: !state.isTaskDrawerOpen })),
+  closeTaskDrawer: () => set({ isTaskDrawerOpen: false }),
   toggleBookDrop: () =>
     set((state) => ({ isBookDropOpen: !state.isBookDropOpen })),
   closeBookDrop: () => set({ isBookDropOpen: false }),
