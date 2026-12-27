@@ -44,7 +44,7 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import type { Book, Chapter, ProviderWithModels } from '../api/types';
-import { api, errorMessage } from '../api/client';
+import { api } from '../api/client';
 import { useEditorStore, countWords } from '../stores/editorStore';
 import type { ChapterQuote, DraftQuote } from '../stores/editorStore';
 import { draftLabel, useDraftStore } from '../stores/draftStore';
@@ -60,10 +60,11 @@ import {
   type ChatStep,
 } from '../hooks/useChat';
 import { GenerationCardView } from './GenerationCardView';
+import { SegmentCardView } from './SegmentCardView';
 import { ProseRunView } from './ProseRunView';
 import { useToast } from '@astryxdesign/core/Toast';
 
-/* composer 模式：讨论走 Agent（改写卡在讨论里提交）；日常/偷懒/全托三个
+/* composer 模式：讨论走 Agent（改写卡在讨论里提交）；日常/偷懒/全能三个
    写作模式直接启动对应档位的流水线，不经过 Agent（ADR 0007）。
    模式选择持久化到 localStorage，重进工作台保持上次的档位。 */
 type ComposerMode = 'discuss' | 'daily' | 'lazy' | 'auto';
@@ -72,7 +73,7 @@ const COMPOSER_MODES: { value: ComposerMode; label: string }[] = [
   { value: 'discuss', label: '讨论' },
   { value: 'daily', label: '日常' },
   { value: 'lazy', label: '偷懒' },
-  { value: 'auto', label: '全托' },
+  { value: 'auto', label: '全能' },
 ];
 
 /* 模式选择的持久化键。 */
@@ -325,18 +326,24 @@ function CopyMessageButton({ content }: { content: string }) {
   );
 }
 
-/** 助手消息正文：过程条 + 气泡卡片 + 提交卡。
+/** 助手消息正文：过程条 + 气泡卡片 + 提交卡（segment 合并卡走 SegmentCardView）。
     码字动作的正文与卡片同文，气泡隐藏避免重复展示。 */
 function AssistantBody({
   message,
   onConfirmCard,
   onDiscardCard,
   onContinue,
+  onSegmentInsert,
+  onSegmentDiscard,
+  onSegmentContinue,
 }: {
   message: ChatMessageModel;
   onConfirmCard: (messageId: string, cardIndex: number) => void;
   onDiscardCard: (messageId: string, cardIndex: number) => void;
   onContinue: () => void;
+  onSegmentInsert: (messageId: string, index: number | null) => void;
+  onSegmentDiscard: (messageId: string, index: number) => void;
+  onSegmentContinue: (messageId: string) => void;
 }) {
   const cards = message.cards ?? [];
   const duplicatedByCard = cards.some((card) => card.text === message.content);
@@ -392,14 +399,25 @@ function AssistantBody({
         </Stack>
       ) : null}
 
-      {cards.map((card, index) => (
-        <GenerationCardView
-          key={`${index}-${card.kind}`}
-          card={card}
-          onConfirm={() => onConfirmCard(message.id, index)}
-          onDiscard={() => onDiscardCard(message.id, index)}
-        />
-      ))}
+      {cards.map((card, index) =>
+        card.kind === 'segment' ? (
+          <SegmentCardView
+            key={`segment-${card.sessionId ?? index}`}
+            card={card}
+            messageStreaming={Boolean(message.streaming)}
+            onInsert={(segmentIndex) => onSegmentInsert(message.id, segmentIndex)}
+            onDiscard={(segmentIndex) => onSegmentDiscard(message.id, segmentIndex)}
+            onContinue={() => onSegmentContinue(message.id)}
+          />
+        ) : (
+          <GenerationCardView
+            key={`${index}-${card.kind}`}
+            card={card}
+            onConfirm={() => onConfirmCard(message.id, index)}
+            onDiscard={() => onDiscardCard(message.id, index)}
+          />
+        ),
+      )}
     </Stack>
   );
 }
@@ -429,6 +447,9 @@ export function ChatPanel({
     stop,
     confirmCard,
     discardCard,
+    continueSegment,
+    discardSegment,
+    insertSegment,
     startNewConversation,
   } = useChat({
     book,
@@ -626,9 +647,15 @@ export function ChatPanel({
     showToast,
   ]);
 
-  // 三个写作模式的启动：日常档打样（选区优先，否则取正文最后一个非空段落），
-  // 偷懒/全托不打样。同一章已有未结束的运行时后端会拒绝，错误弹 Toast。
-  const startWriting = (tier: 'daily' | 'lazy' | 'auto', intent: string) => {
+  // 三个写作模式：走与讨论同一个 Agent（全能能力集），差异留给后续迭代。
+  // 三档当前行为一致：由 Agent 决定检索、续写/改写与设定提案，正文经提交卡确认入稿。
+  /* 写作三档与讨论走同一个 Agent：正文引用、草稿引用随消息一起发给模型。 */
+  const startWriting = (
+    tier: 'daily' | 'lazy' | 'auto',
+    intent: string,
+    quote: ChapterQuote | null,
+    draftQuotes: DraftQuote[],
+  ) => {
     if (!chapter) {
       showToast({ body: '先在正文区新建一章，再启动写作', type: 'error', uniqueID: 'prose-start' });
       return;
@@ -637,29 +664,7 @@ export function ChatPanel({
       showToast({ body: 'Agent 还在回复，等这轮结束后再启动写作', type: 'error', uniqueID: 'prose-start' });
       return;
     }
-    // 日常档打样：编辑器有选区用选区文本，否则取正文最后一个非空段落。
-    const lastParagraph =
-      chapterContent
-        .split('\n')
-        .filter((line) => line.trim())
-        .at(-1) ?? null;
-    const sample = tier === 'daily' ? (selection.trim() || lastParagraph || null) : null;
-    void useProseRunStore
-      .getState()
-      .start({
-        bookId: book.id,
-        chapterId: chapter.id,
-        tier,
-        sample,
-        intent: intent || null,
-        chapterContent,
-      })
-      .then(() => {
-        // 启动成功：编辑器进入只读（联动在工作台页面按运行状态计算）。
-      })
-      .catch((error: unknown) => {
-        showToast({ body: errorMessage(error), type: 'error', uniqueID: 'prose-start' });
-      });
+    void send(intent, modelId, quote, draftQuotes, thinkingEffort, tier);
   };
 
   const emptyState = !chapter ? (
@@ -739,11 +744,7 @@ export function ChatPanel({
                 ? '先新建一章'
                 : mode === 'discuss'
                   ? '问点什么，或直接说你想怎么写…'
-                  : mode === 'daily'
-                    ? '写完一段后发送：AI 给出几个走向，你选一个，它接着写'
-                    : mode === 'lazy'
-                      ? '说说这一章的要求，也可以留空直接发送；AI 会写完整章，每一拍等你选走向'
-                      : '说说这一章的要求，也可以留空直接发送；AI 会不停顿地写完整章'
+                  : '说说这一章的要求，也可以留空直接发送；Agent 会查设定、续写并在提交卡里给你确认'
             }
             isDisabled={!chapter}
             isStopShown={isStreaming}
@@ -754,16 +755,13 @@ export function ChatPanel({
               // 讨论模式：必须有输入或引用；三个写作模式的输入是「本章的要求」，可以为空。
               if (!prompt && mode === 'discuss' && !hasQuote) return;
               setInput('');
-              // 三个写作模式不经过 Agent：正文引用、草稿引用不参与发送，发送前清空。
-              const startRun = mode !== 'discuss';
-              if (startRun) {
-                clearQuote();
-                clearDraftQuote();
-                void startWriting(mode, prompt);
-                return;
-              }
+              // 发送后清空输入框和引用徽标；引用内容已随消息发出。
               clearQuote();
               clearDraftQuote();
+              if (mode !== 'discuss') {
+                startWriting(mode, prompt, quote, draftQuotes);
+                return;
+              }
               void send(prompt, modelId, quote, draftQuotes, thinkingEffort);
             }}
             headerActions={
@@ -961,6 +959,11 @@ export function ChatPanel({
                   onDiscardCard={discardCard}
                   onContinue={() =>
                     void send('请继续', modelId, null, null, thinkingEffort)
+                  }
+                  onSegmentInsert={(messageId, index) => insertSegment(messageId, index)}
+                  onSegmentDiscard={(messageId, index) => discardSegment(messageId, index)}
+                  onSegmentContinue={(messageId) =>
+                    continueSegment(messageId, modelId, thinkingEffort)
                   }
                 />
               </ChatMessage>

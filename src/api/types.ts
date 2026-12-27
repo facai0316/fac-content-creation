@@ -113,14 +113,61 @@ export interface AppInfo {
   platform: string;
 }
 
+/** 后台任务状态：queued/running 未结束，succeeded/failed 已结束。 */
+export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed';
+
+/** 后台任务登记表里的一条（后端 BackgroundTaskDto）。 */
+export interface BackgroundTask {
+  id: string;
+  /** 任务种类：extract_chapter / extract_draft。 */
+  kind: string;
+  /** 给作者看的任务名，如「提取设定：第 3 章 雪夜来客」。 */
+  label: string;
+  status: TaskStatus;
+  /** 进度百分比 0-100；无法度量进度的任务为 null（按不确定进度展示）。 */
+  progress: number | null;
+  /** 当前阶段或结果的说明文字。 */
+  message: string | null;
+  /** 失败原因，仅 failed 状态携带。 */
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
 export interface ChatTurn {
   role: 'user' | 'assistant';
   content: string;
 }
 
-/** 改写提交卡载荷：模型通过工具提交正文，作者确认后才进稿件。 */
+/** 分段清单项：偷懒模式 plan_segments 的每段目标（index 从 1 连续编号）。 */
+export interface SegmentPlanItem {
+  index: number;
+  goal: string;
+  isClosing?: boolean;
+}
+
+/** segment 合并卡里的单段状态。 */
+export interface SegmentSegmentState {
+  index: number;
+  text: string;
+  status: 'generating' | 'ready' | 'inserted' | 'discarded';
+  isTruncated?: boolean;
+}
+
+/** 偷懒模式分段会话状态：前端每轮请求带入，后端无状态。 */
+export interface SegmentSessionState {
+  /** 会话 ID：多轮共用，也是合并卡的 cardId。 */
+  sessionId?: string | null;
+  plan: SegmentPlanItem[];
+  segments: { index: number; text: string }[];
+  /** 本轮要写的段 index；null 表示本轮是排段轮。 */
+  writeIndex?: number | null;
+}
+
+/** 提交卡载荷：模型通过工具提交正文，作者确认后才进稿件。
+    segment 是偷懒模式的合并卡（多轮共用同一 sessionId）。 */
 export interface GenerationCardPayload {
-  kind: 'rewrite';
+  kind: 'rewrite' | 'continue' | 'segment';
   text: string;
   /** 改写锚点：正文里被替换的原文片段；按行/整章定位时为空。 */
   anchor?: string | null;
@@ -130,13 +177,24 @@ export interface GenerationCardPayload {
   endLine?: number | null;
   /** 整章替换：text 为整章新正文，确认后覆盖当前草稿。 */
   wholeChapter?: boolean;
+  /** segment 卡：分段会话 ID（多轮共用）。 */
+  sessionId?: string | null;
+  /** segment 卡：本轮写出的段序号。 */
+  segmentIndex?: number | null;
+  /** segment 卡：分段清单（排段轮携带完整清单；写段轮可带调整后的清单）。 */
+  plan?: SegmentPlanItem[] | null;
+  /** segment 卡：本段正文超过 500 字被后端截断。 */
+  isTruncated?: boolean | null;
 }
 
 /** 前端侧卡片：带确认状态，随消息持久化。
-    streaming = 卡片正文仍在流式生成（text 是部分正文，确认按钮隐藏）。 */
+    streaming = 卡片正文仍在流式生成（text 是部分正文，确认按钮隐藏）。
+    segment 合并卡额外持有分段会话状态（segments 按 index 累计）。 */
 export interface GenerationCard extends GenerationCardPayload {
   status: 'pending' | 'inserted' | 'discarded';
   streaming?: boolean;
+  /** segment 合并卡：已生成各段（含状态）。 */
+  segments?: SegmentSegmentState[];
 }
 
 /** react 工具循环里的一次思考/工具调用/卡片，展示为消息内过程条或提交卡。
@@ -164,6 +222,10 @@ export interface GenerationRequest {
   history: ChatTurn[];
   /** 思考档位：缺省跟随模型默认；off/low/medium/high 由前端选择器下发。 */
   thinkingEffort?: 'off' | 'low' | 'medium' | 'high' | null;
+  /** 生成动作：缺省为讨论；写作三档差异见各模式（lazy = 分段接力）。 */
+  action?: 'discuss' | 'daily' | 'lazy' | 'auto' | null;
+  /** 偷懒模式分段会话状态：前端每轮带入，仅 action = lazy 时有意义。 */
+  segmentSession?: SegmentSessionState | null;
 }
 
 export interface GenerationResult {
@@ -748,8 +810,11 @@ export interface CodexThreadInput {
 }
 
 export interface CodexTimeline {
-  chapterId: string;
+  /** 对应章节；预埋行（章节尚不存在）为 null。 */
+  chapterId: string | null;
   bookId: string;
+  /** 章号（从 1 起）。 */
+  chapterNo: number;
   storyTime: string;
   /** JSON 数组原文（事件项结构沿用旧事件字段）。 */
   events: string;
@@ -758,7 +823,10 @@ export interface CodexTimeline {
 }
 
 export interface CodexTimelineInput {
-  chapterId: string;
+  /** 对应章节 id；预埋行传 null 并给 chapterNo。 */
+  chapterId?: string | null;
+  /** 预埋行的章号；有 chapterId 时忽略。 */
+  chapterNo?: number | null;
   storyTime?: string | null;
   /** JSON 数组原文；为空表示清空或保持（由调用方决定）。 */
   events?: string | null;

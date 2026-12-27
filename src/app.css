@@ -169,6 +169,47 @@ body {
   margin: var(--spacing-1) 0;
 }
 
+/* 后台任务提醒点：有未结束任务时钉在图标按钮右上角，颜色取轨道的亮色图标色。 */
+.rail-dot {
+  position: absolute;
+  top: var(--spacing-1);
+  right: var(--spacing-1);
+  width: var(--spacing-1-5);
+  height: var(--spacing-1-5);
+  border-radius: var(--radius-full);
+  background: var(--color-appbar-icon);
+  animation: rail-dot-pulse 1.6s var(--ease-standard) infinite;
+}
+
+@keyframes rail-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-dot {
+    animation: none;
+  }
+}
+
+/* 后台任务抽屉：不做贴边全高的面板（会盖住导航栏、压掉窗口圆角），
+   改成离窗口上、右、下三边各 8px 的浮动圆角卡片；标题栏的关闭按钮、Esc
+   或点击卡片外的区域都能关闭。 */
+dialog.astryx-drawer:has(.task-drawer) {
+  inset: var(--spacing-2) var(--spacing-2) var(--spacing-2) auto;
+  height: auto;
+  max-height: none;
+  margin: 0;
+  border-radius: var(--radius-container);
+  box-shadow: var(--shadow-high);
+  overflow: hidden;
+}
+
 .rail-spacer {
   flex: 1;
 }
@@ -1413,6 +1454,91 @@ body {
 .gen-card--rewrite {
   --_gen-hue-5: var(--semi-violet-5);
   --_gen-hue-6: var(--semi-violet-6);
+}
+
+/* 分段合并卡：与选书器/草稿编辑区同一主题色约定——
+   浅色 semi-violet-2 30%，深色 semi-orange-2 30%，单层透明度叠色。 */
+.gen-card--segment {
+  background: light-dark(
+    color-mix(in srgb, rgba(var(--semi-violet-2), 0.3), var(--color-neutral)),
+    color-mix(in srgb, rgba(var(--semi-orange-2), 0.3), var(--color-neutral))
+  );
+}
+
+/* 分段卡内每段区块：独立圆角底块，蓝绿/紫粉斑马纹相间便于区分相邻两段。
+   浅色蓝、绿交替（-4 30%）；深色紫、粉交替（-3 50%）。 */
+.gen-card--segment .gen-card-seg {
+  padding: var(--spacing-2) var(--spacing-3);
+  border-radius: var(--radius-container);
+  background: light-dark(
+    color-mix(in srgb, rgba(var(--semi-blue-4), 0.3), transparent),
+    color-mix(in srgb, rgba(var(--semi-purple-3), 0.5), transparent)
+  );
+}
+.gen-card--segment .gen-card-seg--alt {
+  background: light-dark(
+    color-mix(in srgb, rgba(var(--semi-green-4), 0.3), transparent),
+    color-mix(in srgb, rgba(var(--semi-pink-3), 0.5), transparent)
+  );
+}
+
+/* 段头行：左右加大内边距，下缘分隔线；线与下方内容的间隙用外边距拉开。 */
+.gen-card--segment .gen-card-seg-head {
+  padding-inline: var(--spacing-2);
+  padding-block-end: var(--spacing-1);
+  margin-block-end: var(--spacing-2);
+  border-block-end: 1px solid color-mix(in srgb, var(--color-border), transparent 30%);
+}
+
+/* 段内「计划」「正文」小徽标：主题文本色的中性淡底胶囊。 */
+.gen-card-seg-tag {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  background: color-mix(in srgb, var(--color-text-secondary), transparent 90%);
+  border: 1px solid color-mix(in srgb, var(--color-text-secondary), transparent 75%);
+}
+
+/* 正文行：与上方计划行之间额外拉开一档间距。 */
+.gen-card--segment .gen-card-seg-text-row {
+  margin-block-start: var(--spacing-1);
+}
+
+/* 正文行让 Markdown 撑满徽标右侧的剩余宽度。 */
+.gen-card-seg-body {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 分段卡底栏动作按钮：按比例铺满一行（三键 4/3/3，两键 7/3）。
+   flex-basis 归零让按钮严格按比例分宽，而不是按内容宽分配。 */
+.gen-card--segment .gen-card-footer {
+  width: 100%;
+}
+.gen-card--segment .gen-card-footer .gen-card-btn-main {
+  flex: 4 1 0;
+}
+.gen-card--segment .gen-card-footer .gen-card-btn-rest {
+  flex: 3 1 0;
+}
+.gen-card--segment .gen-card-footer--two .gen-card-btn-main {
+  flex: 7 1 0;
+}
+
+/* 徽标同系主色：浅色 violet、深色 orange（文字取浅档 -3 保证暗底上可读）。 */
+.gen-card--segment .gen-card-badge {
+  color: light-dark(rgba(var(--semi-violet-6), 1), rgba(var(--semi-orange-3), 1));
+  background: light-dark(
+    color-mix(in srgb, rgba(var(--semi-violet-5), 0.14), transparent),
+    color-mix(in srgb, rgba(var(--semi-orange-5), 0.2), transparent)
+  );
+  border-color: light-dark(
+    color-mix(in srgb, rgba(var(--semi-violet-6), 0.4), transparent),
+    color-mix(in srgb, rgba(var(--semi-orange-4), 0.5), transparent)
+  );
 }
 
 /* 流式生成中的卡片：徽标呼吸闪烁，提示正文还在增长、按钮未出现是常态。 */

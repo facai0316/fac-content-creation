@@ -11,6 +11,7 @@ import { listen } from '@tauri-apps/api/event';
 import type {
   AgentStep,
   AppInfo,
+  BackgroundTask,
   Book,
   BookInput,
   Chapter,
@@ -206,6 +207,8 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 
 const tauriApi = {
   appInfo: () => call<AppInfo>('app_info'),
+  /** 后台任务登记表，新的在前。 */
+  listBackgroundTasks: () => call<BackgroundTask[]>('list_background_tasks'),
   listProviders: () => call<ProviderWithModels[]>('list_providers'),
   saveProvider: (input: ProviderInput) =>
     call<Provider>('save_provider', { input }),
@@ -827,6 +830,8 @@ const mockApi: typeof tauriApi = {
     dbPath: 'localStorage://writers-studio.mock.v1',
     platform: 'browser',
   }),
+  // 浏览器预览没有后端，登记表恒为空。
+  listBackgroundTasks: async () => [],
   listProviders: async () => loadMock().providers,
   saveProvider: async (input) => {
     const db = loadMock();

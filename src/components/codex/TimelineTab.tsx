@@ -21,7 +21,7 @@ function TimelineRow({ row }: { row: CodexTimeline }) {
   const saveTimeline = useChapterPlanStore((state) => state.saveTimeline);
   const showToast = useToast();
 
-  const chapter = chapters.find((item) => item.id === row.chapterId);
+  const chapter = row.chapterId ? chapters.find((item) => item.id === row.chapterId) : undefined;
   const [storyTime, setStoryTime] = useState(row.storyTime);
   // events 是 JSON 数组原文；编辑时用「、」分隔的纯文本，保存时转回数组。
   const [eventsText, setEventsText] = useState(
@@ -43,6 +43,7 @@ function TimelineRow({ row }: { row: CodexTimeline }) {
     try {
       await saveTimeline(book.id, {
         chapterId: row.chapterId,
+        chapterNo: row.chapterId ? undefined : row.chapterNo,
         storyTime,
         events: JSON.stringify(
           eventsText
@@ -63,7 +64,8 @@ function TimelineRow({ row }: { row: CodexTimeline }) {
     <Stack className="codex-card ledger-row" direction="vertical" gap={1}>
       <Stack direction="horizontal" gap={1.5} vAlign="center" hAlign="between">
         <Text type="label" color="secondary">
-          第 {(chapter?.orderIndex ?? 0) + 1} 章{chapter ? ` · ${chapter.title}` : ''}
+          第 {chapter ? chapter.orderIndex + 1 : row.chapterNo} 章
+          {chapter ? ` · ${chapter.title}` : ' · 预埋'}
         </Text>
         <Button
           label={dirty ? '保存' : '已保存'}
@@ -115,12 +117,8 @@ export function TimelineTab() {
   const chapters = useWorkspaceStore((state) => state.chapters);
   const timeline = useChapterPlanStore((state) => state.timeline);
 
-  // 有章节的行按章节顺序排；没有对应章节的孤儿记录排最后。
-  const ordered = [...timeline].sort((a, b) => {
-    const orderA = chapters.findIndex((chapter) => chapter.id === a.chapterId);
-    const orderB = chapters.findIndex((chapter) => chapter.id === b.chapterId);
-    return (orderA < 0 ? 999 : orderA) - (orderB < 0 ? 999 : orderB);
-  });
+  // 按章号排列：后端已把已有章节的行同步成当前章序，预埋行保留写作时的章号。
+  const ordered = [...timeline].sort((a, b) => a.chapterNo - b.chapterNo);
 
   if (ordered.length === 0) {
     return (
@@ -133,7 +131,7 @@ export function TimelineTab() {
   return (
     <Stack direction="vertical" gap={1.5}>
       {ordered.map((row) => (
-        <TimelineRow key={row.chapterId} row={row} />
+        <TimelineRow key={row.chapterId ?? `planted-${row.chapterNo}`} row={row} />
       ))}
     </Stack>
   );

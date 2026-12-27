@@ -49,7 +49,8 @@ function rewriteTargeting(card: GenerationCard): {
   };
 }
 
-/** 续写/改写提交卡：毛玻璃气泡 + 类型徽标，作者点确认才把正文写进稿件。 */
+/** 续写/改写提交卡：毛玻璃气泡 + 类型徽标，作者点确认才把正文写进稿件。
+    segment 合并卡走独立的 SegmentCardView，这里只处理续写/改写两种。 */
 export function GenerationCardView({
   card,
   onConfirm,
@@ -59,7 +60,7 @@ export function GenerationCardView({
   onConfirm: () => void;
   onDiscard: () => void;
 }) {
-  const meta = CARD_META[card.kind];
+  const meta = card.kind === 'rewrite' ? CARD_META.rewrite : CARD_META.continue;
   const rewrite = card.kind === 'rewrite' ? rewriteTargeting(card) : null;
   const confirmLabel = rewrite ? rewrite.confirmLabel : '插入正文';
   const isStreaming = Boolean(card.streaming) && card.status === 'pending';

@@ -10,6 +10,9 @@ import type {
   ChatTurn,
   CodexExtractResult,
   GenerationCard,
+  GenerationResult,
+  SegmentSegmentState,
+  SegmentSessionState,
 } from '../api/types';
 
 export interface GenerationErrorInfo {
@@ -230,8 +233,69 @@ export async function extractCodex(
   return result;
 }
 
+/** segment 合并卡：按 sessionId 找到目标卡（无则新建），把清单/分段事件合并进去。
+    isFinal（终卡）定型该段为 ready 并可携带调整后的清单；流式预览置 generating。 */
+function mergeSegmentCard(
+  message: ChatMessage,
+  payload: NonNullable<AgentStep['card']>,
+  isFinal: boolean,
+): ChatMessage {
+  const cards = message.cards ?? [];
+  const index = cards.findIndex(
+    (card) =>
+      card.kind === 'segment' && (!payload.sessionId || card.sessionId === payload.sessionId),
+  );
+  const base: GenerationCard =
+    index >= 0
+      ? cards[index]
+      : {
+          kind: 'segment',
+          text: '',
+          status: 'pending',
+          sessionId: payload.sessionId ?? undefined,
+          segments: [],
+        };
+  const plan = isFinal && payload.plan?.length ? payload.plan : base.plan;
+  const segments = [...(base.segments ?? [])];
+  if (payload.segmentIndex != null) {
+    const position = segments.findIndex((segment) => segment.index === payload.segmentIndex);
+    const next: SegmentSegmentState = {
+      index: payload.segmentIndex,
+      text: payload.text ?? '',
+      status: isFinal ? 'ready' : 'generating',
+      isTruncated: payload.isTruncated ?? undefined,
+    };
+    if (position >= 0) {
+      // 已作废的段不被流式事件拉回 generating。
+      const status =
+        !isFinal && segments[position].status === 'discarded' ? 'discarded' : next.status;
+      segments[position] = { ...segments[position], ...next, status };
+    } else {
+      segments.push(next);
+    }
+    segments.sort((a, b) => a.index - b.index);
+  }
+  const card: GenerationCard = {
+    ...base,
+    kind: 'segment',
+    text: '',
+    plan,
+    segments,
+    streaming: !isFinal,
+    status: 'pending',
+  };
+  return {
+    ...message,
+    cards: index >= 0 ? cards.map((item, i) => (i === index ? card : item)) : [...cards, card],
+  };
+}
+
 /** 把一步过程事件应用到消息上（纯函数，供批量刷新循环使用）。 */
 function applyStep(message: ChatMessage, step: AgentStep): ChatMessage {
+  // segment 合并卡：多轮共用同一 sessionId，清单与分段按事件增量合并。
+  if (step.card?.kind === 'segment' && (step.kind === 'card_delta' || step.kind === 'card')) {
+    return mergeSegmentCard(message, step.card, step.kind === 'card');
+  }
   // 卡片正文流式预览：text 是截至目前累计的部分正文，原地替换最后一张
   // streaming 卡；尚未出现流式卡（或已定型）时新开一张。
   if (step.kind === 'card_delta' && step.card) {
@@ -449,6 +513,193 @@ export function useChat({
     }
   }, [messagesKey, messages, book?.id, chapter?.id]);
 
+  /** 找到消息里的 segment 合并卡。 */
+  const segmentCardOf = useCallback((messageId: string): GenerationCard | null => {
+    const message = messagesRef.current.find((item) => item.id === messageId);
+    return message?.cards?.find((item) => item.kind === 'segment') ?? null;
+  }, []);
+
+  /** 这条助手消息之前最近一条用户消息（含引用块），作为写段轮的唯一历史。 */
+  const originalUserTurn = useCallback((messageId: string): ChatTurn[] => {
+    const list = messagesRef.current;
+    const position = list.findIndex((item) => item.id === messageId);
+    for (let index = position - 1; index >= 0; index -= 1) {
+      const message = list[index];
+      if (message.role !== 'user') continue;
+      const content =
+        composeDraftBlocks((message.draftQuotes ?? []).filter((draft) => draft.text.trim())) +
+        (message.quote ? composeQuoteBlock(message.quote) : '') +
+        message.content;
+      if (content.trim()) return [{ role: 'user', content }];
+    }
+    return [];
+  }, []);
+
+  /** 分段接力收尾：定型卡片与思考行；中断留下的 generating 段按有无文本
+      归为 ready（保留可插入/重写）或 discarded。 */
+  const finalizeSegmentMessage = useCallback((assistantId: string, exhausted: boolean) => {
+    generationRef.current = null;
+    setIsStreaming(false);
+    flushStreamBuffer();
+    setMessages((prev) =>
+      prev.map((message) =>
+        message.id === assistantId
+          ? {
+              ...message,
+              streaming: false,
+              exhausted: message.exhausted || exhausted,
+              steps: message.steps?.map((step) =>
+                step.kind === 'thinking' ? { ...step, running: false } : step,
+              ),
+              cards: message.cards?.map((card) => {
+                const next = card.streaming ? { ...card, streaming: false } : card;
+                if (next.kind === 'segment' && next.segments) {
+                  return {
+                    ...next,
+                    segments: next.segments.map((segment) => {
+                      if (segment.status !== 'generating') return segment;
+                      return segment.text.trim()
+                        ? { ...segment, status: 'ready' }
+                        : { ...segment, status: 'discarded' };
+                    }),
+                  };
+                }
+                return next;
+              }),
+            }
+          : message,
+      ),
+    );
+  }, [flushStreamBuffer]);
+
+  /** 偷懒模式分段接力：第一轮排段（或从给定 writeIndex 直接写段），之后每轮
+      写一段自动续写，直到收尾段/取消/出错/无产出。所有轮次的卡片事件都合并
+      到 assistantId 这一条消息上；中间轮不进对话历史（只保留最初的用户消息）。 */
+  const runSegmentRounds = useCallback(
+    async (opts: {
+      assistantId: string;
+      modelId?: string | null;
+      thinkingEffort?: 'off' | 'low' | 'medium' | 'high' | null;
+      /** 最初的用户消息（含引用块），写段轮作为唯一历史。 */
+      history: ChatTurn[];
+      /** 第一轮的任务指令（排段轮）；写段轮留空由后端按段序生成。 */
+      prompt: string;
+      session: SegmentSessionState;
+    }) => {
+      if (!book || !chapter) return;
+      const { assistantId } = opts;
+      setIsStreaming(true);
+      let plan = [...opts.session.plan];
+      const written = new Map<number, string>(
+        opts.session.segments.map((segment) => [segment.index, segment.text]),
+      );
+      let sessionId = opts.session.sessionId ?? newId();
+      let writeIndex = opts.session.writeIndex ?? null;
+      let prompt = opts.prompt;
+      let exhausted = false;
+      // 最初的用户消息：send 流程里是本轮 prompt（此时还不叫历史），
+      // 继续接力的流程里是历史里唯一那条。第一轮仍带完整历史，
+      // 后续接力轮只带这一条。
+      const originalTurn: ChatTurn[] = opts.prompt.trim()
+        ? [{ role: 'user', content: opts.prompt }]
+        : opts.history;
+      let history = opts.history;
+      // 轮次上限：排段 1 轮 + 每段 1 轮，余量兜模型调整清单。
+      for (let rounds = 0; rounds < plan.length + 4; rounds += 1) {
+        const generationId = newId();
+        generationRef.current = generationId;
+        const roundWriteIndex = writeIndex;
+        let result: GenerationResult;
+        try {
+          result = await api.generateStream(
+            generationId,
+            {
+              bookId: book.id,
+              chapterId: chapter.id,
+              modelId: opts.modelId ?? null,
+              prompt,
+              chapterContent,
+              history,
+              thinkingEffort: opts.thinkingEffort ?? null,
+              action: 'lazy',
+              segmentSession: {
+                sessionId,
+                plan,
+                segments: [...written].map(([index, text]) => ({ index, text })),
+                writeIndex: roundWriteIndex,
+              },
+            },
+            (delta) => {
+              queueStreamEvent(assistantId, { kind: 'delta', delta });
+            },
+            (step) => {
+              // 流式预览的半截 JSON 里取不到 index 时用本轮 writeIndex 兜底。
+              let payload = step;
+              if (
+                step.kind === 'card_delta' &&
+                step.card?.kind === 'segment' &&
+                step.card.segmentIndex == null &&
+                roundWriteIndex != null
+              ) {
+                payload = { ...step, card: { ...step.card, segmentIndex: roundWriteIndex } };
+              }
+              queueStreamEvent(assistantId, { kind: 'step', step: payload });
+              // 本地同步会话进度，供下一轮请求装配。
+              if (step.kind === 'card' && step.card?.kind === 'segment') {
+                if (step.card.sessionId) sessionId = step.card.sessionId;
+                if (step.card.plan?.length) plan = [...step.card.plan];
+                if (step.card.segmentIndex != null && step.card.text) {
+                  written.set(step.card.segmentIndex, step.card.text);
+                }
+              }
+            },
+          );
+        } catch (error) {
+          const info = generationErrorInfo(error);
+          frontendLog(
+            'error',
+            `[chat] 分段接力轮抛错 run=${generationId} code=${info.code} ${info.title}`,
+          );
+          finalizeSegmentMessage(assistantId, false);
+          setMessages((prev) =>
+            prev.map((message) =>
+              message.id === assistantId
+                ? {
+                    ...message,
+                    errorCode: info.code,
+                    errorTitle: info.title,
+                    errorText: info.message,
+                  }
+                : message,
+            ),
+          );
+          return;
+        }
+        if (result.cancelled) return finalizeSegmentMessage(assistantId, exhausted);
+        exhausted = result.exhausted;
+        if (roundWriteIndex == null) {
+          // 排段轮：拿到清单后从第一段开始接力；模型没给清单就停。
+          if (!plan.length || exhausted) return finalizeSegmentMessage(assistantId, exhausted);
+          writeIndex = plan[0].index;
+        } else {
+          if (!written.has(roundWriteIndex) || exhausted) {
+            return finalizeSegmentMessage(assistantId, exhausted);
+          }
+          const position = plan.findIndex((item) => item.index === roundWriteIndex);
+          if (position === -1 || position === plan.length - 1 || plan[position].isClosing) {
+            return finalizeSegmentMessage(assistantId, exhausted);
+          }
+          writeIndex = plan[position + 1].index;
+        }
+        // 中间轮不进对话历史：只保留最初那条用户消息（含引用块）。
+        prompt = '';
+        history = originalTurn;
+      }
+      return finalizeSegmentMessage(assistantId, exhausted);
+    },
+    [book, chapter, chapterContent, queueStreamEvent, flushStreamBuffer, finalizeSegmentMessage],
+  );
+
   const send = useCallback(
     async (
       prompt: string,
@@ -456,11 +707,14 @@ export function useChat({
       quote?: ChapterQuote | null,
       draftQuotes?: DraftQuote[] | null,
       thinkingEffort?: 'off' | 'low' | 'medium' | 'high' | null,
+      action?: 'discuss' | 'daily' | 'lazy' | 'auto' | null,
     ) => {
       if (!book || !chapter || isStreaming) return;
       const trimmed = prompt.trim();
+      const writing = action === 'daily' || action === 'lazy' || action === 'auto';
       if (
         !trimmed &&
+        !writing &&
         !(quote && quote.text.trim()) &&
         !(draftQuotes && draftQuotes.some((draft) => draft.text.trim()))
       )
@@ -469,8 +723,10 @@ export function useChat({
       const assistantId = newId();
       const generationId = newId();
 
-      // 用户气泡显示输入内容；纯引用发送（无输入）时显示模式标签。
-      const label = trimmed || '讨论';
+      // 用户气泡显示输入内容；写作模式留空发送时显示档位名，纯引用发送显示「讨论」。
+      const label =
+        trimmed ||
+        (action === 'daily' ? '日常' : action === 'lazy' ? '偷懒' : action === 'auto' ? '全能' : '讨论');
       // 引用块与草稿块只进 Agent 上下文（本轮 prompt 与后续轮次的历史），
       // 气泡正文保持用户原文，引用以徽标形式单独展示。
       const quotedPrompt =
@@ -526,6 +782,20 @@ export function useChat({
         `[chat] 前端发送 run=${generationId} prompt=${quotedPrompt.length}字 ` +
           `quote=${quote ? '有' : '无'} draftQuotes=${draftQuotes?.length ?? 0} history=${history.length}`,
       );
+
+      // 偷懒模式：分段接力——第一轮排段，之后前端自动逐段接力；所有轮次的
+      // 卡片合并到同一条助手消息上，中间轮不进对话历史。无提案工具，不兜底提取。
+      if (action === 'lazy') {
+        await runSegmentRounds({
+          assistantId,
+          modelId,
+          thinkingEffort,
+          history,
+          prompt: quotedPrompt,
+          session: { sessionId: newId(), plan: [], segments: [], writeIndex: null },
+        });
+        return;
+      }
       let firstDelta = true;
 
       // 讨论模式走流式 react 工具循环：只读检索工具 + 正文工具 + 改写卡，
@@ -541,6 +811,7 @@ export function useChat({
             chapterContent,
             history,
             thinkingEffort: thinkingEffort ?? null,
+            action: action ?? null,
           },
           (delta) => {
             if (firstDelta) {
@@ -627,7 +898,7 @@ export function useChat({
         setIsStreaming(false);
       }
     },
-    [book, chapter, chapterContent, isStreaming, queueStreamEvent, flushStreamBuffer],
+    [book, chapter, chapterContent, isStreaming, queueStreamEvent, flushStreamBuffer, runSegmentRounds],
   );
 
   const stop = useCallback(() => {
@@ -701,6 +972,144 @@ export function useChat({
     );
   }, []);
 
+  // ---------- 偷懒模式分段卡 ----------
+
+  /** 卡片写段进度：下一段 = 清单里第一个没有 ready/inserted 段的项。 */
+  const nextPlanIndex = (card: GenerationCard): number | null => {
+    const plan = card.plan ?? [];
+    const done = new Set(
+      (card.segments ?? [])
+        .filter((segment) => segment.status === 'ready' || segment.status === 'inserted')
+        .map((segment) => segment.index),
+    );
+    return plan.find((item) => !done.has(item.index))?.index ?? null;
+  };
+
+  /** 从卡片现状拼装分段会话状态（只保留 ready/inserted 的段文本）。 */
+  const sessionFromCard = (
+    card: GenerationCard,
+    writeIndex: number | null,
+    keptBelow?: number,
+  ): SegmentSessionState => ({
+    sessionId: card.sessionId ?? newId(),
+    plan: card.plan ?? [],
+    segments: (card.segments ?? [])
+      .filter(
+        (segment) =>
+          (keptBelow == null || segment.index <= keptBelow) &&
+          (segment.status === 'ready' || segment.status === 'inserted'),
+      )
+      .map((segment) => ({ index: segment.index, text: segment.text })),
+    writeIndex,
+  });
+
+  const setSegmentCard = (
+    messageId: string,
+    updater: (card: GenerationCard) => GenerationCard,
+  ) => {
+    setMessages((prev) =>
+      prev.map((message) =>
+        message.id !== messageId
+          ? message
+          : {
+              ...message,
+              cards: message.cards?.map((item) =>
+                item.kind === 'segment' ? updater(item) : item,
+              ),
+            },
+      ),
+    );
+  };
+
+  /** 继续分段接力：从清单里第一个未写出的段接着写（「继续」按钮）。 */
+  const continueSegment = useCallback(
+    (
+      messageId: string,
+      modelId?: string | null,
+      thinkingEffort?: 'off' | 'low' | 'medium' | 'high' | null,
+    ) => {
+      if (isStreaming) return;
+      const card = segmentCardOf(messageId);
+      const next = card ? nextPlanIndex(card) : null;
+      if (!card || next == null) return;
+      setMessages((prev) =>
+        prev.map((message) =>
+          message.id !== messageId
+            ? message
+            : {
+                ...message,
+                streaming: true,
+                errorText: undefined,
+                errorCode: undefined,
+                errorTitle: undefined,
+              },
+        ),
+      );
+      void runSegmentRounds({
+        assistantId: messageId,
+        modelId,
+        thinkingEffort,
+        history: originalUserTurn(messageId),
+        prompt: '',
+        session: sessionFromCard(card, next),
+      });
+    },
+    [isStreaming, runSegmentRounds, segmentCardOf, originalUserTurn],
+  );
+
+  /** 丢弃某段：该段及之后的已生成段全部作废，不自动重写（「继续」从该段重启）。 */
+  const discardSegment = useCallback((messageId: string, index: number) => {
+    setSegmentCard(messageId, (item) => ({
+      ...item,
+      segments: item.segments?.map((segment) =>
+        segment.index >= index &&
+        (segment.status === 'ready' || segment.status === 'generating')
+          ? { ...segment, status: 'discarded' }
+          : segment,
+      ),
+    }));
+  }, []);
+
+  /** 插入分段：单段（顺序解锁——前序段必须都已插入）或全部已生成段按序
+      追加到正文末尾。 */
+  const insertSegment = useCallback(
+    (messageId: string, index: number | null) => {
+      const card = segmentCardOf(messageId);
+      if (!card) return;
+      const segments = card.segments ?? [];
+      const inserted = new Set(
+        segments.filter((segment) => segment.status === 'inserted').map((segment) => segment.index),
+      );
+      const targets =
+        index == null
+          ? segments.filter((segment) => segment.status === 'ready')
+          : segments.filter(
+              (segment) =>
+                segment.index === index &&
+                segment.status === 'ready' &&
+                // 顺序解锁：更小的段序号必须都已插入
+                segments.every(
+                  (prior) => prior.index >= index || inserted.has(prior.index),
+                ),
+            );
+      if (!targets.length) return;
+      const text = targets
+        .slice()
+        .sort((a, b) => a.index - b.index)
+        .map((segment) => segment.text)
+        .join('\n\n');
+      onInsert(text);
+      const targetIndexes = new Set(targets.map((segment) => segment.index));
+      setSegmentCard(messageId, (item) => ({
+        ...item,
+        segments: item.segments?.map((segment) =>
+          targetIndexes.has(segment.index) ? { ...segment, status: 'inserted' } : segment,
+        ),
+      }));
+    },
+    [onInsert, segmentCardOf],
+  );
+
   return {
     messages,
     isStreaming,
@@ -708,6 +1117,9 @@ export function useChat({
     stop,
     confirmCard,
     discardCard,
+    continueSegment,
+    discardSegment,
+    insertSegment,
     startNewConversation,
   };
 }

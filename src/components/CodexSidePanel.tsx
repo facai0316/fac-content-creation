@@ -228,7 +228,7 @@ export function CodexSidePanel() {
         </Stack>
       ) : (
         <Text type="supporting" color="secondary">
-          还没有作战卡。在聊天栏用「日常 / 偷懒 / 全托」模式开写时会自动补卡。
+          还没有作战卡。
         </Text>
       )}
 
