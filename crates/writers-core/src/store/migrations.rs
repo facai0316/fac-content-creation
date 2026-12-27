@@ -81,6 +81,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "agent_messages",
         sql: include_str!("../../migrations/0014_agent_messages.sql"),
     },
+    Migration {
+        version: 15,
+        name: "timeline_planted",
+        sql: include_str!("../../migrations/0015_timeline_planted.sql"),
+    },
 ];
 
 pub fn current_version(conn: &Connection) -> AppResult<i32> {

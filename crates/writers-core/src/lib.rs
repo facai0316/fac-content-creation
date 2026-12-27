@@ -4,6 +4,7 @@
 //! commands -> agent -> codex -> { store, llm } -> shared
 
 pub mod agent;
+pub mod background;
 pub mod codex;
 pub mod commands;
 pub mod llm;

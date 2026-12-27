@@ -156,6 +156,8 @@ fn enabled_sample_is_injected_into_system_prompt() {
         },
         "",
         &[],
+        false,
+        "",
     );
     let system = &messages[0].content;
     assert!(system.contains("[文风]"));

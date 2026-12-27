@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::shared::error::{AppError, AppResult};
 
-/// 作战卡节拍（ADR 0007）：流水线按拍生成正文的最小单元。
+/// 作战卡节拍：作战卡里本章计划的最小推进单元。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Beat {

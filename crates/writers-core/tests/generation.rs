@@ -41,6 +41,8 @@ fn request(book_id: &str, chapter_id: &str, prompt: &str) -> GenerationRequest {
         chapter_content: None,
         history: Vec::new(),
         thinking_effort: None,
+        action: None,
+        segment_session: None,
     }
 }
 

@@ -6,14 +6,11 @@ use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use writers_core::commands::prose::ProseCommandOutcome;
 use writers_core::commands::AppContext;
 use writers_core::codex::BriefPreview;
 use writers_core::shared::dto::*;
 use writers_core::shared::error::AppError;
-use writers_core::shared::events::{
-    self, AgentStep, EntityChanged, GenerationChunk, ProseChunk, ProseStep, ProseUpdate,
-};
+use writers_core::shared::events::{self, AgentStep, EntityChanged, GenerationChunk};
 
 /// 非阻塞日志写入的 WorkerGuard：必须保活到进程退出，否则日志丢失。
 /// 字段本身不读，保活即用途。
@@ -633,7 +630,7 @@ fn save_codex_timeline(
     input: CodexTimelineInput,
 ) -> Result<CodexTimelineDto, AppError> {
     let timeline = state.ctx.save_codex_timeline(&book_id, input)?;
-    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id: timeline.chapter_id.clone() });
+    let _ = app.emit(events::CODEX_CHANGED, EntityChanged { id: timeline.book_id.clone() });
     Ok(timeline)
 }
 
@@ -887,227 +884,6 @@ fn cancel_generation(state: State<'_, AppState>, generation_id: String) {
     state.ctx.cancel_generation(&generation_id);
 }
 
-#[tauri::command]
-fn get_prose_run(state: State<'_, AppState>, run_id: String) -> Result<ProseRunDto, AppError> {
-    state.ctx.get_prose_run(&run_id)
-}
-
-#[tauri::command]
-fn list_prose_runs(
-    state: State<'_, AppState>,
-    chapter_id: String,
-) -> Result<Vec<ProseRunDto>, AppError> {
-    state.ctx.list_prose_runs(&chapter_id)
-}
-
-/// 取消运行：终态原样返回；否则改 Blocked 并广播状态事件。
-#[tauri::command]
-fn cancel_prose_run(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    run_id: String,
-) -> Result<ProseRunDto, AppError> {
-    tracing::info!(run_id = %run_id, "IPC 收到流水线取消请求");
-    let run = state.ctx.cancel_prose_run(&run_id)?;
-    let _ = app.emit(events::PROSE_UPDATE, ProseUpdate { run: run.clone(), chapter_content: None });
-    Ok(run)
-}
-
-/// 广播一次状态变化（run 必带，chapter_content 仅在刚入稿时携带）。
-fn emit_prose_update(app: &tauri::AppHandle, outcome: &ProseCommandOutcome) {
-    let _ = app.emit(
-        events::PROSE_UPDATE,
-        ProseUpdate {
-            run: outcome.run.clone(),
-            chapter_content: outcome.chapter_content.clone(),
-        },
-    );
-}
-
-/// 启动一次运行：同步部分落库后立即返回，推进交给后台任务。
-/// 必须是 async 命令并放进线程池：本章没卡时内部会补卡（一次阻塞的 LLM 调用），
-/// 同步命令跑在主线程上，tokio::time::timeout 找不到运行时会直接 panic 打爆进程。
-#[tauri::command]
-async fn start_prose_run(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    book_id: String,
-    chapter_id: String,
-    tier: Tier,
-    sample: Option<String>,
-    intent: Option<String>,
-    chapter_content: Option<String>,
-) -> Result<ProseCommandOutcome, AppError> {
-    tracing::info!(chapter_id = %chapter_id, tier = ?tier, "IPC 收到流水线启动请求");
-    let ctx = Arc::clone(&state.ctx);
-    let run = tauri::async_runtime::spawn_blocking(move || {
-        ctx.start_prose_run(
-            &book_id,
-            &chapter_id,
-            tier,
-            sample,
-            intent,
-            chapter_content,
-        )
-    })
-    .await
-    .map_err(|error| AppError::Internal(format!("启动任务异常：{error}")))??;
-    let outcome = ProseCommandOutcome { run, chapter_content: None };
-    emit_prose_update(&app, &outcome);
-    spawn_prose_advance(app, Arc::clone(&state.ctx), outcome.run.id.clone());
-    Ok(outcome)
-}
-
-/// 作战图面板确认当前卡。
-#[tauri::command]
-fn confirm_prose_card(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    run_id: String,
-) -> Result<ProseCommandOutcome, AppError> {
-    tracing::info!(run_id = %run_id, "IPC 收到作战卡确认请求");
-    let outcome = state.ctx.confirm_prose_card(&run_id)?;
-    emit_prose_update(&app, &outcome);
-    spawn_prose_advance(app, Arc::clone(&state.ctx), outcome.run.id.clone());
-    Ok(outcome)
-}
-
-/// 作者选梗概（全托档拒绝）。
-#[tauri::command]
-fn choose_outline(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    run_id: String,
-    option_id: String,
-    supplement: Option<String>,
-) -> Result<ProseCommandOutcome, AppError> {
-    tracing::info!(run_id = %run_id, option = %option_id, "IPC 收到梗概选择请求");
-    let outcome = state
-        .ctx
-        .choose_outline(&run_id, &option_id, supplement)?;
-    emit_prose_update(&app, &outcome);
-    spawn_prose_advance(app, Arc::clone(&state.ctx), outcome.run.id.clone());
-    Ok(outcome)
-}
-
-/// 作者对修订封顶的稿子做裁决：accept 入稿，revise 带意见重开一轮。
-#[tauri::command]
-fn resolve_capped(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    run_id: String,
-    action: String,
-    feedback: Option<String>,
-) -> Result<ProseCommandOutcome, AppError> {
-    tracing::info!(run_id = %run_id, action = %action, "IPC 收到封顶裁决请求");
-    let outcome = state.ctx.resolve_capped(&run_id, &action, feedback)?;
-    emit_prose_update(&app, &outcome);
-    // accept 后进入 Landed / Finished；revise 后是 Revising。两种都交给推进循环收尾。
-    spawn_prose_advance(app, Arc::clone(&state.ctx), outcome.run.id.clone());
-    Ok(outcome)
-}
-
-/// 原位重写：日常档对最近一拍提修改意见后新建运行，由后台任务推进。
-#[tauri::command]
-fn revise_last_beat(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    book_id: String,
-    chapter_id: String,
-    feedback: String,
-) -> Result<ProseCommandOutcome, AppError> {
-    tracing::info!(chapter_id = %chapter_id, "IPC 收到原位重写请求");
-    let outcome = state
-        .ctx
-        .revise_last_beat(&book_id, &chapter_id, &feedback)?;
-    emit_prose_update(&app, &outcome);
-    spawn_prose_advance(app, Arc::clone(&state.ctx), outcome.run.id.clone());
-    Ok(outcome)
-}
-
-/// 回滚：全托档撤掉 to_beat 起的入稿文本，从该拍重新推进。
-#[tauri::command]
-fn rollback_prose_run(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    run_id: String,
-    to_beat: u64,
-) -> Result<ProseCommandOutcome, AppError> {
-    tracing::info!(run_id = %run_id, to_beat = to_beat, "IPC 收到回滚请求");
-    let outcome = state.ctx.rollback_prose_run(&run_id, to_beat)?;
-    emit_prose_update(&app, &outcome);
-    spawn_prose_advance(app, Arc::clone(&state.ctx), outcome.run.id.clone());
-    Ok(outcome)
-}
-
-/// 恢复推进：Drafting / Reviewing / Revising 一律视为从当前拍重新出文。
-#[tauri::command]
-fn advance_prose_run(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    run_id: String,
-) -> Result<ProseCommandOutcome, AppError> {
-    tracing::info!(run_id = %run_id, "IPC 收到流水线恢复请求");
-    let outcome = state.ctx.resume_prose_run(&run_id)?;
-    emit_prose_update(&app, &outcome);
-    spawn_prose_advance(app, Arc::clone(&state.ctx), outcome.run.id.clone());
-    Ok(outcome)
-}
-
-/// 起一个后台任务推进运行，命令立即返回。状态变化走 `prose://update`，
-/// 出文增量走 `prose://chunk`，思考/补卡产出等瞬时过程走 `prose://step`；
-/// 占用失败只记日志，不重复推进。由 start_prose_run / confirm_prose_card
-/// 等命令调用。
-fn spawn_prose_advance(app: tauri::AppHandle, ctx: Arc<AppContext>, run_id: String) {
-    tauri::async_runtime::spawn(async move {
-        if !ctx.prose_try_acquire(&run_id) {
-            tracing::warn!(run_id = %run_id, "该运行正在推进中，忽略重复推进请求");
-            return;
-        }
-        let update_emitter = app.clone();
-        let step_emitter = app.clone();
-        let chunk_emitter = app;
-        let advance_ctx = Arc::clone(&ctx);
-        let advance_id = run_id.clone();
-        let chunk_run_id = run_id.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            advance_ctx.advance_prose_run(
-                &advance_id,
-                move |update| {
-                    if let Err(error) = update_emitter.emit(events::PROSE_UPDATE, update) {
-                        tracing::warn!(error = %error, "prose://update 事件发送失败");
-                    }
-                },
-                move |beat, delta| {
-                    if let Err(error) = chunk_emitter.emit(
-                        events::PROSE_CHUNK,
-                        ProseChunk {
-                            run_id: chunk_run_id.clone(),
-                            beat,
-                            delta: delta.to_string(),
-                        },
-                    ) {
-                        tracing::warn!(error = %error, "prose://chunk 事件发送失败");
-                    }
-                },
-                move |step: ProseStep| {
-                    if let Err(error) = step_emitter.emit(events::PROSE_STEP, step) {
-                        tracing::warn!(error = %error, "prose://step 事件发送失败");
-                    }
-                },
-            )
-        })
-        .await
-        .map_err(|error| AppError::Internal(format!("推进任务异常：{error}")))
-        .and_then(|inner| inner);
-        ctx.prose_release(&run_id);
-        match &result {
-            Ok(run) => tracing::info!(run_id = %run_id, state = run.state.as_str(), "推进任务结束"),
-            Err(error) => tracing::error!(run_id = %run_id, error = %error, "推进任务失败"),
-        }
-    });
-}
-
 /// 前端关键状态上报：把发送/首增量/复位/报错写进同一份日志文件，
 /// 用于对照「后端已完成但前端未复位」类卡死问题。
 #[tauri::command]
@@ -1117,6 +893,12 @@ fn frontend_log(level: String, message: String) {
         "warn" => tracing::warn!(target: "frontend", "{message}"),
         _ => tracing::info!(target: "frontend", "{message}"),
     }
+}
+
+/// 后台任务登记表：全部任务，新的在前。前端挂载时拉一次补齐订阅前发生的变化。
+#[tauri::command]
+fn list_background_tasks(state: State<'_, AppState>) -> Vec<BackgroundTaskDto> {
+    state.ctx.background.list()
 }
 
 #[tauri::command]
@@ -1139,6 +921,13 @@ pub fn run() {
             app.manage(init_logging(&data_dir));
             tracing::info!(data_dir = %data_dir.display(), "应用启动");
             let ctx = AppContext::new(&data_dir).map_err(|e| format!("初始化数据层失败：{e}"))?;
+            // 后台任务登记表的每次变化都广播给前端消息队列。
+            let task_emitter = app.handle().clone();
+            ctx.background.set_notifier(Box::new(move |task| {
+                if let Err(error) = task_emitter.emit(events::TASK_UPDATE, task) {
+                    tracing::warn!(error = %error, "task://update 事件发送失败");
+                }
+            }));
             app.manage(AppState { ctx: Arc::new(ctx) });
             Ok(())
         })
@@ -1223,16 +1012,7 @@ pub fn run() {
             codex_legacy_style_entries,
             generate_stream,
             cancel_generation,
-            get_prose_run,
-            list_prose_runs,
-            cancel_prose_run,
-            start_prose_run,
-            confirm_prose_card,
-            choose_outline,
-            resolve_capped,
-            advance_prose_run,
-            revise_last_beat,
-            rollback_prose_run,
+            list_background_tasks,
             frontend_log,
             list_usage
         ])

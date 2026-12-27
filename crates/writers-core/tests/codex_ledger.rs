@@ -146,6 +146,12 @@ fn v6_data_migrates_into_ledger() {
     let migration = MIGRATIONS.iter().find(|m| m.version == 7).expect("0007");
     conn.execute_batch(migration.sql).expect("应用 0007");
     conn.execute_batch("PRAGMA user_version = 7").expect("版本号");
+    // 0007 之后的时间线表结构被 0015 改写，补齐后续迁移后才能用当前 store 函数核对数据。
+    for migration in MIGRATIONS.iter().filter(|m| m.version > 7) {
+        conn.execute_batch(migration.sql).expect("应用后续迁移");
+    }
+    conn.execute_batch(&format!("PRAGMA user_version = {}", MIGRATIONS.last().expect("最新迁移").version))
+        .expect("版本号");
 
     // 实体条目成为事实：区间换算成章节 id，找不到终章 → 最后一章 ch5。
     let fact = codex::find_fact(&conn, "fact_en1").expect("查事实").expect("en1 成事实");

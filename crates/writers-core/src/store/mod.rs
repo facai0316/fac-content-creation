@@ -8,7 +8,6 @@ pub mod codex;
 pub mod draft;
 pub mod migrations;
 pub mod model;
-pub mod prose_run;
 pub mod provider;
 pub mod settings;
 pub mod usage;

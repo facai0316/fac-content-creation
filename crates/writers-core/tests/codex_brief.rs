@@ -688,7 +688,7 @@ fn generation_messages_follow_structure() {
         brief: preview.brief,
         style: preview.style,
     };
-    let messages = build_generation_messages(&context, "", &[]);
+    let messages = build_generation_messages(&context, "", &[], false, "");
     assert_eq!(messages.len(), 2);
     let system = &messages[0].content;
     assert!(system.contains("[角色与纪律]"));

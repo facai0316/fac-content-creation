@@ -282,7 +282,8 @@ fn timeline_covers_range_per_chapter() {
     ctx.save_codex_timeline(
         &book_id,
         CodexTimelineInput {
-            chapter_id: chapters[1].clone(),
+            chapter_id: Some(chapters[1].clone()),
+            chapter_no: None,
             story_time: Some("第二日清晨".to_string()).into(),
             events: Some(r#"[{"title":"沈砚出门","kind":"custom"}]"#.to_string()).into(),
             outcome: Some("钥匙到手".to_string()).into(),

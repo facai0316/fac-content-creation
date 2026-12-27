@@ -566,10 +566,12 @@ fn post_timeline(
     let CodexProposalPayload::Timeline { story_time, events, outcome, .. } = payload else {
         return Err(AppError::Internal("post_timeline 收到非时间线提案".to_string()));
     };
+    let chapter_no = range::chapter_order(conn, chapter_id)?;
     let previous = codex::find_timeline(conn, chapter_id)?;
     let reverse = vec![json!({
         "op": "restore_timeline",
         "chapterId": chapter_id,
+        "chapterNo": chapter_no,
         "previous": previous.map(|row| json!({
             "storyTime": row.story_time,
             "events": row.events,
@@ -579,8 +581,10 @@ fn post_timeline(
     codex::upsert_timeline(
         conn,
         &codex::TimelineRecord {
-            chapter_id: chapter_id.to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
+            chapter_id: Some(chapter_id.to_string()),
             book_id: book_id.to_string(),
+            chapter_no,
             story_time: story_time.trim().to_string(),
             events: serde_json::to_string(events).unwrap_or_else(|_| "[]".to_string()),
             outcome: outcome.trim().to_string(),
@@ -673,6 +677,10 @@ pub fn apply_reverse(conn: &Connection, reverse: &str, now: &str) -> AppResult<(
             }
             "restore_timeline" => {
                 let chapter_id = op.get("chapterId").and_then(Value::as_str).unwrap_or_default();
+                let chapter_no = op.get("chapterNo").and_then(Value::as_i64).unwrap_or_default();
+                let book_id = crate::store::chapter::find(conn, chapter_id)?
+                    .map(|chapter| chapter.book_id)
+                    .ok_or_else(|| AppError::Validation(format!("章节 {chapter_id} 不存在，无法撤销时间线")))?;
                 match op.get("previous") {
                     Some(Value::Null) | None => {
                         codex::delete_timeline(conn, chapter_id)?;
@@ -681,8 +689,10 @@ pub fn apply_reverse(conn: &Connection, reverse: &str, now: &str) -> AppResult<(
                         codex::upsert_timeline(
                             conn,
                             &codex::TimelineRecord {
-                                chapter_id: chapter_id.to_string(),
-                                book_id: String::new(),
+                                id: uuid::Uuid::new_v4().to_string(),
+                                chapter_id: Some(chapter_id.to_string()),
+                                book_id,
+                                chapter_no,
                                 story_time: previous.get("storyTime").and_then(Value::as_str).unwrap_or_default().to_string(),
                                 events: previous.get("events").and_then(Value::as_str).unwrap_or("[]").to_string(),
                                 outcome: previous.get("outcome").and_then(Value::as_str).unwrap_or_default().to_string(),

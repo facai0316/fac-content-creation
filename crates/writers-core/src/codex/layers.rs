@@ -37,6 +37,8 @@ pub struct RenderContext<'a> {
     pub chapter_line: &'a str,
     /// 正文尾部（已按段落对齐截断）。
     pub tail: &'a str,
+    /// 偷懒模式分段上下文（【本章分段清单】等三块，已拼好）；空 = 非分段轮。
+    pub segment_blocks: &'a str,
     /// 任务指令。
     pub task: &'a str,
 }
@@ -70,6 +72,11 @@ pub fn render_user(brief: &Brief, ctx: &RenderContext<'_>) -> String {
         "【正文最近内容】{}\n{}\n",
         ctx.chapter_line, ctx.tail
     ));
+    // 分段上下文排在正文尾部之后、任务之前：清单与待入稿片段是写段的直接依据。
+    if !ctx.segment_blocks.trim().is_empty() {
+        user.push_str(ctx.segment_blocks);
+        user.push('\n');
+    }
     user.push_str(&format!("【任务】\n{}", ctx.task));
     user
 }

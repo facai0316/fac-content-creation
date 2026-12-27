@@ -47,8 +47,7 @@ pub struct AgentOutcome {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     /// 本轮完整消息序列（system 之后的 history + 每轮 user/assistant/tool
-    /// 消息，含收尾回答）。持久化运行（如写作流水线）据此在下一 turn 恢复
-    /// 上下文（ADR 0008）。
+    /// 消息，含收尾回答），供需要跨轮恢复上下文的调用方使用。
     pub messages: Vec<ChatMessage>,
 }
 
@@ -450,20 +449,29 @@ pub fn tail_slice(text: &str, max_chars: usize) -> &str {
     }
 }
 
-fn task_instruction(prompt: &str) -> String {
+fn task_instruction(prompt: &str, writing: bool) -> String {
     if prompt.trim().is_empty() {
-        "结合当前章节，给作者下一步写作建议。".to_string()
+        if writing {
+            "结合当前章节已写的内容与设定，接着正文末尾往下写本章接下来的正文，\
+通过 continue_writing 提交；动笔前需要核实设定或前后文时先用检索工具查询。"
+                .to_string()
+        } else {
+            "结合当前章节，给作者下一步写作建议。".to_string()
+        }
     } else {
         prompt.to_string()
     }
 }
 
-/// 装配一次讨论的消息列表：system（纪律 + 文风占位）+ 历史 + 带分层
+/// 装配一次生成的消息列表：system（纪律 + 文风占位）+ 历史 + 带分层
 /// Brief 的 user。文本结构由 codex::layers 统一渲染。
+/// `segment_blocks` 是偷懒模式的分段上下文三块（空串 = 非分段轮）。
 pub fn build_generation_messages(
     context: &ChapterContext,
     prompt: &str,
     history: &[ChatTurnDto],
+    writing: bool,
+    segment_blocks: &str,
 ) -> Vec<ChatMessage> {
     let tail = tail_slice(&context.chapter_content, TAIL_CHARS);
     let tail = if tail.trim().is_empty() {
@@ -477,12 +485,13 @@ pub fn build_generation_messages(
         chapter = context.chapter_title,
         words = context.word_count,
     );
-    let task = task_instruction(prompt);
+    let task = task_instruction(prompt, writing);
     let render_ctx = crate::codex::RenderContext {
         book_title: &context.book_title,
         synopsis: context.synopsis.as_deref(),
         chapter_line: &chapter_line,
         tail,
+        segment_blocks,
         task: &task,
     };
 
@@ -851,7 +860,7 @@ mod tests {
 
     #[test]
     fn prompt_contains_book_chapter_and_task() {
-        let messages = build_generation_messages(&context("沈砚推门进来。"), "", &[]);
+        let messages = build_generation_messages(&context("沈砚推门进来。"), "", &[], false, "");
         let user = &messages.last().expect("user").content;
         assert!(user.contains("《长夜将明》"));
         assert!(user.contains("第 2 章 雪夜来客"));
@@ -922,7 +931,7 @@ mod tests {
             threads: vec![],
             ending_mood: "紧张".to_string(),
         });
-        let messages = build_generation_messages(&ctx, "", &[]);
+        let messages = build_generation_messages(&ctx, "", &[], false, "");
         let system = &messages.first().expect("system").content;
         assert!(system.contains("[角色与纪律]"));
         assert!(system.contains("知情边界"));
@@ -962,6 +971,8 @@ mod tests {
                     content: "上一轮回答".to_string(),
                 },
             ],
+            false,
+            "",
         );
         assert_eq!(messages.len(), 4);
         assert!(matches!(messages[1].role, crate::llm::Role::User));

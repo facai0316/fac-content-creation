@@ -251,7 +251,8 @@ fn timeline_save_and_list() {
         .save_codex_timeline(
             &book_id,
             CodexTimelineInput {
-                chapter_id: ch1_id.clone(),
+                chapter_id: Some(ch1_id.clone()),
+                chapter_no: None,
                 story_time: Some("第三日".to_string()),
                 events: Some("[{\"title\":\"雪夜来客\"}]".to_string()),
                 outcome: Some("钥匙到手".to_string()),
@@ -261,13 +262,32 @@ fn timeline_save_and_list() {
     assert_eq!(timeline.story_time, "第三日");
     let list = ctx.codex_timeline(&book_id).expect("列时间线");
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].chapter_id, ch1_id);
+    assert_eq!(list[0].chapter_id, Some(ch1_id.clone()));
+
+    // 章节还不存在时按章号预埋：不要求章节已存在，列表里是独立的一行。
+    ctx.save_codex_timeline(
+        &book_id,
+        CodexTimelineInput {
+            chapter_id: None,
+            chapter_no: Some(15),
+            story_time: Some("十年后".to_string()),
+            events: Some(r#"["时知微登场"]"#.to_string()),
+            outcome: Some("不可逆变化".to_string()),
+        },
+    )
+    .expect("预埋时间线");
+    let list = ctx.codex_timeline(&book_id).expect("列时间线");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[1].chapter_id, None, "预埋行没有章节");
+    assert_eq!(list[1].chapter_no, 15);
+    assert_eq!(list[1].story_time, "十年后");
 
     // 同章再存是覆盖（upsert）。
     ctx.save_codex_timeline(
         &book_id,
         CodexTimelineInput {
-            chapter_id: ch1_id.clone(),
+            chapter_id: Some(ch1_id.clone()),
+            chapter_no: None,
             story_time: Some("第四日".to_string()),
             events: None,
             outcome: None,
@@ -275,7 +295,7 @@ fn timeline_save_and_list() {
     )
     .expect("覆盖时间线");
     let list = ctx.codex_timeline(&book_id).expect("列时间线");
-    assert_eq!(list.len(), 1, "同章仍是一行");
+    assert_eq!(list.len(), 2, "同章仍是一行（预埋行另算）");
     assert_eq!(list[0].story_time, "第四日");
 }
 

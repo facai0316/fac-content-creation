@@ -153,7 +153,6 @@ pub trait ModelGateway: Send + Sync {
 
 /// `Arc<dyn ModelGateway>` 本身也是网关：trait object 无法直接放进
 /// `AgentService<G>` 的泛型位（非 Sized）， Arc 包装让它可以被共享与克隆
-/// （写作编排 Agent 复用 discuss 槽位网关，ADR 0008）。
 impl ModelGateway for Arc<dyn ModelGateway> {
     fn chat(&self, request: ChatRequest) -> AppResult<ChatResponse> {
         self.as_ref().chat(request)

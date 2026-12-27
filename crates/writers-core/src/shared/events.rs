@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::shared::dto::ProseRunDto;
+use crate::shared::dto::SegmentPlanItem;
 
 pub const BOOK_CREATED: &str = "book://created";
 pub const BOOK_UPDATED: &str = "book://updated";
@@ -16,13 +16,8 @@ pub const CODEX_CHANGED: &str = "codex://changed";
 pub const AI_CHUNK: &str = "ai://chunk";
 /// Agent 工具过程事件（react 循环）：`{ generationId, kind, label }`。
 pub const AI_STEP: &str = "ai://step";
-/// 正文流水线状态变化：携带运行 DTO（入稿时另带整章正文）。
-pub const PROSE_UPDATE: &str = "prose://update";
-/// 正文流水线出文增量：`{ runId, beat, delta }`。
-pub const PROSE_CHUNK: &str = "prose://chunk";
-/// 正文流水线瞬时过程事件（思考/补卡产出/收尾叙述流式）：不落库，
-/// 前端只展示最新一条，运行状态变化时清掉。
-pub const PROSE_STEP: &str = "prose://step";
+/// 后台任务登记表变化：载荷是一条完整的 BackgroundTaskDto（开始、进度、终态各广播一次）。
+pub const TASK_UPDATE: &str = "task://update";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,10 +33,13 @@ pub struct GenerationChunk {
 }
 
 /// 正文卡片载荷：续写/改写工具的产出，前端渲染成卡片等作者确认。
+/// `segment` 卡是偷懒模式的合并卡：多轮共用同一 sessionId，plan/segments
+/// 由前端按事件增量合并成一张卡。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationCard {
-    /// `continue` 续写（追加到正文末尾）或 `rewrite` 改写（替换锚点片段）。
+    /// `continue` 续写（追加到正文末尾）、`rewrite` 改写（替换锚点片段）
+    /// 或 `segment` 分段（偷懒模式合并卡）。
     pub kind: String,
     /// 模型给出的正文。
     pub text: String,
@@ -57,45 +55,19 @@ pub struct GenerationCard {
     /// 整章替换：text 为整章新正文，覆盖当前草稿。
     #[serde(default)]
     pub whole_chapter: bool,
-}
-
-/// 正文流水线状态变化载荷：前端据此 upsert 运行。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProseUpdate {
-    pub run: ProseRunDto,
-    /// 仅在刚发生入稿时携带，值是入稿后的整章正文。
+    /// segment 卡：分段会话 ID（多轮共用，即合并卡的 cardId）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chapter_content: Option<String>,
-}
-
-/// 正文流水线出文增量载荷。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProseChunk {
-    pub run_id: String,
-    pub beat: u64,
-    pub delta: String,
-}
-
-/// 正文流水线瞬时过程载荷（prose://step）。`kind`：`thinking`（思考流式，
-/// detail 是滑动窗口内的思考文本）、`card`（补卡产出流式，detail 是截至
-/// 目前的生成文本）、`narration`（编排 Agent 收尾叙述流式）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProseStep {
-    pub run_id: String,
-    pub kind: String,
-    pub label: String,
-    /// 累计/滑动窗口文本（kind = thinking / card / narration 时携带）。
+    pub session_id: Option<String>,
+    /// segment 卡：本轮写出的段序号（card_delta 与终卡都携带）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    /// thinking 步骤的活性指示：本轮思考累计字数。
+    pub segment_index: Option<u32>,
+    /// segment 卡：分段清单。plan_segments 轮携带完整清单；write_segment
+    /// 轮若模型调整了后续分段则携带调整后的完整清单。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_total_chars: Option<u64>,
-    /// thinking 步骤的活性指示：本轮思考已耗时（毫秒）。
+    pub plan: Option<Vec<SegmentPlanItem>>,
+    /// segment 卡：本段正文超过 500 字被后端截断。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_elapsed_ms: Option<u64>,
+    pub is_truncated: Option<bool>,
 }
 
 /// react 循环里的一次思考/工具调用/结果，前端展示为消息内的状态行；

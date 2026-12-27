@@ -1,6 +1,6 @@
 //! commands：应用层用例。Tauri 层只做参数透传与事件广播，业务规则都在这里。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,7 @@ use std::time::Instant;
 use crate::agent::{
     build_generation_messages, AgentService, AgentStreamEvent, AgentTask, AgentTool, ChapterContext,
 };
+use crate::background::BackgroundTaskRegistry;
 use crate::llm::genai::GenaiGateway;
 use crate::llm::secrets::{self, SecretStore};
 use crate::llm::{estimate_tokens, ModelGateway};
@@ -19,7 +20,6 @@ use crate::shared::now_iso;
 use crate::store::{book, chapter, draft, model, provider, settings, usage, Store};
 
 pub mod codex;
-pub mod prose;
 
 /// 讨论模式的 react 指导：只读查证设定与正文；作者引用正文要求改写时提交改写卡。
 const CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨论创作。\
@@ -31,14 +31,53 @@ const CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨�
 由作者确认后进稿；一轮只提交一张改写卡，提交后不要复述正文。\
 不要用叙述性的回答给出改写结果。";
 
+/// 写作模式的 react 指导（原「全能」模式）：装配全部工具，按作者意图自行选择提交方式。
+const WRITING_SYSTEM: &str = "你是中文小说写作助手，具备本应用的全部能力：\
+正文续写与改写（continue_writing / rewrite_text，提交卡由作者确认后进稿件）、\
+设定集提案（propose_codex 新增、edit_codex 修改、delete_codex 删除）\
+与只读检索（search_facts / get_entity / get_thread / list_threads / get_timeline / who_knows）、\
+正文检索与读取（grep_text / read_text，可用 chapter 参数查看任意章节）。\
+按作者意图选择工具：要产出或修改正文就用提交卡（一轮只提交一张卡，提交即本轮完成），\
+要新增、修改或删除设定就分别用 propose_codex / edit_codex / delete_codex 提案，\
+改删前先用只读工具查现状再提交；剧情演进导致的设定过期用 propose_codex 的 entry_close，\
+硬删除仅用于清除错误数据。\
+动笔前先用检索工具核实设定与前后文，不要凭空编造与人设、时间线冲突的内容。\
+提交卡成功后不要复述正文，也不要重复提交。";
+
+/// 日常模式的 react 指导：单纯的写作辅助，只按作者要求续写和改写片段；
+/// 每次生成的正文不超过 500 字，不出设定卡，也不生成整章。
+const DAILY_SYSTEM: &str = "你是中文小说写作辅助助手，只做两件事：按作者的要求续写正文（continue_writing）\
+和改写已有正文（rewrite_text），通过提交卡交给作者确认，一轮只提交一张卡。\
+动笔前可以用只读检索工具（search_facts / get_entity / grep_text / read_text 等）核对设定与前后文，\
+但你不提交设定提案，也不主动扩充或修改设定集。\
+单次生成的正文字数不得超过 500 字：你只写片段，不要把多段内容拼成整章。\
+作者要求你写完整章或超过 500 字的内容时，不要调用工具，直接回复：\
+「为了保证生成质量，你只能生成片段，无法生成整个章节」，并说明可以分段逐次让它续写。\
+提交卡成功后不要复述正文，也不要重复提交。";
+
+/// 偷懒模式的 react 指导：分段接力写作——先排段，再逐段写出（每段 ≤500 字），
+/// 由前端自动推进轮次，作者随时插入/重写/丢弃/继续。
+const LAZY_SYSTEM: &str = "你是中文小说写作助手，采用「分段接力」模式帮作者写正文：先规划，后逐段写。\
+第一次收到写作任务时，调用 plan_segments 提交本章的正文分段清单：\
+把整章拆成 3～8 段，每段不超过 500 字，index 从 1 开始连续编号，\
+最后一段 isClosing=true（收尾段）。提交清单后本轮结束。\
+之后每一轮调用 write_segment 只写出一段正文（不超过 500 字）：\
+只写【本段目标】指的这一段，衔接【待入稿片段】的末尾往下推进，\
+不重复已有段落，也不提前写后续段落。\
+写作中途如果情节需要调整后续分段，在 write_segment 入参里带上 updatedPlan\
+给出调整后的完整清单（含未写各段的新目标，index 连续，最后一段 isClosing=true）。\
+动笔前可用只读检索工具核对设定与前后文；你不提交设定提案。\
+作者要求改写已有正文时用 rewrite_text。\
+提交成功后不要复述正文，也不要重复提交。";
+
 pub struct AppContext {
     store: Arc<Store>,
     secrets: Arc<dyn SecretStore>,
     data_dir: PathBuf,
     /// 正在进行的生成：generation_id -> 取消标记。
     cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// 正在后台推进的流水线运行 id（ADR 0007）：同一运行同时只允许一个推进任务。
-    prose_active: Arc<Mutex<HashSet<String>>>,
+    /// 后台任务登记表：不阻塞界面的任务在这里登记进度与结果。
+    pub background: BackgroundTaskRegistry,
 }
 
 impl AppContext {
@@ -52,7 +91,7 @@ impl AppContext {
             secrets,
             data_dir,
             cancellations: Mutex::new(HashMap::new()),
-            prose_active: Arc::new(Mutex::new(HashSet::new())),
+            background: BackgroundTaskRegistry::default(),
         })
     }
 
@@ -63,7 +102,7 @@ impl AppContext {
             secrets,
             data_dir,
             cancellations: Mutex::new(HashMap::new()),
-            prose_active: Arc::new(Mutex::new(HashSet::new())),
+            background: BackgroundTaskRegistry::default(),
         }
     }
 
@@ -642,7 +681,9 @@ impl AppContext {
         on_delta: &mut dyn FnMut(&str),
         on_step: &mut dyn FnMut(AgentStep),
     ) -> AppResult<GenerationResult> {
-        if request.prompt.trim().is_empty() {
+        // 写作三档允许留空发送（本章要求可留空），讨论模式必须有内容。
+        let writing_request = is_writing_action(request.action.as_deref());
+        if request.prompt.trim().is_empty() && !writing_request {
             return Err(AppError::Validation("消息不能为空".to_string()));
         }
 
@@ -657,8 +698,15 @@ impl AppContext {
             Ok((book_row.book, chapter_record))
         })?;
 
+        // 写作三档（daily/lazy/auto）走「码字」槽位与全能工具集，其余走讨论槽位。
+        let writing = is_writing_action(request.action.as_deref());
+        let slot = if writing {
+            ModelSlot::Write
+        } else {
+            ModelSlot::Discuss
+        };
         let (provider_record, model_record) =
-            self.resolve_model_for_slot(ModelSlot::Discuss, request.model_id.as_deref())?;
+            self.resolve_model_for_slot(slot, request.model_id.as_deref())?;
         tracing::info!(
             run_id = %generation_id,
             provider = %provider_record.name,
@@ -708,7 +756,33 @@ impl AppContext {
             brief: preview.brief,
             style: preview.style,
         };
-        let messages = build_generation_messages(&context, &request.prompt, &request.history);
+        // 偷懒模式：分段会话由前端每轮带入；写段轮留空发送时按轮内角色生成任务指令。
+        let lazy_session = request
+            .segment_session
+            .clone()
+            .filter(|_| request.action.as_deref() == Some("lazy"));
+        let prompt = match &lazy_session {
+            Some(session) if request.prompt.trim().is_empty() => match session.write_index {
+                Some(index) => format!(
+                    "写出分段清单中第 {index} 段的正文，通过 write_segment 提交；只写这一段。"
+                ),
+                None => "结合当前章节与设定，用 plan_segments 提交本章的正文分段清单\
+（每段不超过 500 字，最后一段 isClosing=true），提交后本轮结束。"
+                    .to_string(),
+            },
+            _ => request.prompt.clone(),
+        };
+        let segment_blocks = lazy_session
+            .as_ref()
+            .map(segment_context_blocks)
+            .unwrap_or_default();
+        let messages = build_generation_messages(
+            &context,
+            &prompt,
+            &request.history,
+            writing,
+            &segment_blocks,
+        );
         let messages = crate::llm::fit_context(messages, model_record.context_window);
         let prompt_text = messages
             .iter()
@@ -844,22 +918,72 @@ impl AppContext {
         let user_message = iter.next_back().expect("装配结果必有 user 消息");
         let history: Vec<crate::llm::ChatMessage> = iter.collect();
 
-        let system = format!(
-            "{CHAT_SYSTEM}\n\n当前书籍 ID：{}。设定集查询工具入参里的 book_id 一律用这个值。",
-            request.book_id
-        );
+        let writing = is_writing_action(request.action.as_deref());
+        let action = request.action.as_deref();
+        let (guidance, tools) = if action == Some("daily") {
+            (
+                DAILY_SYSTEM,
+                assemble_daily_tools(
+                    Arc::clone(&self.store),
+                    request.chapter_content.as_deref().unwrap_or(""),
+                    &request.book_id,
+                    chapter_no,
+                ),
+            )
+        } else if action == Some("lazy") {
+            let session = request.segment_session.clone().unwrap_or_default();
+            (
+                LAZY_SYSTEM,
+                assemble_lazy_tools(
+                    Arc::clone(&self.store),
+                    request.chapter_content.as_deref().unwrap_or(""),
+                    &request.book_id,
+                    chapter_no,
+                    &session,
+                ),
+            )
+        } else if writing {
+            (
+                WRITING_SYSTEM,
+                assemble_writing_tools(
+                    Arc::clone(&self.store),
+                    request.chapter_content.as_deref().unwrap_or(""),
+                    &request.book_id,
+                    chapter_no,
+                ),
+            )
+        } else {
+            (
+                CHAT_SYSTEM,
+                assemble_discussion_tools(
+                    Arc::clone(&self.store),
+                    request.chapter_content.as_deref().unwrap_or(""),
+                    &request.book_id,
+                    chapter_no,
+                ),
+            )
+        };
+        // 全能与日常带待确认提案清单一并下发，避免模型重复提交
+        //（日常虽无提案工具，行为保持不变）；偷懒没有提案工具，不下发。
+        let system = if action == Some("auto") || action == Some("daily") {
+            format!(
+                "{guidance}\n\n当前书籍 ID：{}。工具入参里的 book_id 一律用这个值。\n\n{}",
+                request.book_id,
+                self.pending_proposals_block(&request.book_id)
+            )
+        } else {
+            format!(
+                "{guidance}\n\n当前书籍 ID：{}。设定集查询工具入参里的 book_id 一律用这个值。",
+                request.book_id
+            )
+        };
         // 文风段排在纪律（react 指导）之后，一次会话内不变以便缓存。
         let system = crate::codex::append_style(&system, style);
 
         // 工具失败会消耗轮次重试，步数给足避免模型被迫中途收尾；
         // 耗尽时前端有「轮次耗尽」提示，作者可点击继续。
         let service = AgentService::new(gateway)
-            .with_tools(assemble_discussion_tools(
-                Arc::clone(&self.store),
-                request.chapter_content.as_deref().unwrap_or(""),
-                &request.book_id,
-                chapter_no,
-            ))
+            .with_tools(tools)
             .with_max_steps(MAX_TOOL_STEPS);
         let task = AgentTask {
             model: model_record.name.clone(),
@@ -962,26 +1086,59 @@ impl AppContext {
                         thinking_started = std::time::Instant::now();
                         if let Some(text) = extract_partial_string(args, "text") {
                             let now = std::time::Instant::now();
+                            // 分段工具：预览同样按 500 字上限截断，终卡口径一致。
+                            let (text, truncated) = if card_kind == "segment" {
+                                clamp_chars(&text, SEGMENT_MAX_CHARS)
+                            } else {
+                                (text, false)
+                            };
                             let len = text.chars().count();
                             if len >= card_last_len + CARD_DELTA_CHARS
                                 || now.duration_since(card_last_emit) >= CARD_DELTA_INTERVAL
                             {
                                 card_last_len = len;
                                 card_last_emit = now;
-                                on_step(AgentStep {
-                                    generation_id: generation_id.clone(),
-                                    kind: "card_delta".to_string(),
-                                    label: "改写卡".to_string(),
-                                    detail: None,
-                                    failed: false,
-                                    card: Some(GenerationCard {
+                                let card = if card_kind == "segment" {
+                                    let mut card = new_segment_card(
+                                        request
+                                            .segment_session
+                                            .as_ref()
+                                            .and_then(|session| session.session_id.clone()),
+                                    );
+                                    card.text = text;
+                                    // 半截入参里 index 通常写在 text 之前；取不到时
+                                    // 前端用本轮 writeIndex 兜底。
+                                    card.segment_index = extract_partial_number(args, "index")
+                                        .map(|value| value as u32)
+                                        .or_else(|| {
+                                            request
+                                                .segment_session
+                                                .as_ref()
+                                                .and_then(|session| session.write_index)
+                                        });
+                                    card.is_truncated = truncated.then_some(true);
+                                    card
+                                } else {
+                                    GenerationCard {
                                         kind: card_kind.to_string(),
                                         text,
                                         anchor: None,
                                         start_line: None,
                                         end_line: None,
                                         whole_chapter: false,
-                                    }),
+                                        session_id: None,
+                                        segment_index: None,
+                                        plan: None,
+                                        is_truncated: None,
+                                    }
+                                };
+                                on_step(AgentStep {
+                                    generation_id: generation_id.clone(),
+                                    kind: "card_delta".to_string(),
+                                    label: card_step_label(name).to_string(),
+                                    detail: None,
+                                    failed: false,
+                                    card: Some(card),
                                     thinking_total_chars: None,
                                     thinking_elapsed_ms: None,
                                 });
@@ -1010,21 +1167,30 @@ impl AppContext {
                             "卡片终卡提交"
                         );
                         card_delta_events = 0;
-                        let card_input = parse_card_input(&name, input);
-                        on_step(AgentStep {
-                            generation_id: generation_id.clone(),
-                            kind: "card".to_string(),
-                            label: "改写卡".to_string(),
-                            detail: None,
-                            failed: false,
-                            card: Some(GenerationCard {
+                        let card = if card_kind == "segment" {
+                            parse_segment_card(&name, input, request)
+                        } else {
+                            let card_input = parse_card_input(&name, input);
+                            GenerationCard {
                                 kind: card_kind.to_string(),
                                 text: card_input.text,
                                 anchor: card_input.anchor,
                                 start_line: card_input.start_line,
                                 end_line: card_input.end_line,
                                 whole_chapter: card_input.whole_chapter,
-                            }),
+                                session_id: None,
+                                segment_index: None,
+                                plan: None,
+                                is_truncated: None,
+                            }
+                        };
+                        on_step(AgentStep {
+                            generation_id: generation_id.clone(),
+                            kind: "card".to_string(),
+                            label: card_step_label(&name).to_string(),
+                            detail: None,
+                            failed: false,
+                            card: Some(card),
                             thinking_total_chars: None,
                             thinking_elapsed_ms: None,
                         });
@@ -1072,25 +1238,6 @@ impl AppContext {
             },
             outcome.exhausted,
         ))
-    }
-
-    /// 占用流水线运行的推进权：成功返回 true，已被占用返回 false。
-    /// 所有会推进状态的命令先 acquire，失败返回 Validation；
-    /// 推进结束或出错时必须 release（用作用域守卫保证不遗漏）。
-    pub fn prose_try_acquire(&self, run_id: &str) -> bool {
-        let mut active = self
-            .prose_active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        active.insert(run_id.to_string())
-    }
-
-    pub fn prose_release(&self, run_id: &str) {
-        let mut active = self
-            .prose_active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        active.remove(run_id);
     }
 
     /// 标记中断：流读取循环会在下一个增量处停下，并保留已生成内容。
@@ -1150,7 +1297,7 @@ impl AppContext {
             model_name: model_record.name.clone(),
             book_id: Some(request.book_id.clone()),
             chapter_id: Some(request.chapter_id.clone()),
-            action: "chat".to_string(),
+            action: request.action.clone().unwrap_or_else(|| "chat".to_string()),
             status: status.to_string(),
             prompt_tokens: prompt_tokens as i64,
             completion_tokens: completion_tokens as i64,
@@ -1165,18 +1312,185 @@ impl AppContext {
 
 // ---------- 改写提交卡 ----------
 
-/// 卡片工具名 → 卡片类型（rewrite）。
-const CARD_TOOLS: &[(&str, &str)] = &[("rewrite_text", "rewrite")];
+/// 卡片工具名 → 卡片类型（续写 / 改写 / 分段）。
+const CARD_TOOLS: &[(&str, &str)] = &[
+    ("rewrite_text", "rewrite"),
+    ("continue_writing", "continue"),
+    ("plan_segments", "segment"),
+    ("write_segment", "segment"),
+];
+
+/// 偷懒模式单段正文的硬上限：终卡超限即截断并在卡上标记 isTruncated。
+const SEGMENT_MAX_CHARS: usize = 500;
 
 /// react 循环的轮次上限：讨论模式改写卡的真实需求都在个位数轮，
 /// 上限只兜模型病态循环（慢模型一轮可达数分钟，宽上限等于无限转圈）。
 const MAX_TOOL_STEPS: usize = 16;
+
+/// 生成动作是否属于写作三档（daily / lazy / auto）。
+fn is_writing_action(action: Option<&str>) -> bool {
+    matches!(action, Some("daily" | "lazy" | "auto"))
+}
 
 fn card_tool_kind(name: &str) -> Option<&'static str> {
     CARD_TOOLS
         .iter()
         .find(|(tool, _)| *tool == name)
         .map(|(_, kind)| *kind)
+}
+
+/// 卡片工具 → 过程行标签。
+fn card_step_label(tool: &str) -> &'static str {
+    match tool {
+        "continue_writing" => "续写卡",
+        "plan_segments" => "分段清单",
+        "write_segment" => "写段",
+        _ => "改写卡",
+    }
+}
+
+/// 按字符数截断；返回（截断后的文本，是否发生了截断）。
+fn clamp_chars(text: &str, max_chars: usize) -> (String, bool) {
+    if text.chars().count() <= max_chars {
+        return (text.to_string(), false);
+    }
+    (text.chars().take(max_chars).collect(), true)
+}
+
+/// 空的 segment 卡骨架（kind = segment，session 待填）。
+fn new_segment_card(session_id: Option<String>) -> GenerationCard {
+    GenerationCard {
+        kind: "segment".to_string(),
+        text: String::new(),
+        anchor: None,
+        start_line: None,
+        end_line: None,
+        whole_chapter: false,
+        session_id,
+        segment_index: None,
+        plan: None,
+        is_truncated: None,
+    }
+}
+
+/// 解析分段清单数组：index 必有、goal 非空的项才算有效，脏数据直接丢弃。
+fn parse_plan_items(value: &serde_json::Value) -> Vec<SegmentPlanItem> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let index = item.get("index").and_then(serde_json::Value::as_u64)? as u32;
+                    let goal = item
+                        .get("goal")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|goal| !goal.is_empty())?
+                        .to_string();
+                    let is_closing = item
+                        .get("isClosing")
+                        .or_else(|| item.get("is_closing"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    Some(SegmentPlanItem {
+                        index,
+                        goal,
+                        is_closing,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 从分段工具的终卡入参解析合并卡载荷：plan_segments 给清单；
+/// write_segment 给段序号 + 正文（超 500 字截断标记）+ 可选的调整后清单。
+fn parse_segment_card(tool: &str, input: &str, request: &GenerationRequest) -> GenerationCard {
+    let session_id = request
+        .segment_session
+        .as_ref()
+        .and_then(|session| session.session_id.clone());
+    let mut card = new_segment_card(session_id);
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(input.trim()) else {
+        return card;
+    };
+    if tool == "plan_segments" {
+        let plan = parse_plan_items(value.get("segments").unwrap_or(&serde_json::Value::Null));
+        if !plan.is_empty() {
+            card.plan = Some(plan);
+        }
+        return card;
+    }
+    // write_segment。
+    card.segment_index = Some(value["index"].as_u64().unwrap_or(0) as u32);
+    let text = value["text"].as_str().unwrap_or("");
+    let (clamped, truncated) = clamp_chars(text, SEGMENT_MAX_CHARS);
+    card.text = clamped;
+    card.is_truncated = truncated.then_some(true);
+    let updated = value
+        .get("updatedPlan")
+        .or_else(|| value.get("updated_plan"))
+        .filter(|plan| plan.is_array());
+    if let Some(plan) = updated {
+        let items = parse_plan_items(plan);
+        if !items.is_empty() {
+            card.plan = Some(items);
+        }
+    }
+    card
+}
+
+/// 从流式半截入参 JSON 里增量抽取整数字段（如 write_segment 的 index）。
+fn extract_partial_number(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let key_pos = json.find(&needle)?;
+    let rest = &json[key_pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// 偷懒模式本轮的分段上下文三块：清单（带完成标记）、待入稿片段、本段目标。
+/// 放在【正文最近内容】之后、【任务】之前（见 render_user）。
+fn segment_context_blocks(session: &SegmentSessionState) -> String {
+    if session.plan.is_empty() {
+        return String::new();
+    }
+    let written =
+        |index: u32| session.segments.iter().any(|segment| segment.index == index);
+    let mut blocks = String::from("【本章分段清单】\n");
+    for item in &session.plan {
+        let status = if written(item.index) {
+            "已写出"
+        } else if session.write_index == Some(item.index) {
+            "本轮要写"
+        } else {
+            "待写"
+        };
+        let closing = if item.is_closing { "（收尾段）" } else { "" };
+        blocks.push_str(&format!(
+            "{}. {}{}【{}】\n",
+            item.index, item.goal, closing, status
+        ));
+    }
+    if !session.segments.is_empty() {
+        blocks.push_str("【待入稿片段】（已写出、作者尚未插入正文的段落，按序）\n");
+        for segment in &session.segments {
+            blocks.push_str(&format!("（第 {} 段）{}\n\n", segment.index, segment.text));
+        }
+    }
+    if let Some(index) = session.write_index {
+        if let Some(item) = session.plan.iter().find(|item| item.index == index) {
+            blocks.push_str(&format!("【本段目标】第 {} 段：{}\n", index, item.goal));
+        }
+    }
+    blocks
 }
 
 /// 改写「提交卡」工具：不在服务端落正文，只把正文交给前端卡片，
@@ -1239,8 +1553,202 @@ pub fn assemble_discussion_tools(
     tools
 }
 
+/// 日常模式的工具装配：续写卡 + 改写卡 + 只读检索（设定集可读、不能出设定卡）+
+/// 正文检索与读取。与全能模式的差别只在去掉了设定提案工具。
+pub fn assemble_daily_tools(
+    store: Arc<Store>,
+    chapter_content: &str,
+    book_id: &str,
+    chapter_no: usize,
+) -> Vec<Box<dyn AgentTool>> {
+    let mut tools: Vec<Box<dyn AgentTool>> = vec![
+        Box::new(CardTool {
+            name: "continue_writing",
+            description: "续写正文片段：按作者要求接着正文末尾往下写时调用，单次生成的正文不得超过 500 字。\
+修改、替换已有文字不要用本工具，用 rewrite_text。一轮只调用一次，提交即本轮完成。",
+        }),
+    ];
+    tools.extend(assemble_discussion_tools(store, chapter_content, book_id, chapter_no));
+    tools
+}
+
+/// 写作模式的工具装配（原「全能」模式）：续写卡 + 改写卡 + 设定提案 +
+/// 全套只读检索 + 正文检索与读取。全能档使用这一份清单。
+pub fn assemble_writing_tools(
+    store: Arc<Store>,
+    chapter_content: &str,
+    book_id: &str,
+    chapter_no: usize,
+) -> Vec<Box<dyn AgentTool>> {
+    let mut tools: Vec<Box<dyn AgentTool>> = vec![
+        Box::new(CardTool {
+            name: "continue_writing",
+            description: "续写正文：作者想让你接着正文末尾往下写新内容时调用。\
+修改、替换已有文字（改写/重写/年轻化等）不要用本工具，用 rewrite_text。\
+一轮只调用一次，提交即本轮完成。",
+        }),
+        Box::new(CardTool {
+            name: "rewrite_text",
+            description: "改写正文：作者想修改、替换或重写已有文字（年轻化、换风格、调整某段、整章重写等）时调用；\
+定位方式三选一：anchor 给被替换的原文片段，或 start_line/end_line 按行定位（口径与 grep_text 一致），\
+整章替换用 whole_chapter=true 且 text 给整章新正文。\
+一轮只调用一次，提交即本轮完成。",
+        }),
+    ];
+    tools.extend(codex::codex_agent_tools(Arc::clone(&store), chapter_no));
+    tools.extend(assemble_text_tools(store, book_id, chapter_no, chapter_content));
+    tools
+}
+
+/// 偷懒模式的工具装配：排段 + 写段两个编排工具（替代续写卡）+ 改写卡 +
+/// 只读检索（设定集可读、不能出设定提案）。每轮按请求带入的清单校验段序号。
+pub fn assemble_lazy_tools(
+    store: Arc<Store>,
+    chapter_content: &str,
+    book_id: &str,
+    chapter_no: usize,
+    session: &SegmentSessionState,
+) -> Vec<Box<dyn AgentTool>> {
+    let mut tools: Vec<Box<dyn AgentTool>> = vec![
+        Box::new(PlanSegmentsTool),
+        Box::new(WriteSegmentTool {
+            plan: session.plan.clone(),
+        }),
+        Box::new(CardTool {
+            name: "rewrite_text",
+            description: "改写正文：作者要求修改、替换或重写已有文字（润色、换风格、调整某段、整章重写等）时调用；\
+定位方式三选一：anchor 给被替换的原文片段，或 start_line/end_line 按行定位（口径与 grep_text 一致），\
+整章替换用 whole_chapter=true 且 text 给整章新正文。\
+一轮只调用一次，提交即本轮完成。",
+        }),
+    ];
+    tools.extend(assemble_research_tools(store, book_id, chapter_no, chapter_content));
+    tools
+}
+
+/// 偷懒模式·排段工具：提交整章分段清单，提交即本轮结束（final 工具）。
+struct PlanSegmentsTool;
+
+impl AgentTool for PlanSegmentsTool {
+    fn name(&self) -> &str {
+        "plan_segments"
+    }
+
+    fn description(&self) -> &str {
+        "提交本章正文的分段清单：把整章拆成 3～8 段（每段不超过 500 字），\
+按写作顺序给出每段的目标，最后一段 isClosing=true（收尾段）。\
+提交后本轮结束，逐段写作由后续轮次推进。"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "segments": {
+                    "type": "array",
+                    "description": "分段清单，按写作顺序排列",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "index": {"type": "integer", "description": "段序号，从 1 开始连续编号"},
+                            "goal": {"type": "string", "description": "这一段要写什么（一句话目标）"},
+                            "isClosing": {"type": "boolean", "description": "最后一段（收尾段）为 true，其余省略"}
+                        },
+                        "required": ["index", "goal"]
+                    }
+                }
+            },
+            "required": ["segments"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = serde_json::from_str::<serde_json::Value>(input.trim())
+            .map_err(|_| AppError::Validation("工具入参需要是 JSON 对象".to_string()))?;
+        let items = parse_plan_items(value.get("segments").unwrap_or(&serde_json::Value::Null));
+        if items.is_empty() {
+            return Err(AppError::Validation(
+                "分段清单不能为空：给出每段的 index 与 goal".to_string(),
+            ));
+        }
+        Ok("分段清单已展示给作者，本轮结束。不要在本轮继续调用 write_segment。".to_string())
+    }
+
+    fn is_final(&self) -> bool {
+        true
+    }
+}
+
+/// 偷懒模式·写段工具：写出清单中的一段正文（≤500 字），一段一轮（final 工具）。
+struct WriteSegmentTool {
+    /// 本轮请求带入的清单：校验 index 存在，不存在时报错让模型对照自纠。
+    plan: Vec<SegmentPlanItem>,
+}
+
+impl AgentTool for WriteSegmentTool {
+    fn name(&self) -> &str {
+        "write_segment"
+    }
+
+    fn description(&self) -> &str {
+        "写出分段清单中的一段正文（不超过 500 字）：只写【本段目标】指的这一段，\
+衔接【待入稿片段】往下推进，不重复已有段落；\
+需要调整后续分段时在 updatedPlan 里给出调整后的完整清单。一轮只调用一次。"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "index": {"type": "integer", "description": "要写的段序号（与【本段目标】一致）"},
+                "text": {"type": "string", "description": "本段正文，不超过 500 字"},
+                "updatedPlan": {
+                    "type": "array",
+                    "description": "可选：情节需要调整时给出调整后的完整分段清单，结构与 plan_segments 的 segments 相同",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "index": {"type": "integer"},
+                            "goal": {"type": "string"},
+                            "isClosing": {"type": "boolean"}
+                        },
+                        "required": ["index", "goal"]
+                    }
+                }
+            },
+            "required": ["index", "text"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = serde_json::from_str::<serde_json::Value>(input.trim())
+            .map_err(|_| AppError::Validation("工具入参需要是 JSON 对象".to_string()))?;
+        let index = value
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| AppError::Validation("缺少 index（段序号）".to_string()))?
+            as u32;
+        if !self.plan.iter().any(|item| item.index == index) {
+            return Err(AppError::Validation(format!(
+                "分段清单里没有第 {index} 段：对照【本章分段清单】核对段序号后重试"
+            )));
+        }
+        let text = value
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| AppError::Validation(format!("第 {index} 段缺少正文 text")))?;
+        let _ = text;
+        Ok("本段正文已展示给作者，本轮完成。等待下一轮再写下一段。".to_string())
+    }
+
+    fn is_final(&self) -> bool {
+        true
+    }
+}
+
 /// 只读检索工具装配（不含改写卡）：设定集检索 + 正文检索与读取。
-/// 讨论模式与写作编排 Agent（ADR 0008）共用。
 pub(crate) fn assemble_research_tools(
     store: Arc<Store>,
     book_id: &str,
@@ -1248,19 +1756,31 @@ pub(crate) fn assemble_research_tools(
     chapter_content: &str,
 ) -> Vec<Box<dyn AgentTool>> {
     let mut tools = codex::codex_read_tools(Arc::clone(&store), chapter_no);
-    tools.push(Box::new(GrepChapterTool {
-        store: Arc::clone(&store),
-        book_id: book_id.to_string(),
-        chapter_no,
-        content: chapter_content.to_string(),
-    }));
-    tools.push(Box::new(ReadChapterTool {
-        store: Arc::clone(&store),
-        book_id: book_id.to_string(),
-        chapter_no,
-        content: chapter_content.to_string(),
-    }));
+    tools.extend(assemble_text_tools(store, book_id, chapter_no, chapter_content));
     tools
+}
+
+/// 正文检索与读取工具：写作模式的提案工具集已含设定集检索，单独取这一组避免重复装配。
+fn assemble_text_tools(
+    store: Arc<Store>,
+    book_id: &str,
+    chapter_no: usize,
+    chapter_content: &str,
+) -> Vec<Box<dyn AgentTool>> {
+    vec![
+        Box::new(GrepChapterTool {
+            store: Arc::clone(&store),
+            book_id: book_id.to_string(),
+            chapter_no,
+            content: chapter_content.to_string(),
+        }),
+        Box::new(ReadChapterTool {
+            store,
+            book_id: book_id.to_string(),
+            chapter_no,
+            content: chapter_content.to_string(),
+        }),
+    ]
 }
 
 /// 码字的正文检索工具：按关键词搜正文，返回匹配行及前后文（带行号）。
@@ -1310,6 +1830,50 @@ mod tool_assembly_tests {
                 "讨论模式不应装配 {forbidden}"
             );
         }
+    }
+
+    /// 偷懒模式装配新清单：排段 + 写段 + 改写卡 + 只读检索，无续写卡与提案工具。
+    #[test]
+    fn lazy_mode_assembles_segment_toolset() {
+        let store = Arc::new(Store::open_in_memory().expect("内存库初始化"));
+        let session = SegmentSessionState {
+            session_id: Some("s1".to_string()),
+            plan: vec![SegmentPlanItem {
+                index: 1,
+                goal: "开场".to_string(),
+                is_closing: false,
+            }],
+            segments: vec![],
+            write_index: Some(1),
+        };
+        let tools = assemble_lazy_tools(store, "", "b1", 1, &session);
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+        for expected in [
+            "plan_segments",
+            "write_segment",
+            "rewrite_text",
+            "search_facts",
+            "grep_text",
+        ] {
+            assert!(names.contains(&expected), "偷懒模式应装配 {expected}");
+        }
+        for forbidden in [
+            "continue_writing",
+            "propose_codex",
+            "edit_codex",
+            "delete_codex",
+        ] {
+            assert!(
+                !names.contains(&forbidden),
+                "偷懒模式不应装配 {forbidden}"
+            );
+        }
+        // write_segment 的段序号按本轮清单校验：清单里没有的段直接拒绝让模型自纠。
+        let error = AgentTool::call(&*tools[1], r#"{"index":9,"text":"正文"}"#).unwrap_err();
+        assert_eq!(error.code(), "validation");
+        let ok = AgentTool::call(&*tools[1], r#"{"index":1,"text":"正文"}"#)
+            .expect("清单内的段应通过");
+        assert!(ok.contains("本轮完成"));
     }
 }
 
@@ -1636,9 +2200,6 @@ pub(crate) fn tool_step_label(name: &str, input: &str) -> String {
         ("propose_codex", "提交提案"),
         ("grep_text", "查正文"),
         ("read_text", "读正文"),
-        ("write_beat", "写出本拍"),
-        ("offer_outlines", "提供梗概"),
-        ("generate_card", "补作战卡"),
     ];
     let verb = VERBS
         .iter()
@@ -1722,7 +2283,6 @@ fn count_words(text: &str) -> i64 {
 #[cfg(test)]
 mod partial_string_tests {
     use super::extract_partial_string;
-
     #[test]
     fn extracts_closed_and_partial_strings() {
         // 完整 JSON：闭合引号截断。
@@ -2094,5 +2654,123 @@ mod read_text_tool_tests {
         let tool = tool(store_with_chapters());
         let error = AgentTool::call(&tool, r#"{"end_line":2}"#).unwrap_err();
         assert_eq!(error.code(), "validation");
+    }
+}
+
+#[cfg(test)]
+mod segment_tools_tests {
+    use super::*;
+    use crate::shared::dto::{SegmentDraftItem, SegmentPlanItem};
+
+    fn request(session: SegmentSessionState) -> GenerationRequest {
+        GenerationRequest {
+            model_id: None,
+            book_id: "b1".to_string(),
+            chapter_id: "c1".to_string(),
+            prompt: String::new(),
+            chapter_content: None,
+            history: vec![],
+            thinking_effort: None,
+            action: Some("lazy".to_string()),
+            segment_session: Some(session),
+        }
+    }
+
+    fn session() -> SegmentSessionState {
+        SegmentSessionState {
+            session_id: Some("s1".to_string()),
+            plan: vec![SegmentPlanItem {
+                index: 1,
+                goal: "开场".to_string(),
+                is_closing: false,
+            }],
+            segments: vec![],
+            write_index: Some(1),
+        }
+    }
+
+    #[test]
+    fn write_segment_card_truncates_at_500_chars() {
+        let req = request(session());
+        let long = "字".repeat(600);
+        let input = format!(r#"{{"index":1,"text":"{long}"}}"#);
+        let card = parse_segment_card("write_segment", &input, &req);
+        assert_eq!(card.text.chars().count(), SEGMENT_MAX_CHARS);
+        assert_eq!(card.is_truncated, Some(true));
+        assert_eq!(card.segment_index, Some(1));
+        assert_eq!(card.session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn write_segment_card_carries_updated_plan() {
+        let req = request(session());
+        let input = r#"{"index":2,"text":"正文","updatedPlan":[{"index":2,"goal":"新目标","isClosing":true}]}"#;
+        let card = parse_segment_card("write_segment", input, &req);
+        let plan = card.plan.expect("应带调整后的清单");
+        assert_eq!(plan.len(), 1);
+        assert!(plan[0].is_closing);
+        assert_eq!(card.is_truncated, None);
+    }
+
+    #[test]
+    fn plan_segments_card_parses_valid_items_only() {
+        let req = request(session());
+        let input = r#"{"segments":[{"index":1,"goal":"开场"},{"index":2,"goal":"收尾","isClosing":true},{"index":3,"goal":""}]}"#;
+        let card = parse_segment_card("plan_segments", input, &req);
+        let plan = card.plan.expect("应带清单");
+        assert_eq!(plan.len(), 2, "goal 为空的项被丢弃");
+        assert!(plan[1].is_closing);
+        assert!(card.text.is_empty());
+    }
+
+    #[test]
+    fn segment_blocks_render_three_sections() {
+        let state = SegmentSessionState {
+            session_id: Some("s1".to_string()),
+            plan: vec![
+                SegmentPlanItem {
+                    index: 1,
+                    goal: "开场".to_string(),
+                    is_closing: false,
+                },
+                SegmentPlanItem {
+                    index: 2,
+                    goal: "对峙".to_string(),
+                    is_closing: false,
+                },
+                SegmentPlanItem {
+                    index: 3,
+                    goal: "收尾".to_string(),
+                    is_closing: true,
+                },
+            ],
+            segments: vec![SegmentDraftItem {
+                index: 1,
+                text: "第一段正文。".to_string(),
+            }],
+            write_index: Some(2),
+        };
+        let blocks = segment_context_blocks(&state);
+        assert!(blocks.contains("【本章分段清单】"));
+        assert!(blocks.contains("1. 开场【已写出】"));
+        assert!(blocks.contains("2. 对峙【本轮要写】"));
+        assert!(blocks.contains("3. 收尾（收尾段）【待写】"));
+        assert!(blocks.contains("【待入稿片段】"));
+        assert!(blocks.contains("（第 1 段）第一段正文。"));
+        assert!(blocks.contains("【本段目标】第 2 段：对峙"));
+    }
+
+    #[test]
+    fn empty_plan_renders_no_blocks() {
+        assert!(segment_context_blocks(&SegmentSessionState::default()).is_empty());
+    }
+
+    #[test]
+    fn extract_partial_number_reads_index() {
+        assert_eq!(
+            extract_partial_number(r#"{"index":3,"text":"雨"#, "index"),
+            Some(3)
+        );
+        assert_eq!(extract_partial_number(r#"{"text":"雨"#, "index"), None);
     }
 }

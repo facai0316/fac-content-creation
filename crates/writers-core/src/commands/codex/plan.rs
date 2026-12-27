@@ -145,8 +145,7 @@ impl AppContext {
     /// 生成作战图：把意向、当前卷计划、上一章摘要、未收口的剧情线、出场候选
     /// 实体的一句话简介交给模型，要求返回结构化结果并做确定性写前检查。
     /// 意向为空也允许生成（只根据账目生成）。一次非流式调用，不挂载工具。
-    /// 网关与模型参数在这里解析后交给 `generate_chapter_plan_with`；
-    /// 编排工具 generate_card（ADR 0008）复用同一个核心实现。
+    /// 网关与模型参数在这里解析后交给 `generate_chapter_plan_with`。
     pub fn generate_chapter_plan(
         &self,
         book_id: &str,
@@ -242,18 +241,16 @@ impl AppContext {
     }
 }
 
-/// 补卡流式回调（ADR 0008 编排工具 generate_card 用）：`on_reasoning` 收
-/// 思考增量，`on_delta` 收正文增量。作战图面板入口不传（保持非流式）。
+/// 作战图生成的流式回调：`on_reasoning` 收思考增量，`on_delta` 收正文增量。
+/// 作战图面板入口不传（保持非流式）。
 pub struct PlanStreamHooks<'a> {
     pub on_reasoning: &'a mut dyn FnMut(&str),
     pub on_delta: &'a mut dyn FnMut(&str),
 }
 
-/// 生成作战图的核心实现（ADR 0008）：网关与模型参数由调用方注入——
-/// `AppContext::generate_chapter_plan` 解析 discuss 槽位模型后转发，
-/// 写作编排工具 `generate_card` 用 discuss 槽位网关直接调用，两条路径
-/// 共享同一份提示词装配与校验落库逻辑。校验失败（如禁令超过 50 字）
-/// 以 Err 返回，调用方（工具）可让模型自纠重试。
+/// 生成作战图的核心实现：网关与模型参数由调用方注入——
+/// `AppContext::generate_chapter_plan` 解析 discuss 槽位模型后调用。
+/// 校验失败（如禁令超过 50 字）以 Err 返回。
 /// `hooks` 有值时走流式网关（增量原样透传给调用方），否则保持非流式。
 pub fn generate_chapter_plan_with(
     store: &crate::store::Store,

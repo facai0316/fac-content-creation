@@ -205,6 +205,43 @@ pub struct ChatTurnDto {
     pub content: String,
 }
 
+/// 分段清单项：偷懒模式 plan_segments 的每段目标（index 从 1 连续编号）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentPlanItem {
+    pub index: u32,
+    pub goal: String,
+    #[serde(default)]
+    pub is_closing: bool,
+}
+
+/// 已生成的段落文本（前端随请求带回，后端不落库）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentDraftItem {
+    pub index: u32,
+    pub text: String,
+}
+
+/// 偷懒模式分段会话状态：由前端每轮请求带入，后端无状态不建表；
+/// 持久化形式是消息内的合并卡（kind = segment）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentSessionState {
+    /// 会话 ID：多轮共用，也是合并卡的 cardId。
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// 分段清单（排段轮为空）。
+    #[serde(default)]
+    pub plan: Vec<SegmentPlanItem>,
+    /// 已生成未插入的段落文本。
+    #[serde(default)]
+    pub segments: Vec<SegmentDraftItem>,
+    /// 本轮要写的段 index；None 表示本轮是排段轮（plan_segments）。
+    #[serde(default)]
+    pub write_index: Option<u32>,
+}
+
 /// 右栏生成请求。`chapterContent` 允许传前端未落库的正文，保证引用基于最新内容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -223,6 +260,13 @@ pub struct GenerationRequest {
     /// 经 genai reasoning_effort 与 extra_body(thinking) 双通道下发。
     #[serde(default)]
     pub thinking_effort: Option<String>,
+    /// 生成动作：缺省为讨论；"daily"/"lazy"/"auto" 是写作三档，差异见各档
+    /// system 与工具装配（lazy = 分段接力）。
+    #[serde(default)]
+    pub action: Option<String>,
+    /// 偷懒模式的分段会话状态：前端每轮带入，仅 action = "lazy" 时有意义。
+    #[serde(default)]
+    pub segment_session: Option<SegmentSessionState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -979,8 +1023,11 @@ fn default_thread_status() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexTimelineDto {
-    pub chapter_id: String,
+    /// 对应章节；预埋行（章节尚不存在）为 None。
+    pub chapter_id: Option<String>,
     pub book_id: String,
+    /// 章号（从 1 起）。
+    pub chapter_no: i64,
     pub story_time: String,
     /// JSON 数组原文（事件项结构沿用旧事件字段）。
     pub events: String,
@@ -991,7 +1038,12 @@ pub struct CodexTimelineDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexTimelineInput {
-    pub chapter_id: String,
+    /// 对应章节 id；预埋行（章节尚不存在）传 None 并给 chapter_no。
+    #[serde(default)]
+    pub chapter_id: Option<String>,
+    /// 预埋行的章号；有 chapter_id 时忽略。
+    #[serde(default)]
+    pub chapter_no: Option<i64>,
     #[serde(default)]
     pub story_time: Option<String>,
     /// JSON 数组原文；为空表示清空或保持（由调用方决定）。
@@ -1199,125 +1251,36 @@ pub struct CodexOptionsInput {
     pub knowledge_enabled: bool,
 }
 
-// ---------- 正文流水线（ADR 0007）----------
+// ---------- 后台任务登记表 ----------
 
-/// 流水线档位：同一状态机服务三档，差异只在暂停点。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Tier {
-    /// 日常档：每拍暂停，质量最高。
-    Daily,
-    /// 偷懒档：仅作者自选节奏的暂停点。
-    Lazy,
-    /// 全托档：只停在终态。
-    Auto,
-}
-
-impl Tier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Tier::Daily => "daily",
-            Tier::Lazy => "lazy",
-            Tier::Auto => "auto",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "daily" => Some(Tier::Daily),
-            "lazy" => Some(Tier::Lazy),
-            "auto" => Some(Tier::Auto),
-            _ => None,
-        }
-    }
-}
-
-/// 运行状态（小写蛇形序列化）。
+/// 后台任务状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RunState {
-    /// 等作战卡确认。
-    AwaitingCard,
-    /// 补卡中：本章还没有作战卡，Agent 正在调 generate_card 补卡（ADR 0008）。
-    FillingCard,
-    /// 选梗概。
-    Choosing,
-    /// Agent 编排出文中（ADR 0008）。
-    Writing,
-    /// 打样与出文（旧流水线状态，仅旧运行兼容；恢复时归一为 Writing）。
-    Drafting,
-    /// 审核中（旧流水线状态，仅旧运行兼容；恢复时归一为 Writing）。
-    Reviewing,
-    /// 修订中（旧流水线状态，仅旧运行兼容；恢复时归一为 Writing）。
-    Revising,
-    /// 修订封顶，待作者裁决。
-    Capped,
-    /// 一拍已入稿，等下一拍。
-    Landed,
-    /// 全部节拍完成。
-    Finished,
-    /// 被取消或失败终止。
-    Blocked,
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
 }
 
-impl RunState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RunState::AwaitingCard => "awaiting_card",
-            RunState::FillingCard => "filling_card",
-            RunState::Choosing => "choosing",
-            RunState::Writing => "writing",
-            RunState::Drafting => "drafting",
-            RunState::Reviewing => "reviewing",
-            RunState::Revising => "revising",
-            RunState::Capped => "capped",
-            RunState::Landed => "landed",
-            RunState::Finished => "finished",
-            RunState::Blocked => "blocked",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "awaiting_card" => Some(RunState::AwaitingCard),
-            "filling_card" => Some(RunState::FillingCard),
-            "choosing" => Some(RunState::Choosing),
-            "writing" => Some(RunState::Writing),
-            "drafting" => Some(RunState::Drafting),
-            "reviewing" => Some(RunState::Reviewing),
-            "revising" => Some(RunState::Revising),
-            "capped" => Some(RunState::Capped),
-            "landed" => Some(RunState::Landed),
-            "finished" => Some(RunState::Finished),
-            "blocked" => Some(RunState::Blocked),
-            _ => None,
-        }
-    }
-}
-
-/// 决策日志里的一条（只追加，seq 从 1 起递增）。
+/// 后台任务登记表里的一条：所有不阻塞界面运行的任务都登记在这里，
+/// 前端消息队列据此展示进度与结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LogEntry {
-    pub seq: u64,
-    /// outlines / choice / draft / review / revise / landed / blocked / rollback。
-    pub kind: String,
-    pub beat: u64,
-    pub payload: serde_json::Value,
-}
-
-/// 流水线运行的前端投影。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProseRunDto {
+pub struct BackgroundTaskDto {
     pub id: String,
-    pub book_id: String,
-    pub chapter_id: String,
-    pub tier: Tier,
-    pub state: RunState,
-    pub beat_index: u64,
-    /// 卡快照里的节拍数。
-    pub beat_count: u64,
-    pub sample_text: Option<String>,
-    pub log: Vec<LogEntry>,
+    /// 任务种类：`extract_chapter`（章节提取设定）/ `extract_draft`（草稿提取设定）。
+    pub kind: String,
+    /// 给作者看的任务名，如「提取设定：第 3 章 雪夜来客」。
+    pub label: String,
+    pub status: TaskStatus,
+    /// 进度百分比（0-100）；无法度量进度的任务为 None，前端按不确定进度展示。
+    pub progress: Option<u8>,
+    /// 当前阶段或结果的说明文字。
+    pub message: Option<String>,
+    /// 失败原因，仅 failed 状态携带。
+    pub error: Option<String>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
 }
+

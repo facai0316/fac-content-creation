@@ -16,7 +16,7 @@ pub mod timeline;
 pub mod tools;
 pub mod writeback;
 
-pub use tools::codex_read_tools;
+pub use tools::{codex_agent_tools, codex_read_tools};
 pub use writeback::{
     apply_reverse, inbox_groups, is_suppressed, keep_chapter, process_extract_batch, undo_chapter,
     undo_ledger_entry, verify_evidence,
@@ -1172,14 +1172,20 @@ impl AppContext {
             Ok(extract_context_block(conn, book_id, chapter_id, chapter_number)?)
         })?;
         let chapter_line = format!("【当前章节】第 {chapter_number} 章 {chapter_title}");
-        self.extract_codex_from_text(
+        let task_id = self.background.begin(
+            "extract_chapter",
+            &format!("提取设定：第 {chapter_number} 章 {chapter_title}"),
+        );
+        let result = self.extract_codex_from_text(
             book_id,
             book_title,
             &content,
             &chapter_line,
             &context_block,
             Some(chapter_id),
-        )
+            Some(&task_id),
+        );
+        self.settle_task(&task_id, "设定提取完成", result)
     }
 
     /// 草稿抽取：从书级草稿提取设定提案。草稿没有来源章节，
@@ -1197,18 +1203,51 @@ impl AppContext {
             Ok((book.title, draft.title, draft.content))
         })?;
 
-        self.extract_codex_from_text(
+        let task_id = self
+            .background
+            .begin("extract_draft", &format!("提取设定：草稿「{title}」"));
+        let result = self.extract_codex_from_text(
             book_id,
             book_title,
             &content,
             &format!("【草稿】{title}"),
             "",
             None,
-        )
+            Some(&task_id),
+        );
+        self.settle_task(&task_id, "设定提取完成", result)
+    }
+
+    /// 把一次抽取的结果记进后台任务登记表：成功写结果摘要，失败写原因，
+    /// 然后原样返回结果（失败照常向上抛，调用方的错误处理不变）。
+    fn settle_task(
+        &self,
+        task_id: &str,
+        done_label: &str,
+        result: AppResult<ExtractResultDto>,
+    ) -> AppResult<ExtractResultDto> {
+        match result {
+            Ok(outcome) => {
+                let _ = self.background.finish(
+                    task_id,
+                    Ok(&format!(
+                        "{done_label}：{pending} 条待确认提案，自动入账 {posted} 条",
+                        pending = outcome.pending.len(),
+                        posted = outcome.posted,
+                    )),
+                );
+                Ok(outcome)
+            }
+            Err(error) => {
+                let _ = self.background.finish(task_id, Err(&error.to_string()));
+                Err(error)
+            }
+        }
     }
 
     /// 提取的公共实现：按来源文本做一次非流式调用，解析提案后写回。
     /// `source_chapter_id` 为 None 时走草稿提取的账目口径（事实起点/来源记空）。
+    /// `running_task_id` 是这次提取在后台任务登记表里的条目，用来更新阶段说明。
     #[allow(clippy::too_many_arguments)]
     fn extract_codex_from_text(
         &self,
@@ -1218,6 +1257,7 @@ impl AppContext {
         source_line: &str,
         context_block: &str,
         source_chapter_id: Option<&str>,
+        running_task_id: Option<&str>,
     ) -> AppResult<ExtractResultDto> {
         if content.trim().is_empty() {
             return Err(AppError::Validation("这份文字还没有内容，无法提取设定".to_string()));
@@ -1239,6 +1279,14 @@ impl AppContext {
         );
 
         let prompt_tokens = crate::llm::estimate_tokens(&prompt) as i64;
+        // 非流式调用中途没有增量，进度按不确定展示，只标明当前阶段。
+        let message = format!(
+            "模型正在读取正文（约 {} 字）并提取设定…",
+            content.chars().count()
+        );
+        if let Some(task_id) = running_task_id {
+            self.background.update(task_id, None, &message);
+        }
         let response = gateway.chat(crate::llm::ChatRequest {
             model: model_record.name.clone(),
             temperature: model_record.temperature,
@@ -1270,6 +1318,9 @@ impl AppContext {
         self.store.with_conn(|conn| usage::insert(conn, &usage_record))?;
 
         let proposals = parse_extract_output(&response.content, EXTRACT_MAX_PROPOSALS);
+        if let Some(task_id) = running_task_id {
+            self.background.update(task_id, Some(90), "正在核对原句并写入提案…");
+        }
         let outcome = self.store.with_conn(|conn| {
             process_extract_batch(conn, book_id, source_chapter_id, content, proposals)
         })?;
@@ -1877,14 +1928,15 @@ pub fn materialize(
             )?;
         }
         CodexProposalPayload::Timeline { chapter, story_time, events, outcome, .. } => {
-            let chapter_id = codex::chapter_id_at_order(conn, book_id, *chapter)?.ok_or_else(|| {
-                AppError::Validation(format!("第 {chapter} 章不存在，无法写入时间线"))
-            })?;
+            // 章节还不存在时按章号预埋，等该章写入时间线时合并；不再要求章节已存在。
+            let chapter_id = codex::chapter_id_at_order(conn, book_id, *chapter)?;
             codex::upsert_timeline(
                 conn,
                 &codex::TimelineRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
                     chapter_id,
                     book_id: book_id.to_string(),
+                    chapter_no: *chapter,
                     story_time: story_time.trim().to_string(),
                     events: serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string()),
                     outcome: outcome.trim().to_string(),
