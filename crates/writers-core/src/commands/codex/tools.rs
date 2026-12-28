@@ -11,7 +11,10 @@ use std::sync::Arc;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use super::{insert_proposal_record, InsertOutcome};
+use super::{
+    discard_proposal_record, insert_proposal_record, list_pending_summaries, update_proposal_record,
+    InsertOutcome, UpdateOutcome,
+};
 use crate::agent::AgentTool;
 use crate::commands::codex::options::codex_knowledge_enabled;
 use crate::codex::brief::{label_of, state_key_label, FACET_LABELS};
@@ -26,12 +29,15 @@ const TOOL_RESULT_TOKENS: usize = 1_000;
 /// search_facts 单次返回的事实条数上限。
 const SEARCH_FACTS_MAX_ITEMS: usize = 10;
 
-/// react 模式的设定集工具集：只读检索 + 提案（搭设/全能用）。
+/// react 模式的设定集工具集：只读检索 + 提案 + 提案卡管理（搭设/全能用）。
 pub fn codex_agent_tools(store: Arc<Store>, current_chapter: usize) -> Vec<Box<dyn AgentTool>> {
     let mut tools = codex_read_tools(Arc::clone(&store), current_chapter);
     tools.push(Box::new(ProposeCodexTool { store: Arc::clone(&store) }));
     tools.push(Box::new(EditCodexTool { store: Arc::clone(&store) }));
-    tools.push(Box::new(DeleteCodexTool { store }));
+    tools.push(Box::new(DeleteCodexTool { store: Arc::clone(&store) }));
+    tools.push(Box::new(ListPendingProposalsTool { store: Arc::clone(&store) }));
+    tools.push(Box::new(UpdateProposalTool { store: Arc::clone(&store) }));
+    tools.push(Box::new(DiscardProposalTool { store }));
     tools
 }
 
@@ -792,7 +798,8 @@ impl AgentTool for ProposeCodexTool {
          key 可选 location/possession/role/goal/mood/health，同 key 旧状态会自动关闭；\
          剧情线 {\"type\":\"thread\",\"kind\":\"conflict\",\"title\":\"钥匙下落\",\"summary\":\"...\",\"parties\":[\"陈默\"],\"plantedChapter\":3}，\
          kind 可选 conflict/foreshadow/hook；\
-         剧情线推进 {\"type\":\"thread_beat\",\"title\":\"钥匙下落\",\"chapter\":5,\"note\":\"一句话推进\"}；\
+         剧情线推进 {\"type\":\"thread_beat\",\"title\":\"钥匙下落\",\"chapter\":5,\"note\":\"一句话推进\"}，\
+         title 必须是已有剧情线的原标题（先用 list_threads 查，不要自己概括一个标题），要开新剧情线用 thread；\
          条目 {\"type\":\"entry\",\"entityName\":\"陈默\",\"kind\":\"profile\",\"title\":\"身份\",\"content\":\"描述\",\"fromChapter\":12}；\
          条目过期 {\"type\":\"entry_close\",\"entityName\":\"陈默\",\"title\":\"身份\",\"toChapter\":11}；\
          关系 {\"type\":\"relation\",\"fromName\":\"A\",\"toName\":\"B\",\"relation\":\"师徒\",\"kind\":\"belonging\",\"fromChapter\":1}；\
@@ -802,47 +809,15 @@ impl AgentTool for ProposeCodexTool {
          章摘要（summary）、剧情线推进（thread_beat）、条目过期（entry_close）记录的是某一章里已经发生的事，\
          chapter / toChapter 必须是已经存在的章节，不要为还没写的章节提交这三类提案；\
          想提前安排后续剧情，改用 thread（新剧情线）或 timeline（预埋时间线）。\
-         相同内容的提案会被自动去重，返回 duplicate 或 suppressed 时不要再次提交。"
+         引用校验在提交时同步执行：entityName 必须是已有实体（含别名）或本轮已提交的实体提案；\
+         thread_beat 的剧情线、thread_beat/summary 的章节、edit/delete 的目标必须已存在。\
+         校验不通过会直接报错并说明缺什么，按报错提示用只读工具查现状、修正字段后重新提交，不要原样重试，也不要改让作者手动处理。\
+         相同内容的提案会被自动去重，返回 duplicate 或 suppressed 时不要再次提交。\
+         提交后发现内容有偏差，用 update_proposal 修改对应提案卡；作者不要这条提案时用 discard_proposal 撤回。"
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "book_id": {"type": "string", "description": "书 id"},
-                "type": {"type": "string", "description": "提案类型：entity/fact/state/thread/thread_beat/summary/timeline/entry/entry_close/relation/event"},
-                "category": {"type": "string", "description": "entity 必填：character/faction/location/item/creature/concept"},
-                "name": {"type": "string", "description": "entity：实体名称"},
-                "aliases": {"type": "array", "items": {"type": "string"}, "description": "entity：别名列表"},
-                "summary": {"type": "string", "description": "entity：一句话简介 / thread：剧情线概述"},
-                "chapter": {"type": "integer", "description": "entity/state/thread_beat/summary/timeline：来源章号"},
-                "entity_name": {"type": "string", "description": "fact/state/entry/event：所属实体名（entityName）"},
-                "text": {"type": "string", "description": "fact：事实文本"},
-                "facet": {"type": "string", "description": "fact：事实侧面，见工具说明"},
-                "slot": {"type": "string", "description": "fact：同类替换分组，可空"},
-                "from_chapter": {"type": "integer", "description": "fact/state/entry/relation：起始生效章号（fromChapter）"},
-                "key": {"type": "string", "description": "state：状态键（location/possession/role/goal/mood/health）"},
-                "value": {"type": "string", "description": "state：状态值"},
-                "kind": {"type": "string", "description": "thread/entry/relation/event 的类型枚举，见工具说明"},
-                "title": {"type": "string", "description": "thread/thread_beat/entry/event：标题或剧情线标题"},
-                "note": {"type": "string", "description": "thread_beat：一句话推进"},
-                "parties": {"type": "array", "items": {"type": "string"}, "description": "thread：当事人实体名列表"},
-                "planted_chapter": {"type": "integer", "description": "thread：埋设章号（plantedChapter）"},
-                "content": {"type": "string", "description": "entry：条目内容"},
-                "detail": {"type": "string", "description": "event：事件经过"},
-                "from_name": {"type": "string", "description": "relation：起点实体名（fromName）"},
-                "to_name": {"type": "string", "description": "relation：终点实体名（toName）"},
-                "relation": {"type": "string", "description": "relation：关系描述（如 师徒）"},
-                "to_chapter": {"type": "integer", "description": "entry_close：条目最后生效章号（toChapter，含）"},
-                "chapter_index": {"type": "integer", "description": "event：事件发生的章号（chapterIndex）"},
-                "story_time": {"type": "string", "description": "event/timeline：故事内时间（storyTime）"},
-                "ending_mood": {"type": "string", "description": "summary：情绪落点（endingMood）"},
-                "threads_touched": {"type": "array", "items": {"type": "string"}, "description": "summary：触及的剧情线标题（threadsTouched）"},
-                "events": {"type": "array", "items": {"type": "string"}, "description": "timeline：事件列表"},
-                "outcome": {"type": "string", "description": "timeline：不可逆变化"}
-            },
-            "required": ["book_id", "type"]
-        })
+        proposal_tool_parameters()
     }
 
     fn call(&self, input: &str) -> AppResult<String> {
@@ -937,6 +912,211 @@ impl AgentTool for EditCodexTool {
 
     fn call(&self, input: &str) -> AppResult<String> {
         submit_proposal_call(&self.store, input)
+    }
+}
+
+/// propose / update 两个提案工具共用的入参 schema（update 额外要求 proposal_id）。
+fn proposal_tool_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "book_id": {"type": "string", "description": "书 id"},
+            "type": {"type": "string", "description": "提案类型：entity/fact/state/thread/thread_beat/summary/timeline/entry/entry_close/relation/event"},
+            "category": {"type": "string", "description": "entity 必填：character/faction/location/item/creature/concept"},
+            "name": {"type": "string", "description": "entity：实体名称"},
+            "aliases": {"type": "array", "items": {"type": "string"}, "description": "entity：别名列表"},
+            "summary": {"type": "string", "description": "entity：一句话简介 / thread：剧情线概述"},
+            "chapter": {"type": "integer", "description": "entity/state/thread_beat/summary/timeline：来源章号"},
+            "entity_name": {"type": "string", "description": "fact/state/entry/event：所属实体名（entityName），必须是已有实体名或别名"},
+            "text": {"type": "string", "description": "fact：事实文本"},
+            "facet": {"type": "string", "description": "fact：事实侧面，见工具说明"},
+            "slot": {"type": "string", "description": "fact：同类替换分组，可空"},
+            "from_chapter": {"type": "integer", "description": "fact/state/entry/relation：起始生效章号（fromChapter）"},
+            "key": {"type": "string", "description": "state：状态键（location/possession/role/goal/mood/health）"},
+            "value": {"type": "string", "description": "state：状态值"},
+            "kind": {"type": "string", "description": "thread/entry/relation/event 的类型枚举，见工具说明"},
+            "title": {"type": "string", "description": "thread/thread_beat/entry/event：标题；thread_beat 时必须是 list_threads 查到的已有剧情线原标题"},
+            "note": {"type": "string", "description": "thread_beat：一句话推进"},
+            "parties": {"type": "array", "items": {"type": "string"}, "description": "thread：当事人实体名列表"},
+            "planted_chapter": {"type": "integer", "description": "thread：埋设章号（plantedChapter）"},
+            "content": {"type": "string", "description": "entry：条目内容"},
+            "detail": {"type": "string", "description": "event：事件经过"},
+            "from_name": {"type": "string", "description": "relation：起点实体名（fromName）"},
+            "to_name": {"type": "string", "description": "relation：终点实体名（toName）"},
+            "relation": {"type": "string", "description": "relation：关系描述（如 师徒）"},
+            "to_chapter": {"type": "integer", "description": "entry_close：条目最后生效章号（toChapter，含）"},
+            "chapter_index": {"type": "integer", "description": "event：事件发生的章号（chapterIndex）"},
+            "story_time": {"type": "string", "description": "event/timeline：故事内时间（storyTime）"},
+            "ending_mood": {"type": "string", "description": "summary：情绪落点（endingMood）"},
+            "threads_touched": {"type": "array", "items": {"type": "string"}, "description": "summary：触及的剧情线标题（threadsTouched）"},
+            "events": {"type": "array", "items": {"type": "string"}, "description": "timeline：事件列表"},
+            "outcome": {"type": "string", "description": "timeline：不可逆变化"}
+        },
+        "required": ["book_id", "type"]
+    })
+}
+
+// ---------- 提案卡管理（纠正 / 撤回已提交的提案） ----------
+
+struct ListPendingProposalsTool {
+    store: Arc<Store>,
+}
+
+impl AgentTool for ListPendingProposalsTool {
+    fn name(&self) -> &str {
+        "list_pending_proposals"
+    }
+
+    fn description(&self) -> &str {
+        "列当前待确认的提案卡（按提交顺序，含提案 id 与一行摘要）。\
+         作者用「第几条」「那张 XX 卡」指代提案时，先用本工具对上 proposal_id。\
+         入参 JSON：{\"book_id\":\"...\"}。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "book_id": {"type": "string", "description": "书 id"}
+            },
+            "required": ["book_id"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = tool_input(input)?;
+        let book_id = tool_book(&value)?.to_string();
+        self.store.with_conn(|conn| {
+            let rows = list_pending_summaries(conn, &book_id)?;
+            // 逐条累加，超预算即停并附提示。
+            let mut items: Vec<Value> = Vec::new();
+            let mut truncated = false;
+            for row in rows {
+                let item = json!({
+                    "id": row.id,
+                    "type": row.label,
+                    "summary": row.summary,
+                });
+                let mut probe = items.clone();
+                probe.push(item.clone());
+                if !fits(&json!({ "proposals": probe })) {
+                    truncated = true;
+                    break;
+                }
+                items.push(item);
+            }
+            if items.is_empty() {
+                return Ok("当前没有待确认的提案。".to_string());
+            }
+            let mut output = json!({ "proposals": items });
+            if truncated {
+                output["note"] = json!("提案较多已截断，请让作者先处理一部分再看剩余的");
+            }
+            Ok(output.to_string())
+        })
+    }
+}
+
+struct UpdateProposalTool {
+    store: Arc<Store>,
+}
+
+impl AgentTool for UpdateProposalTool {
+    fn name(&self) -> &str {
+        "update_proposal"
+    }
+
+    fn description(&self) -> &str {
+        "按 id 修改一张待确认的提案卡（作者纠正理解偏差时用）：\
+         入参 = proposal_id + 修改后的完整提案字段（字段与 propose_codex 完全一致，给完整内容，不要只给差异）。\
+         修改在原卡上生效，不需要作者确认修改本身，卡片仍在待确认队列等作者确认入库。\
+         proposal_id 可用 list_pending_proposals 查询；只能改 pending 状态的卡。\
+         入参 JSON：{\"book_id\":\"...\",\"proposal_id\":\"...\",\"evidence\":\"依据\",...提案字段}。\
+         修改后的内容与另一张待确认卡重复时返回 duplicate，本卡未改动，\
+         此时用 discard_proposal 撤掉其中一张即可。"
+    }
+
+    fn parameters(&self) -> Value {
+        let mut schema = proposal_tool_parameters();
+        schema["properties"]["proposal_id"] =
+            json!({"type": "string", "description": "要修改的提案 id"});
+        schema["required"] = json!(["book_id", "proposal_id", "type"]);
+        schema
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = tool_input(input)?;
+        let book_id = tool_book(&value)?.to_string();
+        let proposal_id = tool_str(&value, "proposal_id")?;
+        let evidence = value
+            .get("evidence")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let payload: CodexProposalPayload = serde_json::from_value(value.clone())
+            .map_err(|error| AppError::Validation(format!("提案格式不合法：{error}")))?;
+        let output = self.store.with_conn(|conn| {
+            Ok(match update_proposal_record(conn, &book_id, &proposal_id, &payload, &evidence)? {
+                UpdateOutcome::Updated(record) => json!({
+                    "ok": true,
+                    "proposal_id": record.id,
+                    "message": "提案卡已按新内容更新，等待作者确认入库。",
+                }),
+                UpdateOutcome::Duplicate(existing) => json!({
+                    "ok": false,
+                    "duplicate": true,
+                    "proposal_id": existing,
+                    "message": "修改后的内容与另一张待确认提案重复，本卡未改动；\
+                     可用 discard_proposal 撤掉其中一张。"
+                }),
+                UpdateOutcome::Suppressed => json!({
+                    "ok": true,
+                    "suppressed": true,
+                    "message": "修改后的内容命中作者的屏蔽名单，该提案卡已自动丢弃，请换别的内容。"
+                }),
+            })
+        })?;
+        Ok(output.to_string())
+    }
+}
+
+struct DiscardProposalTool {
+    store: Arc<Store>,
+}
+
+impl AgentTool for DiscardProposalTool {
+    fn name(&self) -> &str {
+        "discard_proposal"
+    }
+
+    fn description(&self) -> &str {
+        "撤回一张待确认的提案卡（作者不要这条提案、或整张卡方向都错了时用）：\
+         按 proposal_id 丢弃，卡片从待确认队列移除，不需要作者确认。\
+         proposal_id 可用 list_pending_proposals 查询；只能撤 pending 状态的卡。\
+         注意区分：edit_codex / delete_codex 是对正式设定提交修改/删除提案，\
+         本工具只撤提案卡本身，不动任何设定。\
+         入参 JSON：{\"book_id\":\"...\",\"proposal_id\":\"...\"}。"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "book_id": {"type": "string", "description": "书 id"},
+                "proposal_id": {"type": "string", "description": "要撤回的提案 id"}
+            },
+            "required": ["book_id", "proposal_id"]
+        })
+    }
+
+    fn call(&self, input: &str) -> AppResult<String> {
+        let value = tool_input(input)?;
+        let book_id = tool_book(&value)?.to_string();
+        let proposal_id = tool_str(&value, "proposal_id")?;
+        self.store.with_conn(|conn| {
+            discard_proposal_record(conn, &book_id, &proposal_id)?;
+            Ok(json!({ "ok": true, "message": "提案卡已撤回。" }).to_string())
+        })
     }
 }
 

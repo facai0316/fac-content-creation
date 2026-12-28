@@ -1200,7 +1200,7 @@ function RelationEditDialog({
         onOpenChange={(open) => !open && onClose()}
         hasDivider
       />
-      <Stack direction="horizontal" gap={2}>
+      <Stack className="chapter-range-row" direction="horizontal" gap={2}>
         <Selector
           label="一端"
           options={entityOptions}

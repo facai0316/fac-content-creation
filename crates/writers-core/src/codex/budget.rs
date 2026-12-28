@@ -4,8 +4,8 @@
 
 /// 角色与纪律（system）。
 pub const BUDGET_SYSTEM: usize = 200;
-/// 文风（system，06 阶段填充）。
-pub const BUDGET_STYLE: usize = 1_000;
+/// 文风（system，06 阶段填充）。按中文 1 字约 2 token 折算：800 字样章约 1,600 token，加档案余量。
+pub const BUDGET_STYLE: usize = 2_000;
 /// 基石事实。
 pub const BUDGET_CORNERSTONE: usize = 800;
 /// 本章相关事实。

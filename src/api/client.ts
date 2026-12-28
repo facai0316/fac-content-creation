@@ -1818,8 +1818,8 @@ const mockApi: typeof tauriApi = {
     const db = loadMock();
     const text = input.text.trim();
     if (!text) throw { code: 'validation', message: '样章文本不能为空' };
-    if ([...text].length > 300) {
-      throw { code: 'validation', message: '样章文本不能超过 300 字' };
+    if ([...text].length > 800) {
+      throw { code: 'validation', message: '样章文本不能超过 800 字' };
     }
     const list = db.codexStyleSamples[bookId] ?? [];
     const active = input.active ?? false;

@@ -57,7 +57,7 @@ pub fn render_style_body(
         })
         .collect();
 
-    // 预算：1,000 token。超预算先去样章，再去人物口吻；禁用词与必守写法不压缩。
+    // 预算：2,000 token。超预算先去样章，再去人物口吻；禁用词与必守写法不压缩。
     let sample = sample.map(str::trim).filter(|text| !text.is_empty());
     let mut body = compose(&lines, &voice_lines, sample);
     if estimate_tokens(&body) > BUDGET_STYLE && sample.is_some() {

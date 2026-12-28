@@ -246,16 +246,199 @@ pub fn check_locked(conn: &Connection, book_id: &str, payload: &CodexProposalPay
     }
 }
 
-/// 目标存在性校验：修改/删除类提案的目标必须能定位到（与物化同一坐标）。
-/// 指向不存在目标的提案在入库时拒绝，模型收到报错后可自查现状再重试，
-/// 避免队列里混入确认时必然失败的提案（ADR 0001 检验前置）。
+/// 实体引用的解析结果：已入库（带 id）、只在待确认队列里、不存在。
+enum EntityRef {
+    Existing(String),
+    Pending,
+    Missing,
+}
+
+/// 待确认队列里能解析出来的全部提案载荷。
+fn pending_payloads(
+    conn: &Connection,
+    book_id: &str,
+) -> AppResult<impl Iterator<Item = CodexProposalPayload>> {
+    Ok(codex::list_proposals(conn, book_id, true)?
+        .into_iter()
+        .filter_map(|record| serde_json::from_str(&record.payload).ok()))
+}
+
+/// 按名（含别名）解析实体：先查正式表，再查待确认的实体提案。
+/// 新实体与它的条目/事实/关系常在同一轮提交，实体尚未确认时其附属提案允许入队。
+fn resolve_entity_ref(conn: &Connection, book_id: &str, name: &str) -> AppResult<EntityRef> {
+    if let Some(entity) = codex::find_entity_by_name(conn, book_id, name)? {
+        return Ok(EntityRef::Existing(entity.id));
+    }
+    let target = name.trim().to_lowercase();
+    for record in codex::list_proposals(conn, book_id, true)? {
+        let Ok(CodexProposalPayload::Entity { name, aliases, .. }) =
+            serde_json::from_str(&record.payload)
+        else {
+            continue;
+        };
+        let hit = name.trim().to_lowercase() == target
+            || aliases
+                .iter()
+                .any(|alias| alias.trim().to_lowercase() == target);
+        if hit {
+            return Ok(EntityRef::Pending);
+        }
+    }
+    Ok(EntityRef::Missing)
+}
+
+/// 按标题解析剧情线：已入库，或待确认的新剧情线提案。
+fn thread_resolvable(conn: &Connection, book_id: &str, title: &str) -> AppResult<bool> {
+    let target = title.trim();
+    let existing = codex::list_threads(conn, book_id)?
+        .iter()
+        .any(|thread| thread.title.trim() == target);
+    if existing {
+        return Ok(true);
+    }
+    for record in codex::list_proposals(conn, book_id, true)? {
+        let Ok(CodexProposalPayload::Thread { title, .. }) = serde_json::from_str(&record.payload)
+        else {
+            continue;
+        };
+        if title.trim() == target {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 章号必须对应已存在的章节（与物化同一口径），返回章节 id。
+fn require_chapter(conn: &Connection, book_id: &str, chapter: i64, verb: &str) -> AppResult<String> {
+    codex::chapter_id_at_order(conn, book_id, chapter)?
+        .ok_or_else(|| AppError::Validation(format!("第 {chapter} 章不存在，无法{verb}")))
+}
+
+/// 目标存在性校验：所有提案引用的目标必须能定位到（与物化同一坐标）。
+/// 指向不存在目标的提案在入库时拒绝，报错直接返回给模型，由它修正后重提；
+/// 队列里只放确认时必然成功的提案，不让作者在「确认入库」时撞墙（ADR 0001 检验前置）。
 pub fn check_targets_exist(
     conn: &Connection,
     book_id: &str,
     payload: &CodexProposalPayload,
 ) -> AppResult<()> {
     let hint = "：请先用 get_entity 查现状，确认目标后重试";
+    let missing_entity = |name: &str, verb: &str| {
+        AppError::Validation(format!(
+            "实体「{name}」不存在，无法{verb}：新角色请先提交 type=entity 的提案，名称与别名用 get_entity 核对"
+        ))
+    };
+    // 新增类附属提案（条目/事实/状态/事件/关系）引用的实体：已入库或待确认的实体提案均可。
+    let require_entity = |name: &str, verb: &str| match resolve_entity_ref(conn, book_id, name)? {
+        EntityRef::Missing => Err(missing_entity(name, verb)),
+        _ => Ok(()),
+    };
     match payload {
+        CodexProposalPayload::Entry { entity_name, .. } => require_entity(entity_name, "新增条目"),
+        CodexProposalPayload::Event { entity_name, .. } => require_entity(entity_name, "新增事件"),
+        CodexProposalPayload::State { entity_name, .. } => require_entity(entity_name, "新增状态"),
+        CodexProposalPayload::Fact { entity_name, .. } if !entity_name.trim().is_empty() => {
+            require_entity(entity_name, "新增事实")
+        }
+        CodexProposalPayload::Relation { from_name, to_name, .. } => {
+            let from = resolve_entity_ref(conn, book_id, from_name)?;
+            let to = resolve_entity_ref(conn, book_id, to_name)?;
+            if matches!(from, EntityRef::Missing) {
+                return Err(missing_entity(from_name, "建立关系"));
+            }
+            if matches!(to, EntityRef::Missing) {
+                return Err(missing_entity(to_name, "建立关系"));
+            }
+            let same = match (&from, &to) {
+                (EntityRef::Existing(a), EntityRef::Existing(b)) => a == b,
+                _ => from_name.trim().to_lowercase() == to_name.trim().to_lowercase(),
+            };
+            if same {
+                return Err(AppError::Validation("关系的两端不能是同一实体".to_string()));
+            }
+            Ok(())
+        }
+        CodexProposalPayload::EntryClose { entity_name, title, .. } => {
+            let entity = codex::find_entity_by_name(conn, book_id, entity_name)?.ok_or_else(|| {
+                AppError::Validation(format!("实体「{entity_name}」不存在，无法关闭条目{hint}"))
+            })?;
+            let open = !codex::list_open_entries_by_title(conn, book_id, &entity.id, title)?.is_empty();
+            let name_key = entity_name.trim().to_lowercase();
+            // 同一轮先提新条目再提过期的也放行：目标可以还在待确认的条目提案里。
+            let pending = pending_payloads(conn, book_id)?.any(|payload| {
+                matches!(
+                    payload,
+                    CodexProposalPayload::Entry { entity_name, title: pending_title, .. }
+                        if entity_name.trim().to_lowercase() == name_key && pending_title.trim() == title.trim()
+                )
+            });
+            if !open && !pending {
+                return Err(AppError::Validation(format!(
+                    "实体「{entity_name}」没有未过期的「{title}」条目可关闭{hint}"
+                )));
+            }
+            Ok(())
+        }
+        CodexProposalPayload::FactClose { entity_name, text, to_chapter, .. } => {
+            let to_chapter_id = require_chapter(conn, book_id, *to_chapter, "关闭事实")?;
+            let order = codex::chapter_order(conn, &to_chapter_id)?;
+            let entity_id = match entity_name.trim() {
+                "" => None,
+                name => Some(
+                    codex::find_entity_by_name(conn, book_id, name)?
+                        .ok_or_else(|| {
+                            AppError::Validation(format!("实体「{name}」不存在，无法关闭事实{hint}"))
+                        })?
+                        .id,
+                ),
+            };
+            let rows = match &entity_id {
+                Some(id) => codex::list_facts_by_entity(conn, id)?,
+                None => codex::list_facts(conn, book_id)?,
+            };
+            for old in rows {
+                if old.text != text.trim() {
+                    continue;
+                }
+                if codex::is_valid_at(
+                    conn,
+                    old.from_chapter_id.as_deref(),
+                    old.to_chapter_id.as_deref(),
+                    order,
+                )? {
+                    return Ok(());
+                }
+            }
+            // 目标事实可以还在待确认的事实提案里（同一轮先提事实再提过期）。
+            let text_key = text.trim().to_lowercase();
+            let entity_key = entity_name.trim().to_lowercase();
+            if pending_payloads(conn, book_id)?.any(|payload| {
+                matches!(
+                    payload,
+                    CodexProposalPayload::Fact { entity_name, text, .. }
+                        if text.trim().to_lowercase() == text_key
+                            && (entity_key.is_empty() || entity_name.trim().to_lowercase() == entity_key)
+                )
+            }) {
+                return Ok(());
+            }
+            Err(AppError::Validation(format!(
+                "没有仍生效的「{text}」事实可关闭{hint}"
+            )))
+        }
+        CodexProposalPayload::ThreadBeat { title, chapter, .. } => {
+            if !thread_resolvable(conn, book_id, title)? {
+                return Err(AppError::Validation(format!(
+                    "剧情线「{title}」不存在，无法记录推进：请先用 list_threads 查询现有剧情线并按原标题提交，确实是新剧情线则改用 type=thread 新建"
+                )));
+            }
+            require_chapter(conn, book_id, *chapter, "记录推进")?;
+            Ok(())
+        }
+        CodexProposalPayload::Summary { chapter, .. } => {
+            require_chapter(conn, book_id, *chapter, "写入章摘要").map(|_| ())
+        }
+
         CodexProposalPayload::EntityDelete { name } => {
             if codex::find_entity_by_name(conn, book_id, name)?.is_none() {
                 return Err(AppError::Validation(format!(

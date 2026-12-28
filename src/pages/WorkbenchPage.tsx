@@ -78,8 +78,8 @@ function SaveSampleButton({
   );
 }
 
-/* 引用浮层的横向钳制预留宽度：按按钮「引用位置到正文」一行文字估算。 */
-const QUOTE_POP_WIDTH = 150;
+/* 引用浮层的横向钳制预留宽度：两个按钮 + 字数统计一行估算。 */
+const QUOTE_POP_WIDTH = 240;
 /* 引用浮层的垂直安全高度：行高之下要留出按钮自身高度。 */
 const QUOTE_POP_SAFE = 48;
 
@@ -128,6 +128,7 @@ export function WorkbenchPage() {
   const update = useEditorStore((state) => state.update);
   const updateSelection = useEditorStore((state) => state.updateSelection);
   const quoteSelection = useEditorStore((state) => state.quoteSelection);
+  const selection = useEditorStore((state) => state.selection);
   const flush = useEditorStore((state) => state.flush);
   const wordCount = useEditorStore((state) =>
     countWords(state.content),
@@ -344,7 +345,8 @@ export function WorkbenchPage() {
               <Stack
                 className="quote-pop"
                 direction="horizontal"
-                gap={1}
+                gap={2}
+                vAlign="end"
                 style={{ top: quotePop.top, left: quotePop.left }}
               >
                 <Button
@@ -368,6 +370,9 @@ export function WorkbenchPage() {
                   chapterId={chapter.id}
                   onDone={() => setQuotePop(null)}
                 />
+                <Text type="supporting" color="secondary">
+                  {countWords(selection)} 字
+                </Text>
               </Stack>
             ) : null}
           </Stack>

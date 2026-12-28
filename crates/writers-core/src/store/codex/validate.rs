@@ -9,7 +9,7 @@ pub const MAX_ENTITY_SUMMARY: usize = 100;
 pub const MAX_FACT_TEXT: usize = 200;
 pub const MAX_RULE_TEXT: usize = 400;
 pub const MAX_CHAPTER_SUMMARY: usize = 800;
-pub const MAX_STYLE_SAMPLE_TEXT: usize = 300;
+pub const MAX_STYLE_SAMPLE_TEXT: usize = 800;
 pub const MAX_PINNED_FACTS: usize = 6;
 
 fn char_len(value: &str) -> usize {
@@ -53,7 +53,7 @@ pub fn validate_chapter_summary(summary: &str) -> AppResult<()> {
     ensure_max("章摘要", summary, MAX_CHAPTER_SUMMARY)
 }
 
-/// 样章文本不超过 300 字。
+/// 样章文本不超过 800 字。
 pub fn validate_style_sample_text(text: &str) -> AppResult<()> {
     ensure_max("样章文本", text, MAX_STYLE_SAMPLE_TEXT)
 }

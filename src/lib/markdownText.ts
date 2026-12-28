@@ -1,10 +1,10 @@
-/** 聊天/卡片展示的 Markdown 预处理：
-    1) 字面 \n 转义序列（模型漏出的）解码成真实换行；
-    2) 单个换行升级为硬换行——CommonMark 把软换行渲染成空格，
-       聊天气泡里必须可见换行；表格行、列表行行尾加空格无副作用。 */
+import {markdownSoftBreaksPlugin} from '@astryxdesign/core/Markdown/plugins';
+
+/** 聊天/卡片 Markdown 统一插件：软换行（单个 \n）渲染为硬换行 <br>，
+    避免 CommonMark 把软换行折叠成空格导致气泡里文本挤在一起。 */
+export const chatMarkdownPlugins = [markdownSoftBreaksPlugin] as const;
+
+/** 聊天/卡片展示的 Markdown 预处理：把模型漏出的字面 \n 转义序列解码成真实换行。 */
 export function normalizeMarkdown(text: string): string {
-  return text
-    .replace(/\\r/g, '')
-    .replace(/\\n/g, '\n')
-    .replace(/([^\n])\n(?!\n)/g, '$1  \n');
+  return text.replace(/\\r/g, '').replace(/\\n/g, '\n');
 }

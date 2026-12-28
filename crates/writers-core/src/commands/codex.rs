@@ -1510,6 +1510,72 @@ pub(crate) fn proposal_dup_key(payload: &CodexProposalPayload) -> String {
     }
 }
 
+/// 提案入库闸门（chat 工具与自动提取共用）：归一校验 → 锁定 → 目标存在性 → 屏蔽。
+/// 返回归一后的载荷与去重键；载荷命中作者屏蔽名单时返回 None。
+pub(crate) fn gate_proposal(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+    payload: &CodexProposalPayload,
+) -> AppResult<Option<(CodexProposalPayload, String)>> {
+    // 检验前置：不合格的提案在这里拒绝（AI 工具会收到明确错误可重试），
+    // 队列里只存归一后的合格数据。
+    let payload = normalize_and_validate(payload)?;
+    // 锁定规则：关闭类与修改类提案的目标被锁定时拒绝。
+    writeback::check_locked(conn, book_id, &payload)?;
+    // 目标存在性：修改/删除类提案的目标必须能定位到，指向不存在目标的提案在这里拒绝，
+    // 不让确认时必然失败的提案混进待确认队列。
+    writeback::check_targets_exist(conn, book_id, &payload)?;
+    // 屏蔽检查：作者点过「以后不要再提」的去重键直接丢弃。
+    let dedup_key = writeback::proposal_dedup_key(conn, book_id, &payload)?;
+    if writeback::is_suppressed(conn, book_id, &dedup_key)? {
+        return Ok(None);
+    }
+    Ok(Some((payload, dedup_key)))
+}
+
+/// 与待确认队列的去重比对（exclude_id 用于 update 时排除自己）。
+/// 命中返回那条 pending 提案的 id。
+fn pending_duplicate(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+    payload: &CodexProposalPayload,
+    exclude_id: Option<&str>,
+) -> AppResult<Option<String>> {
+    let new_key = proposal_dup_key(payload);
+    for existing in codex::list_proposals(conn, book_id, true)? {
+        if Some(existing.id.as_str()) == exclude_id {
+            continue;
+        }
+        let Ok(existing_payload) = serde_json::from_str::<CodexProposalPayload>(&existing.payload)
+        else {
+            continue;
+        };
+        if proposal_dup_key(&existing_payload) == new_key {
+            return Ok(Some(existing.id));
+        }
+    }
+    Ok(None)
+}
+
+/// entity 提案的疑似已有实体：name 与任一别名按名命中即记 duplicate_of。
+fn entity_duplicate_hint(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+    payload: &CodexProposalPayload,
+) -> AppResult<Option<String>> {
+    match payload {
+        CodexProposalPayload::Entity { name, aliases, .. } => {
+            for candidate in std::iter::once(name).chain(aliases.iter()) {
+                if let Some(entity) = codex::find_entity_by_name(conn, book_id, candidate)? {
+                    return Ok(Some(entity.id));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// 提案入库（含实体类别名去重）：自动提取写回与集成测试共用。
 pub fn insert_proposal_record(
     conn: &rusqlite::Connection,
@@ -1518,48 +1584,18 @@ pub fn insert_proposal_record(
     evidence: &str,
     source: &str,
 ) -> AppResult<InsertOutcome> {
-    // 检验前置：不合格的提案在这里拒绝（AI 工具会收到明确错误可重试），
-    // 队列里只存归一后的合格数据。
-    let payload = &normalize_and_validate(payload)?;
-    // 锁定规则：关闭类与修改类提案的目标被锁定时拒绝。
-    writeback::check_locked(conn, book_id, payload)?;
-    // 目标存在性：修改/删除类提案的目标必须能定位到，指向不存在目标的提案在这里拒绝，
-    // 不让确认时必然失败的提案混进待确认队列。
-    writeback::check_targets_exist(conn, book_id, payload)?;
-    // 屏蔽检查：作者点过「以后不要再提」的去重键直接丢弃。
-    let dedup_key = writeback::proposal_dedup_key(conn, book_id, payload)?;
-    if writeback::is_suppressed(conn, book_id, &dedup_key)? {
+    let Some((payload, dedup_key)) = gate_proposal(conn, book_id, payload)? else {
         return Ok(InsertOutcome::Suppressed);
-    }
-    // 待确认队列去重：与任一 pending 提案的归一键相同即判重。
-    let new_key = proposal_dup_key(payload);
-    let pending = codex::list_proposals(conn, book_id, true)?;
-    for existing in pending {
-        let Ok(existing_payload) = serde_json::from_str::<CodexProposalPayload>(&existing.payload)
-        else {
-            continue;
-        };
-        if proposal_dup_key(&existing_payload) == new_key {
-            return Ok(InsertOutcome::Duplicate(existing.id));
-        }
-    }
-    let duplicate_of = match payload {
-        CodexProposalPayload::Entity { name, aliases, .. } => {
-            let mut hit = None;
-            for candidate in std::iter::once(name).chain(aliases.iter()) {
-                if let Some(entity) = codex::find_entity_by_name(conn, book_id, candidate)? {
-                    hit = Some(entity.id);
-                    break;
-                }
-            }
-            hit
-        }
-        _ => None,
     };
+    // 待确认队列去重：与任一 pending 提案的归一键相同即判重。
+    if let Some(existing) = pending_duplicate(conn, book_id, &payload, None)? {
+        return Ok(InsertOutcome::Duplicate(existing));
+    }
+    let duplicate_of = entity_duplicate_hint(conn, book_id, &payload)?;
     let record = codex::ProposalRecord {
         id: uuid::Uuid::new_v4().to_string(),
         book_id: book_id.to_string(),
-        payload: serde_json::to_string(payload).unwrap_or_default(),
+        payload: serde_json::to_string(&payload).unwrap_or_default(),
         evidence: evidence.trim().to_string(),
         duplicate_of,
         status: "pending".to_string(),
@@ -1570,6 +1606,203 @@ pub fn insert_proposal_record(
     };
     codex::insert_proposal(conn, &record)?;
     Ok(InsertOutcome::Inserted(record))
+}
+
+/// 提案更新结果：原地更新，或与另一条待确认提案撞键。
+#[derive(Debug)]
+pub enum UpdateOutcome {
+    /// 已按新载荷原地更新（id 与状态不变）。
+    Updated(codex::ProposalRecord),
+    /// 新载荷与另一条待确认提案重复，本卡未改动；返回对方 id。
+    Duplicate(String),
+    /// 新载荷命中屏蔽名单：该提案卡已自动丢弃。
+    Suppressed,
+}
+
+/// 按 ID 原地更新待确认提案的载荷与依据（Agent 纠正提案卡用）。
+/// 只允许 pending；新载荷走与入库相同的闸门，重复时不动原卡，屏蔽时自动丢弃。
+pub fn update_proposal_record(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+    proposal_id: &str,
+    payload: &CodexProposalPayload,
+    evidence: &str,
+) -> AppResult<UpdateOutcome> {
+    let record = codex::find_proposal(conn, proposal_id)?
+        .ok_or_else(|| AppError::NotFound(format!("提案 {proposal_id}")))?;
+    if record.book_id != book_id {
+        return Err(AppError::Validation("提案不属于这本书".to_string()));
+    }
+    if record.status != "pending" {
+        return Err(AppError::Validation(format!(
+            "提案已{}（{}），不能再修改",
+            match record.status.as_str() {
+                "confirmed" => "确认入库",
+                "discarded" => "丢弃",
+                _ => "处理",
+            },
+            record.status
+        )));
+    }
+    let Some((payload, dedup_key)) = gate_proposal(conn, book_id, payload)? else {
+        // 新内容命中屏蔽名单：这张卡不能改成该内容，按作者意愿直接丢弃。
+        codex::set_proposal_status(conn, proposal_id, "discarded", &now_iso())?;
+        return Ok(UpdateOutcome::Suppressed);
+    };
+    // 与其他待确认提案撞键时不更新，让模型自己决定撤掉哪一张。
+    if let Some(existing) = pending_duplicate(conn, book_id, &payload, Some(proposal_id))? {
+        return Ok(UpdateOutcome::Duplicate(existing));
+    }
+    let mut record = record;
+    record.payload = serde_json::to_string(&payload).unwrap_or_default();
+    record.evidence = evidence.trim().to_string();
+    record.duplicate_of = entity_duplicate_hint(conn, book_id, &payload)?;
+    record.dedup_key = if dedup_key.is_empty() { None } else { Some(dedup_key) };
+    record.updated_at = now_iso();
+    codex::update_proposal(conn, &record)?;
+    Ok(UpdateOutcome::Updated(record))
+}
+
+/// 丢弃待确认提案（与作者点「丢弃」同一语义）：只允许 pending，软删保留历史。
+/// 注意与屏蔽（suppress）无关——撤回只影响这一张卡。
+pub fn discard_proposal_record(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+    proposal_id: &str,
+) -> AppResult<()> {
+    let record = codex::find_proposal(conn, proposal_id)?
+        .ok_or_else(|| AppError::NotFound(format!("提案 {proposal_id}")))?;
+    if record.book_id != book_id {
+        return Err(AppError::Validation("提案不属于这本书".to_string()));
+    }
+    if record.status != "pending" {
+        return Err(AppError::Validation("提案已处理过，无需再次丢弃".to_string()));
+    }
+    codex::set_proposal_status(conn, proposal_id, "discarded", &now_iso())
+}
+
+// ---------- 提案清单摘要 ----------
+
+/// 待确认提案的一行摘要（Agent 清单工具用，口径与前端候选卡一致）。
+pub struct PendingProposalSummary {
+    pub id: String,
+    pub label: &'static str,
+    pub summary: String,
+}
+
+/// 提案类型的中文标签（与前端候选卡徽标一致）。
+pub fn proposal_type_label(payload: &CodexProposalPayload) -> &'static str {
+    match payload {
+        CodexProposalPayload::Entity { .. } => "新实体",
+        CodexProposalPayload::Entry { .. } => "新条目",
+        CodexProposalPayload::EntryClose { .. } => "条目过期",
+        CodexProposalPayload::Relation { .. } => "关系变更",
+        CodexProposalPayload::Event { .. } => "新事件",
+        CodexProposalPayload::Fact { .. } => "新事实",
+        CodexProposalPayload::FactClose { .. } => "事实过期",
+        CodexProposalPayload::State { .. } => "状态推进",
+        CodexProposalPayload::Thread { .. } => "新剧情线",
+        CodexProposalPayload::ThreadBeat { .. } => "剧情推进",
+        CodexProposalPayload::Summary { .. } => "章摘要",
+        CodexProposalPayload::Timeline { .. } => "时间线",
+        CodexProposalPayload::EntityEdit { .. } => "改实体",
+        CodexProposalPayload::EntityDelete { .. } => "删实体",
+        CodexProposalPayload::EntryEdit { .. } => "改条目",
+        CodexProposalPayload::EntryDelete { .. } => "删条目",
+        CodexProposalPayload::RelationEdit { .. } => "改关系",
+        CodexProposalPayload::RelationDelete { .. } => "删关系",
+        CodexProposalPayload::EventEdit { .. } => "改事件",
+        CodexProposalPayload::EventDelete { .. } => "删事件",
+    }
+}
+
+/// 提案载荷的一行摘要（与前端候选卡文案同口径）。
+pub fn proposal_summary(payload: &CodexProposalPayload) -> String {
+    match payload {
+        CodexProposalPayload::Entity { name, summary, .. } => {
+            if summary.trim().is_empty() {
+                format!("实体「{name}」")
+            } else {
+                format!("实体「{name}」：{}", summary.trim())
+            }
+        }
+        CodexProposalPayload::Entry { entity_name, title, .. } => {
+            format!("{entity_name} 的条目「{title}」")
+        }
+        CodexProposalPayload::EntryClose { entity_name, title, to_chapter } => {
+            format!("{entity_name} 条目「{title}」过期于第 {to_chapter} 章")
+        }
+        CodexProposalPayload::Relation { from_name, to_name, relation, .. } => {
+            format!("{from_name} ⇄ {to_name}「{relation}」")
+        }
+        CodexProposalPayload::Event { entity_name, title, .. } => {
+            format!("{entity_name} 事件「{title}」")
+        }
+        CodexProposalPayload::Fact { entity_name, text, .. } => {
+            let subject =
+                if entity_name.trim().is_empty() { "全书" } else { entity_name.trim() };
+            format!("{subject} 事实「{text}」")
+        }
+        CodexProposalPayload::FactClose { entity_name, text, to_chapter, .. } => {
+            let subject =
+                if entity_name.trim().is_empty() { "全书" } else { entity_name.trim() };
+            format!("{subject} 事实「{text}」过期于第 {to_chapter} 章")
+        }
+        CodexProposalPayload::State { entity_name, key, value, .. } => {
+            format!("{entity_name} 状态 {key}={value}")
+        }
+        CodexProposalPayload::Thread { title, .. } => format!("剧情线「{title}」"),
+        CodexProposalPayload::ThreadBeat { title, chapter, .. } => {
+            format!("剧情线「{title}」推进到第 {chapter} 章")
+        }
+        CodexProposalPayload::Summary { chapter, .. } => format!("第 {chapter} 章摘要"),
+        CodexProposalPayload::Timeline { chapter, .. } => format!("第 {chapter} 章时间线"),
+        CodexProposalPayload::EntityEdit { name, new_name, .. } => match new_name {
+            Some(new) => format!("改实体「{name}」→「{new}」"),
+            None => format!("改实体「{name}」"),
+        },
+        CodexProposalPayload::EntityDelete { name } => format!("删实体「{name}」"),
+        CodexProposalPayload::EntryEdit { entity_name, title, .. } => {
+            format!("改 {entity_name} 条目「{title}」")
+        }
+        CodexProposalPayload::EntryDelete { entity_name, title } => {
+            format!("删 {entity_name} 条目「{title}」")
+        }
+        CodexProposalPayload::RelationEdit { from_name, to_name, relation, new_relation, .. } => {
+            match new_relation {
+                Some(new) => format!("改 {from_name} ⇄ {to_name}「{relation}」→「{new}」"),
+                None => format!("改 {from_name} ⇄ {to_name}「{relation}」"),
+            }
+        }
+        CodexProposalPayload::RelationDelete { from_name, to_name, relation } => {
+            format!("删 {from_name} ⇄ {to_name}「{relation}」")
+        }
+        CodexProposalPayload::EventEdit { entity_name, title, .. } => {
+            format!("改 {entity_name} 事件「{title}」")
+        }
+        CodexProposalPayload::EventDelete { entity_name, title } => {
+            format!("删 {entity_name} 事件「{title}」")
+        }
+    }
+}
+
+/// 待确认提案的摘要清单（按提交顺序，与前端面板一致）。
+pub fn list_pending_summaries(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+) -> AppResult<Vec<PendingProposalSummary>> {
+    let mut rows = Vec::new();
+    for record in codex::list_proposals(conn, book_id, true)? {
+        let Ok(payload) = serde_json::from_str::<CodexProposalPayload>(&record.payload) else {
+            continue;
+        };
+        rows.push(PendingProposalSummary {
+            id: record.id,
+            label: proposal_type_label(&payload),
+            summary: proposal_summary(&payload),
+        });
+    }
+    Ok(rows)
 }
 
 // ---------- 物化 ----------

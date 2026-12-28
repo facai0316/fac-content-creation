@@ -107,7 +107,7 @@ pub fn find_style_sample(conn: &Connection, id: &str) -> AppResult<Option<StyleS
     Ok(stmt.query_row(params![id], map_sample).optional()?)
 }
 
-/// 登记样章：文本不超过 300 字；active = 1 时先关掉本书其他启用段（每本书最多 1 段）。
+/// 登记样章：文本不超过 800 字；active = 1 时先关掉本书其他启用段（每本书最多 1 段）。
 pub fn insert_style_sample(conn: &Connection, record: &StyleSampleRecord) -> AppResult<()> {
     validate::validate_style_sample_text(&record.text)?;
     if record.active {

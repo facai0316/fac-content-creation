@@ -547,11 +547,11 @@ fn write_validations_reject_oversized_or_duplicate_records() {
             let err = codex::insert_style_sample(
                 conn,
                 &codex::StyleSampleRecord {
-                    text: "样".repeat(301),
+                    text: "样".repeat(801),
                     ..sample("s0", false)
                 },
             )
-            .expect_err("301 字样章应被拒绝");
+            .expect_err("801 字样章应被拒绝");
             assert!(matches!(err, AppError::Validation(_)));
             codex::insert_style_sample(conn, &sample("s1", true))?;
             codex::insert_style_sample(conn, &sample("s2", true))?;

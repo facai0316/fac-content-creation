@@ -4,7 +4,7 @@ import { Markdown } from '@astryxdesign/core/Markdown';
 import { Icon } from '@astryxdesign/core/Icon';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { Spinner } from '@astryxdesign/core/Spinner';
-import { normalizeMarkdown } from '../lib/markdownText';
+import {chatMarkdownPlugins, normalizeMarkdown} from '../lib/markdownText';
 import { Stack } from '@astryxdesign/core/Layout';
 import { CheckIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import type {
@@ -170,7 +170,7 @@ export function SegmentCardView({
                   >
                     <SegTag>正文</SegTag>
                     <Stack direction="vertical" className="gen-card-seg-body">
-                      <Markdown density="compact">
+                      <Markdown density="compact" plugins={chatMarkdownPlugins}>
                         {normalizeMarkdown(segment.text)}
                       </Markdown>
                     </Stack>

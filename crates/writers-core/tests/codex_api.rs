@@ -484,18 +484,18 @@ fn style_profile_and_samples() {
         .expect("保存档案");
     assert_eq!(profile.banned_words, vec!["顿时".to_string()]);
 
-    // 样章：301 字拒绝；启用第 2 段返回校验错误。
+    // 样章：801 字拒绝（上限 800）；启用第 2 段返回校验错误。
     let err = ctx
         .save_codex_style_sample(
             &book_id,
             CodexStyleSampleInput {
                 id: None,
-                text: "样".repeat(301),
+                text: "样".repeat(801),
                 source_chapter_id: None,
                 active: false,
             },
         )
-        .expect_err("301 字样章应被拒绝");
+        .expect_err("801 字样章应被拒绝");
     assert!(matches!(err, AppError::Validation(_)));
 
     let first = ctx

@@ -1,7 +1,8 @@
 //! codex 行为测试：迁移、CRUD、注入装配、提案入库与物化、提取解析。
 
 use writers_core::commands::codex::{
-    insert_proposal_record, materialize, parse_extract_output, InsertOutcome,
+    discard_proposal_record, insert_proposal_record, list_pending_summaries, materialize,
+    parse_extract_output, update_proposal_record, InsertOutcome, UpdateOutcome,
 };
 use writers_core::commands::AppContext;
 use writers_core::shared::dto::{
@@ -1066,4 +1067,207 @@ fn missing_targets_rejected_at_ingestion_time() {
     )
     .expect("确认提案");
     assert!(ctx.codex_events(&book_id).expect("事件列表").is_empty());
+}
+
+// ---------- 提案卡管理（Agent 纠正 / 撤回） ----------
+
+/// 一条沈砚的事实提案捷径。
+fn fact_payload(text: &str) -> CodexProposalPayload {
+    CodexProposalPayload::Fact {
+        entity_name: "沈砚".to_string(),
+        text: text.to_string(),
+        facet: "habit".to_string(),
+        slot: None,
+        from_chapter: 1,
+        evidence: String::new(),
+    }
+}
+
+#[test]
+fn update_proposal_rewrites_pending_payload_in_place() {
+    let (ctx, book_id, _, _) = fixture();
+    let record = match submit(&ctx, &book_id, fact_payload("惯用右手"), "").expect("入库") {
+        InsertOutcome::Inserted(record) => record,
+        _ => panic!("应当正常入队"),
+    };
+    let outcome = ctx
+        .store()
+        .with_conn(|conn| {
+            update_proposal_record(conn, &book_id, &record.id, &fact_payload("惯用左手"), "第 1 章正文")
+        })
+        .expect("更新");
+    let UpdateOutcome::Updated(updated) = outcome else {
+        panic!("应当原地更新");
+    };
+    assert_eq!(updated.id, record.id, "id 不变");
+    assert_eq!(updated.status, "pending");
+    assert!(updated.payload.contains("惯用左手"), "载荷已替换");
+    assert_eq!(updated.evidence, "第 1 章正文");
+    // 待确认清单里只有这一条，摘要是新内容。
+    let summaries = ctx
+        .store()
+        .with_conn(|conn| list_pending_summaries(conn, &book_id))
+        .expect("清单");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].label, "新事实");
+    assert!(summaries[0].summary.contains("惯用左手"));
+}
+
+#[test]
+fn update_proposal_rejects_decided_proposal() {
+    let (ctx, book_id, _, _) = fixture();
+    let record = match submit(&ctx, &book_id, fact_payload("惯用右手"), "").expect("入库") {
+        InsertOutcome::Inserted(record) => record,
+        _ => panic!("应当正常入队"),
+    };
+    ctx.store()
+        .with_conn(|conn| discard_proposal_record(conn, &book_id, &record.id))
+        .expect("撤回");
+    // 已撤回的提案不能再修改，也不能重复撤回。
+    let error = ctx
+        .store()
+        .with_conn(|conn| {
+            update_proposal_record(conn, &book_id, &record.id, &fact_payload("惯用左手"), "")
+        })
+        .expect_err("已撤回的提案应拒绝修改");
+    assert!(error.to_string().contains("不能再修改"));
+    let error = ctx
+        .store()
+        .with_conn(|conn| discard_proposal_record(conn, &book_id, &record.id))
+        .expect_err("重复撤回应失败");
+    assert!(error.to_string().contains("已处理过"));
+    // 不属于本书的提案按不存在处理。
+    let error = ctx
+        .store()
+        .with_conn(|conn| discard_proposal_record(conn, "别的书", &record.id))
+        .expect_err("跨书撤回应失败");
+    assert!(error.to_string().contains("不属于这本书"));
+}
+
+#[test]
+fn update_proposal_duplicate_keeps_original_payload() {
+    let (ctx, book_id, _, _) = fixture();
+    let first = match submit(&ctx, &book_id, fact_payload("惯用右手"), "").expect("入库") {
+        InsertOutcome::Inserted(record) => record,
+        _ => panic!("应当正常入队"),
+    };
+    let second = match submit(&ctx, &book_id, fact_payload("怕黑"), "").expect("入库") {
+        InsertOutcome::Inserted(record) => record,
+        _ => panic!("应当正常入队"),
+    };
+    // 把第二张卡改成与第一张相同的内容：撞键拒绝，原载荷不动。
+    let outcome = ctx
+        .store()
+        .with_conn(|conn| {
+            update_proposal_record(conn, &book_id, &second.id, &fact_payload("惯用右手"), "")
+        })
+        .expect("更新返回回执而非报错");
+    let UpdateOutcome::Duplicate(existing) = outcome else {
+        panic!("应当撞键");
+    };
+    assert_eq!(existing, first.id);
+    let proposals = ctx.codex_proposals(&book_id).expect("提案列表");
+    let second_card = proposals.iter().find(|p| p.id == second.id).expect("第二张卡");
+    assert!(
+        serde_json::to_string(&second_card.payload).unwrap().contains("怕黑"),
+        "原载荷未被覆盖"
+    );
+}
+
+#[test]
+fn discard_frees_dedup_key_for_resubmission() {
+    let (ctx, book_id, _, _) = fixture();
+    let record = match submit(&ctx, &book_id, fact_payload("惯用右手"), "").expect("入库") {
+        InsertOutcome::Inserted(record) => record,
+        _ => panic!("应当正常入队"),
+    };
+    ctx.store()
+        .with_conn(|conn| discard_proposal_record(conn, &book_id, &record.id))
+        .expect("撤回");
+    // 撤回后同一内容重新提交应正常入队（被丢弃的历史不参与比对）。
+    let outcome = submit(&ctx, &book_id, fact_payload("惯用右手"), "").expect("重新入库");
+    assert!(matches!(outcome, InsertOutcome::Inserted(_)));
+    // 清单只剩重新提交的这一条。
+    let summaries = ctx
+        .store()
+        .with_conn(|conn| list_pending_summaries(conn, &book_id))
+        .expect("清单");
+    assert_eq!(summaries.len(), 1);
+}
+
+#[test]
+fn dangling_references_rejected_at_ingestion_time() {
+    let (ctx, book_id, _, _) = fixture();
+    ctx.create_chapter(&book_id, Some("第一章".to_string()))
+        .expect("建第 1 章");
+
+    // 剧情线推进：标题是模型自己概括的，库里没有这条剧情线 → 入库即拒绝。
+    let beat = |title: &str, chapter: i64| CodexProposalPayload::ThreadBeat {
+        title: title.to_string(),
+        chapter,
+        note: "苏禾收钱默许".to_string(),
+        evidence: String::new(),
+    };
+    let error = submit(&ctx, &book_id, beat("周牧抱大腿求生", 1), "")
+        .expect_err("不存在的剧情线应入库失败");
+    assert!(error.to_string().contains("剧情线「周牧抱大腿求生」不存在"));
+    assert!(error.to_string().contains("list_threads"));
+
+    // 先提交新剧情线提案后，同一轮的推进提案可以入队（确认时需先确认剧情线）。
+    submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::Thread {
+            kind: "conflict".to_string(),
+            title: "周牧抱大腿求生".to_string(),
+            summary: "周牧靠讨好陈默求生".to_string(),
+            parties: vec!["陈默".to_string()],
+            planted_chapter: 1,
+            evidence: String::new(),
+        },
+        "",
+    )
+    .expect("新剧情线提案");
+    assert!(matches!(
+        submit(&ctx, &book_id, beat("周牧抱大腿求生", 1), "").expect("推进提案应入库"),
+        InsertOutcome::Inserted(_)
+    ));
+
+    // 章节不存在的推进 / 摘要：拒绝。
+    let error = submit(&ctx, &book_id, beat("周牧抱大腿求生", 9), "")
+        .expect_err("不存在的章节应入库失败");
+    assert!(error.to_string().contains("第 9 章不存在"));
+    let error = submit(
+        &ctx,
+        &book_id,
+        CodexProposalPayload::Summary {
+            chapter: 9,
+            summary: "苏禾在医院补缴押金。".to_string(),
+            ending_mood: "压抑".to_string(),
+            threads_touched: vec![],
+            evidence: String::new(),
+        },
+        "",
+    )
+    .expect_err("不存在的章节应入库失败");
+    assert!(error.to_string().contains("第 9 章不存在"));
+
+    // 引用不存在实体的事实：拒绝；别名命中已有实体则正常入队。
+    let fact = |name: &str| CodexProposalPayload::Fact {
+        entity_name: name.to_string(),
+        text: "惯用左手".to_string(),
+        facet: "habit".to_string(),
+        slot: None,
+        from_chapter: 1,
+        evidence: String::new(),
+    };
+    let error = submit(&ctx, &book_id, fact("苏禾"), "").expect_err("不存在的实体应入库失败");
+    assert!(error.to_string().contains("实体「苏禾」不存在"));
+    assert!(matches!(
+        submit(&ctx, &book_id, fact("老陈"), "").expect("别名命中应入库"),
+        InsertOutcome::Inserted(_)
+    ));
+
+    // 队列里只有剧情线 + 推进 + 事实三条，被拒绝的都没混进去。
+    assert_eq!(ctx.codex_proposals(&book_id).expect("提案列表").len(), 3);
 }

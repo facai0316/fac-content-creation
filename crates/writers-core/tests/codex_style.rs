@@ -94,13 +94,13 @@ fn profile(
 // ---------- 样章校验 ----------
 
 #[test]
-fn sample_over_300_chars_is_rejected() {
+fn sample_over_800_chars_is_rejected() {
     let (ctx, book_id, _) = fixture();
-    let text_301: String = "夜".repeat(301);
-    assert!(save_sample(&ctx, &book_id, &text_301, false).is_err());
+    let text_801: String = "夜".repeat(801);
+    assert!(save_sample(&ctx, &book_id, &text_801, false).is_err());
 
-    let text_280: String = "雪落无声，他推门进来。".repeat(280 / 11);
-    let saved = save_sample(&ctx, &book_id, &text_280, true).expect("280 字可保存");
+    let text_780: String = "雪落无声，他推门进来。".repeat(780 / 11);
+    let saved = save_sample(&ctx, &book_id, &text_780, true).expect("780 字可保存");
     assert!(saved.active);
 }
 
@@ -206,7 +206,7 @@ fn character_voice_only_lists_present_cast() {
 
 #[test]
 fn over_budget_drops_sample_then_voices_keeps_banned_and_must_keep() {
-    let long_voice = "说话风格".repeat(300); // 900 字，约 560+ token/条
+    let long_voice = "说话风格".repeat(400); // 1600 字，约 1000 token/条
     let parts = StyleParts {
         banned_words: vec!["忽然".to_string()],
         must_keep: vec!["师尊".to_string()],

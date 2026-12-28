@@ -95,6 +95,24 @@ pub fn insert_proposal(conn: &Connection, record: &ProposalRecord) -> AppResult<
     Ok(())
 }
 
+/// 原地更新提案的载荷、依据、去重键与疑似重复（Agent 纠正提案卡用），状态不变。
+pub fn update_proposal(conn: &Connection, record: &ProposalRecord) -> AppResult<()> {
+    conn.execute(
+        "UPDATE codex_proposal
+          SET payload = ?2, evidence = ?3, duplicate_of = ?4, dedup_key = ?5, updated_at = ?6
+          WHERE id = ?1",
+        params![
+            record.id,
+            record.payload,
+            record.evidence,
+            record.duplicate_of,
+            record.dedup_key,
+            record.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn set_proposal_status(conn: &Connection, id: &str, status: &str, updated_at: &str) -> AppResult<()> {
     conn.execute(
         "UPDATE codex_proposal SET status = ?2, updated_at = ?3 WHERE id = ?1",

@@ -210,19 +210,8 @@ function composeDraftBlocks(drafts?: DraftQuote[]): string {
   return (drafts ?? []).map(composeDraftBlock).join('');
 }
 
-/** 自动提取兜底开关的 localStorage 键；值 'off' 表示关闭，默认开启。 */
-const AUTO_EXTRACT_KEY = 'writers-studio.autoExtract';
-
-export function autoExtractEnabled(): boolean {
-  try {
-    return localStorage.getItem(AUTO_EXTRACT_KEY) !== 'off';
-  } catch {
-    return true;
-  }
-}
-
 /** 独立的设定提取：调用后端后刷新提案队列与设定集。
-    每轮讨论结束后（自动提取）与章节定稿后（workspaceStore）两处调用。 */
+    章节定稿后由 workspaceStore 调用。 */
 export async function extractCodex(
   bookId: string,
   chapterId: string,
@@ -857,14 +846,9 @@ export function useChat({
             };
           }),
         );
-        // 轮次结束后兜底提取设定：开着自动提取先提取再刷新，关着直接刷新
-        // （轮内没有提案工具，列表只可能因卡片确认而变化）。
-        const refreshProposals = () => useProposalStore.getState().loadBook(book.id);
-        if (autoExtractEnabled()) {
-          void extractCodex(book.id, chapter.id).then(refreshProposals, refreshProposals);
-        } else {
-          void refreshProposals();
-        }
+        // 轮次结束后仅刷新提案列表（轮内没有提案工具，列表只可能因卡片
+        // 确认而变化）；设定抽取不再逐轮触发，统一由章节定稿驱动。
+        void useProposalStore.getState().loadBook(book.id);
       } catch (error) {
         // 出错路径同样先清缓冲，已生成内容完整保留后再挂错误信息。
         flushStreamBuffer();

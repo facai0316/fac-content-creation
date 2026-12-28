@@ -1,7 +1,7 @@
 import { Button } from '@astryxdesign/core/Button';
 import { Text } from '@astryxdesign/core/Text';
 import { Markdown } from '@astryxdesign/core/Markdown';
-import { normalizeMarkdown } from '../lib/markdownText';
+import {chatMarkdownPlugins, normalizeMarkdown} from '../lib/markdownText';
 import { Stack } from '@astryxdesign/core/Layout';
 import type { GenerationCard } from '../api/types';
 
@@ -89,7 +89,11 @@ export function GenerationCardView({
             {statusText}
           </Text>
         </Stack>
-        {card.text ? <Markdown density="compact">{normalizeMarkdown(card.text)}</Markdown> : null}
+        {card.text ? (
+          <Markdown density="compact" plugins={chatMarkdownPlugins}>
+            {normalizeMarkdown(card.text)}
+          </Markdown>
+        ) : null}
         {card.status === 'pending' && !isStreaming ? (
           <Stack direction="horizontal" gap={2}>
             <Button label={confirmLabel} variant="primary" size="sm" onClick={onConfirm} />

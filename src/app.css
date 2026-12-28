@@ -914,9 +914,13 @@ dialog.astryx-drawer:has(.task-drawer) {
 }
 
 /* 选区浮层：贴在选区末尾行下方的「引用位置到正文」按钮，坐标由 JS 测量写入。 */
+/* 选区浮层：不透明卡片底（正文透出会显得花），token 随深色模式自动切换。 */
 .quote-pop {
   position: absolute;
   z-index: 5;
+  padding: var(--spacing-1) var(--spacing-1-5);
+  border-radius: var(--radius-inner);
+  background: var(--color-background-card);
 }
 
 /* ---------- 通用页面（设置/占位） ---------- */
@@ -1213,6 +1217,7 @@ dialog.astryx-drawer:has(.task-drawer) {
 
 /* reactflow 画布：撑满详情区，控件配色对齐奶油主题。 */
 .codex-graph {
+  position: relative;
   flex: 1;
   width: 100%;
   min-height: 0;

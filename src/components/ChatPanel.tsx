@@ -40,7 +40,6 @@ import {
   LightBulbIcon,
   LinkIcon,
   PencilSquareIcon,
-  SparklesIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import type { Book, Chapter, ProviderWithModels } from '../api/types';
@@ -51,11 +50,10 @@ import { draftLabel, useDraftStore } from '../stores/draftStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProposalStore } from '../stores/proposalStore';
 import { useProseRunStore } from '../stores/proseRunStore';
-import { normalizeMarkdown } from '../lib/markdownText';
+import {chatMarkdownPlugins, normalizeMarkdown} from '../lib/markdownText';
 import {
   messageActionLabel,
   useChat,
-  autoExtractEnabled,
   type ChatMessage as ChatMessageModel,
   type ChatStep,
 } from '../hooks/useChat';
@@ -78,9 +76,6 @@ const COMPOSER_MODES: { value: ComposerMode; label: string }[] = [
 
 /* 模式选择的持久化键。 */
 const COMPOSER_MODE_KEY = 'writers-studio.composerMode';
-
-/* 自动提取兜底开关的持久化键；与 useChat 的读取保持一致。 */
-const AUTO_EXTRACT_KEY = 'writers-studio.autoExtract';
 
 /* 思考档位：off=关闭思考，low/medium/high 映射 reasoning_effort + GLM thinking 开关；
    null = 跟随模型默认（不下发参数）。localStorage 持久化，随每次发送传递。 */
@@ -120,7 +115,11 @@ function AgentStepsBar({ steps }: { steps: ChatStep[] }) {
         name: preview ? `${header} 丨 ${preview}` : header,
         countKey: step.label,
         status: step.running ? ('running' as const) : ('complete' as const),
-        resultDetail: detail ? <Markdown density="compact">{normalizeMarkdown(detail)}</Markdown> : undefined,
+        resultDetail: detail ? (
+          <Markdown density="compact" plugins={chatMarkdownPlugins}>
+            {normalizeMarkdown(detail)}
+          </Markdown>
+        ) : undefined,
       };
     }
     const [name, ...rest] = step.label.split('：');
@@ -361,7 +360,7 @@ function AssistantBody({
           // 与过程条统一钳在 --chat-w，这里的 width prop 是内联样式会压过 CSS。
           <ChatMessageBubble>
             <Stack direction="vertical" gap={0.5}>
-              <Markdown density="compact">
+              <Markdown density="compact" plugins={chatMarkdownPlugins}>
                 {normalizeMarkdown(message.content)}
               </Markdown>
               <Stack direction="horizontal" hAlign="end">
@@ -537,18 +536,6 @@ export function ChatPanel({
       // 存储失败不阻断交互
     }
   };
-  // 回复后自动提取兜底：默认开，写 localStorage，与 useChat 的读取保持一致。
-  const [autoExtract, setAutoExtract] = useState(() => autoExtractEnabled());
-  const toggleAutoExtract = () => {
-    const next = !autoExtract;
-    setAutoExtract(next);
-    try {
-      localStorage.setItem(AUTO_EXTRACT_KEY, next ? 'on' : 'off');
-    } catch {
-      // 存储失败不阻断交互
-    }
-  };
-
   // 供应商与模型列表来自设置页的配置；面板常驻挂载，但可能在任意路由下重挂载
   // （热更新、删书重建等），因此挂载即拉取，路由切换时重拉以跟上配置变化。
   const location = useLocation();
@@ -821,19 +808,6 @@ export function ChatPanel({
                       : [{ label: '还没有可引用的草稿', isDisabled: true }]
                   }
                 />
-                <Button
-                  label="自动提取设定"
-                  isIconOnly
-                  size="sm"
-                  variant={autoExtract ? 'primary' : 'ghost'}
-                  tooltip={
-                    autoExtract
-                      ? '回复后自动提取设定：已开启'
-                      : '回复后自动提取设定：已关闭'
-                  }
-                  icon={<Icon icon={SparklesIcon} size="sm" color="inherit" />}
-                  onClick={toggleAutoExtract}
-                />
                 <DropdownMenu
                   button={{
                     label: `思考：${thinkingLabel}`,
@@ -929,7 +903,7 @@ export function ChatPanel({
                         ))}
                       </Stack>
                     ) : null}
-                    <Markdown density="compact">
+                    <Markdown density="compact" plugins={chatMarkdownPlugins}>
                       {normalizeMarkdown(message.content)}
                     </Markdown>
                     <Stack direction="horizontal" hAlign="end">

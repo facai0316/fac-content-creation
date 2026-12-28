@@ -30,7 +30,7 @@ import { useStyleStore } from '../../stores/styleStore';
 import type { CodexCharacterVoice } from '../../api/types';
 
 /** 样章上限与后端校验一致。 */
-const MAX_SAMPLE_CHARS = 300;
+const MAX_SAMPLE_CHARS = 800;
 
 /** 人物口吻弹窗载荷：index 为 null 表示新增。 */
 type VoiceDraft = {
