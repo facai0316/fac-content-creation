@@ -121,6 +121,8 @@ npm run bundle:mac:arm64   # 仅 Apple Silicon
 
 产物在 `src-tauri/target/universal-apple-darwin/release/bundle/`（`.app` 与 `.dmg`）。图标由 `src-tauri/icons/source.png` 经 `npx tauri icon` 生成，替换图标后重跑该命令即可。
 
+> 未做 Apple 开发者签名与公证：从浏览器下载的包首次打开会提示「已损坏」，执行 `xattr -cr /Applications/FCC.app` 移除隔离标记即可；本机构建的包无此问题。
+
 
 ## AI 生成链路
 
