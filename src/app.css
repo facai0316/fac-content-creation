@@ -736,7 +736,10 @@ dialog.astryx-drawer:has(.task-drawer) {
 
 /* ---------- 正文编辑器 ---------- */
 .ws {
-  height: 100%;
+  /* 用 flex 占满 header 以下的剩余空间；height:100% 会叠加 header 高度
+     把 .stage-body 撑出 45px 溢出，顶栏随之被滚走。 */
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
@@ -749,8 +752,10 @@ dialog.astryx-drawer:has(.task-drawer) {
 }
 
 .ws-inner {
-  width: 80%;
-  min-height: 100%;
+  width: 90%;
+  /* 定高不随内容生长：编辑器的溢出交给 .cm-scroller 内部滚动，
+     标题与顶部栏不被内容撑走（textarea 时代靠编辑器自身定高实现同样效果）。 */
+  height: 100%;
   margin: 0 auto;
   padding: 26px 26px 40px;
   box-sizing: border-box;
@@ -770,28 +775,6 @@ dialog.astryx-drawer:has(.task-drawer) {
 
 .ws-header .spacer {
   flex: 1;
-}
-
-.ws-title {
-  font-family: var(--studio-serif);
-  font-size: 26px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  margin: 0 0 7px;
-  color: var(--color-text-primary);
-}
-
-.ws-sub {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--color-text-secondary);
-  line-height: 1.8;
-  margin: 0 0 22px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--color-border);
 }
 
 .prose-input {
@@ -817,11 +800,88 @@ dialog.astryx-drawer:has(.task-drawer) {
   color: var(--color-text-disabled);
 }
 
-/* 正文编辑器包裹层：引用浮层的定位容器，textarea 在其中撑满。 */
+/* ---------- 工作台编辑器（CodeMirror 6）：行号 gutter / ⌘F 搜索面板 ---------- */
+
+/* 编辑器容器：引用浮层的定位容器，编辑器在其中撑满。 */
 .prose-wrap {
   position: relative;
   flex: 1;
   min-height: 0;
+}
+
+/* 高度链：wrap(flex:1/70vh) → 宿主 → cm-editor → cm-scroller 逐级 100%，
+   编辑器在容器内部滚动，不撑破卡片。 */
+.prose-cm {
+  height: 100%;
+  min-height: 52vh;
+}
+
+.prose-cm .cm-editor {
+  height: 100%;
+}
+
+.prose-cm .cm-scroller {
+  height: 100%;
+  overflow: auto;
+}
+
+/* 搜索面板：浮动在编辑区左下角的小卡片（默认是压顶的整宽横条），
+   absolute 脱离文档流后不挤占正文，配色走主题 token 随深浅模式切换。
+   .cm-panels-top 双类提高特异性，压过 CM 基础主题的通栏定位。 */
+.prose-cm .cm-panels.cm-panels-top {
+  position: absolute;
+  top: auto;
+  bottom: var(--spacing-2);
+  left: var(--spacing-2);
+  right: auto;
+  z-index: 5;
+  width: max-content;
+  max-width: calc(100% - 2 * var(--spacing-2));
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-inner);
+  background: var(--color-background-card);
+  color: var(--color-text-primary);
+  box-shadow: var(--shadow-low);
+  font-family: var(--font-sans, sans-serif);
+  font-size: 13px;
+}
+
+.prose-cm .cm-panel.cm-search {
+  padding: var(--spacing-1-5) var(--spacing-2);
+}
+
+.prose-cm .cm-panel label {
+  color: var(--color-text-secondary);
+}
+
+.prose-cm .cm-textfield {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-inner);
+  background: var(--color-background-surface);
+  color: var(--color-text-primary);
+  font-size: 13px;
+  padding: 2px var(--spacing-1);
+  outline: none;
+}
+
+.prose-cm .cm-panel button[name],
+.prose-cm .cm-panel .cm-button {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-inner);
+  background: var(--color-background-surface);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  padding: 2px var(--spacing-1-5);
+  cursor: pointer;
+}
+
+.prose-cm .cm-panel button[name]:hover {
+  border-color: var(--color-border-candidate);
+}
+
+/* 搜索匹配计数（面板内 annouce 区）隐藏视觉冗余。 */
+.prose-cm .cm-panel .cm-searchMatchCount {
+  color: var(--color-text-secondary);
 }
 
 /* ---------- 讨论草稿（ADR 0006，独立页面 /drafts） ---------- */

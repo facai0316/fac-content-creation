@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Stack } from '@astryxdesign/core/Layout';
 import { Card } from '@astryxdesign/core/Card';
 import { Button } from '@astryxdesign/core/Button';
@@ -12,6 +12,7 @@ import {
   PencilSquareIcon,
   PlusIcon,
 } from '@heroicons/react/24/outline';
+import { Selector } from '@astryxdesign/core/Selector';
 import {
   selectSelectedBook,
   selectSelectedChapter,
@@ -25,8 +26,10 @@ import { useProseRunStore, RUNNING_STATES } from '../stores/proseRunStore';
 import { errorMessage } from '../api/client';
 import { useToast } from '@astryxdesign/core/Toast';
 import { ListPane } from '../layout/ListPane';
+import type { EditorView } from '@codemirror/view';
 import { StatusBadge } from '../components/StatusBadge';
-import { caretRect } from '../lib/caretRect';
+import { ProseEditor } from '../components/ProseEditor';
+import type { ProseSelection } from '../components/ProseEditor';
 
 function formatSavedAt(iso: string | null): string {
   if (!iso) return '已保存';
@@ -138,10 +141,16 @@ export function WorkbenchPage() {
   const isListCollapsed = useUiStore((state) => state.isListCollapsed);
   const toggleListCollapse = useUiStore((state) => state.toggleListCollapse);
   const openChapterDialog = useUiStore((state) => state.openChapterDialog);
+  /* 章节选择器：当前书的全量章节 + 切章动作。 */
+  const chapters = useWorkspaceStore((state) => state.chapters);
+  const selectChapter = useWorkspaceStore((state) => state.selectChapter);
   /* 选区浮层位置：跟随选区末尾所在行，仅在有选区时非空。 */
   const [quotePop, setQuotePop] = useState<{ top: number; left: number } | null>(
     null,
   );
+  /* CodeMirror 视图与编辑区容器引用：选区浮层定位用。 */
+  const cmViewRef = useRef<EditorView | null>(null);
+  const proseWrapRef = useRef<HTMLDivElement | null>(null);
   /* 流水线事件订阅：挂载建立、卸载取消（prose://update / prose://chunk）。 */
   const subscribeProseRuns = useProseRunStore((state) => state.subscribe);
   useEffect(() => subscribeProseRuns(), [subscribeProseRuns]);
@@ -192,20 +201,27 @@ export function WorkbenchPage() {
           <Text type="supporting" color="secondary">
             ·
           </Text>
-          <Text type="supporting" color="secondary">
-            第 {chapter.orderIndex + 1} 章
-          </Text>
-          <Text type="supporting" color="secondary">
-            ·
-          </Text>
-          <Text type="supporting" color="secondary">
-            {chapter.title}
-          </Text>
+          <Selector
+            label="选择章节"
+            isLabelHidden
+            variant="ghost"
+            size="sm"
+            options={chapters.map((item) => ({
+              value: item.id,
+              label: `第 ${item.orderIndex + 1} 章 · ${item.title || '未命名章节'}`,
+            }))}
+            value={chapter.id}
+            onChange={(value) => {
+              if (value) selectChapter(value);
+            }}
+          />
         </>
       ) : null}
       <Stack className="spacer" />
       {book && chapter ? (
         <>
+          <StatusBadge status={chapter.status} />
+          <HeaderDivider />
           <Text type="supporting" color="secondary">
             {saveLabel}
           </Text>
@@ -283,27 +299,29 @@ export function WorkbenchPage() {
       />
     );
   } else {
-    const syncSelection = (element: HTMLTextAreaElement) => {
-      const { selectionStart, selectionEnd } = element;
-      updateSelection(
-        element.value.slice(selectionStart, selectionEnd),
-        selectionStart,
-        selectionEnd,
-      );
-      if (selectionEnd <= selectionStart) {
+    /* 选区浮层定位：选区末尾行下方，坐标取自 CodeMirror 视口坐标换算到编辑区。 */
+    const syncSelection = (selection: ProseSelection) => {
+      updateSelection(selection.text, selection.from, selection.to);
+      if (!selection.text) {
         setQuotePop(null);
         return;
       }
-      const caret = caretRect(element, selectionEnd);
-      const lineHeight =
-        Number.parseFloat(getComputedStyle(element).lineHeight) || 30;
-      const top = caret.top - element.scrollTop + lineHeight + 4;
+      const view = cmViewRef.current;
+      const wrap = proseWrapRef.current;
+      if (!view || !wrap) return;
+      const coords = view.coordsAtPos(selection.to);
+      if (!coords) return;
+      const wrapRect = wrap.getBoundingClientRect();
+      const top = coords.bottom - wrapRect.top + 4;
       const left = Math.max(
         0,
-        Math.min(caret.left, element.clientWidth - QUOTE_POP_WIDTH),
+        Math.min(
+          coords.left - wrapRect.left,
+          wrap.clientWidth - QUOTE_POP_WIDTH,
+        ),
       );
       setQuotePop({
-        top: Math.max(0, Math.min(top, element.clientHeight - QUOTE_POP_SAFE)),
+        top: Math.max(0, Math.min(top, wrap.clientHeight - QUOTE_POP_SAFE)),
         left,
       });
     };
@@ -312,34 +330,24 @@ export function WorkbenchPage() {
       <Stack className="ws" direction="vertical">
       <Stack className="ws-scroll">
         <Stack className="ws-inner" direction="vertical">
-          <h2 className="ws-title">第 {chapter.orderIndex + 1} 章</h2>
-
-          <Stack className="ws-sub" direction="horizontal" gap={2} vAlign="center">
-            <StatusBadge status={chapter.status} />
-            <Text type="supporting" color="secondary">
-              {runInProgress
-                ? 'AI 正在本章写作，编辑器暂时只读'
-                : '自动保存已开启 · 输入后 2 秒落库'}
-            </Text>
-          </Stack>
-
-          <Stack className="prose-wrap" direction="vertical">
-            <textarea
-              className="prose-input"
-              aria-label="章节正文"
+          <Stack
+            className="prose-wrap"
+            direction="vertical"
+            ref={proseWrapRef}
+          >
+            <ProseEditor
               value={content}
-              placeholder="从第一句开始写。也可以先跟右边说你想写什么。"
-              readOnly={runInProgress}
-              onChange={(event) => update(event.target.value)}
-              onSelect={(event) => syncSelection(event.currentTarget)}
-              onKeyUp={(event) => syncSelection(event.currentTarget)}
-              onMouseUp={(event) => syncSelection(event.currentTarget)}
+              onChange={update}
+              onSelectionChange={syncSelection}
               onScroll={() => setQuotePop(null)}
               /* 失焦收起浮层：浮层按钮已用 mousedown preventDefault 保焦点，不受影响。 */
               onBlur={() => {
                 setQuotePop(null);
                 void flush();
               }}
+              readOnly={runInProgress}
+              placeholder="从第一句开始写。也可以先跟右边说你想写什么。"
+              viewRef={cmViewRef}
             />
             {quotePop ? (
               <Stack
