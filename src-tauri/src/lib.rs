@@ -909,6 +909,12 @@ fn list_usage(
     state.ctx.recent_usage(limit.unwrap_or(50))
 }
 
+/// 启动窗口尺寸按显示器逻辑区域的等比例（85%）计算，宽高同比例缩放以保留
+/// 显示器宽高比，只设下限防止小屏过小。tauri.conf.json 里的 1600×900 仅作
+/// 读取显示器失败时的回退值。
+const WINDOW_SIZE_RATIO: f64 = 0.85;
+const WINDOW_MIN: (f64, f64) = (1180.0, 720.0);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -929,6 +935,24 @@ pub fn run() {
                 }
             }));
             app.manage(AppState { ctx: Arc::new(ctx) });
+            // 窗口以隐藏方式创建（见 tauri.conf.json visible:false）：按显示器实际
+            // 大小动态计算启动尺寸后再显示，避免固定 1600×900 超出小屏。
+            let window = app
+                .get_webview_window("main")
+                .expect("主窗口必须存在");
+            if let Ok(Some(monitor)) = window.primary_monitor() {
+                let scale = monitor.scale_factor();
+                let screen = monitor.size().to_logical::<f64>(scale);
+                let width = (screen.width * WINDOW_SIZE_RATIO)
+                    .round()
+                    .max(WINDOW_MIN.0);
+                let height = (screen.height * WINDOW_SIZE_RATIO)
+                    .round()
+                    .max(WINDOW_MIN.1);
+                let _ = window.set_size(tauri::LogicalSize::new(width, height));
+                let _ = window.center();
+            }
+            let _ = window.show();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
