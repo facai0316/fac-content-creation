@@ -194,11 +194,12 @@ export function WorkbenchPage() {
   const header = (
     <Stack className="ws-header" direction="horizontal" gap={1.5} vAlign="center">
       {book && chapter ? (
-        <>
-          <Text type="supporting" color="secondary">
+        /* 书名与章节选择器的字号、间距保持一致（缩边距）。 */
+        <Stack direction="horizontal" gap={1} vAlign="center">
+          <Text type="supporting" size="sm" color="secondary">
             {book.title}
           </Text>
-          <Text type="supporting" color="secondary">
+          <Text type="supporting" size="sm" color="secondary">
             ·
           </Text>
           <Selector
@@ -215,7 +216,7 @@ export function WorkbenchPage() {
               if (value) selectChapter(value);
             }}
           />
-        </>
+        </Stack>
       ) : null}
       <Stack className="spacer" />
       {book && chapter ? (
