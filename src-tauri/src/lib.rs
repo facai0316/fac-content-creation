@@ -98,6 +98,21 @@ fn save_model(state: State<'_, AppState>, input: ModelInput) -> Result<ModelDto,
 }
 
 #[tauri::command]
+fn get_search_settings(
+    state: State<'_, AppState>,
+) -> Result<SearchSettingsDto, AppError> {
+    state.ctx.search_settings()
+}
+
+#[tauri::command]
+fn save_search_api_key(
+    state: State<'_, AppState>,
+    api_key: Option<String>,
+) -> Result<SearchSettingsDto, AppError> {
+    state.ctx.save_search_api_key(api_key)
+}
+
+#[tauri::command]
 fn delete_model(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
     state.ctx.delete_model(&id)
 }
@@ -962,6 +977,8 @@ pub fn run() {
             delete_provider,
             save_model,
             delete_model,
+            get_search_settings,
+            save_search_api_key,
             get_model_preferences,
             set_model_preference,
             fetch_remote_models,

@@ -5,6 +5,7 @@ import { Button } from '@astryxdesign/core/Button';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { Icon } from '@astryxdesign/core/Icon';
 import { Text } from '@astryxdesign/core/Text';
+import { TextInput } from '@astryxdesign/core/TextInput';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -17,6 +18,7 @@ import type {
   Model,
   Provider,
   ProviderWithModels,
+  SearchSettings,
 } from '../api/types';
 import {
   ConfirmDialog,
@@ -44,6 +46,11 @@ export function SettingsPage() {
   const [remoteFor, setRemoteFor] = useState<Provider | null>(null);
   const [pendingDelete, setPendingDelete] = useState<Provider | null>(null);
 
+  // 联网搜索（博查）key 配置；保存后立即刷新装配状态
+  const [searchSettings, setSearchSettings] = useState<SearchSettings | null>(null);
+  const [searchApiKey, setSearchApiKey] = useState('');
+  const [isSavingSearchKey, setIsSavingSearchKey] = useState(false);
+
   const refresh = useCallback(async () => {
     try {
       const next = await api.listProviders();
@@ -63,7 +70,27 @@ export function SettingsPage() {
       .appInfo()
       .then(setAppInfo)
       .catch(() => setAppInfo(null));
+    api
+      .getSearchSettings()
+      .then(setSearchSettings)
+      .catch(() => setSearchSettings(null));
   }, [refresh]);
+
+  const saveSearchKey = async () => {
+    const key = searchApiKey.trim();
+    if (!key) return;
+    setIsSavingSearchKey(true);
+    try {
+      const next = await api.saveSearchApiKey(key);
+      setSearchSettings(next);
+      setSearchApiKey('');
+      setError(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setIsSavingSearchKey(false);
+    }
+  };
 
   const deleteProvider = async (provider: Provider) => {
     setBusyProvider(provider.id);
@@ -252,6 +279,52 @@ export function SettingsPage() {
                   </Card>
                 ))
               )}
+
+              <Divider />
+
+              <Card padding={4}>
+                <Stack direction="vertical" gap={3}>
+                  <Stack direction="horizontal" gap={2} vAlign="center">
+                    <Heading level={3} accessibilityLevel={3}>
+                      联网搜索
+                    </Heading>
+                    <Badge
+                      label={
+                        searchSettings?.hasApiKey ? 'Key 已保存' : '未配置 Key'
+                      }
+                      variant={
+                        searchSettings?.hasApiKey ? 'success' : 'warning'
+                      }
+                    />
+                  </Stack>
+                  <Text type="supporting" color="secondary">
+                    配置博查（bochaai.com）API Key 后，agent 自动获得 web_search
+                    联网搜索工具；未配置时该工具不装配。Key 经 AES-GCM
+                    加密存入本地 SQLite。
+                  </Text>
+                  <Stack direction="horizontal" gap={2} vAlign="end">
+                    <TextInput
+                      label="博查 API Key"
+                      type="password"
+                      value={searchApiKey}
+                      onChange={setSearchApiKey}
+                      isOptional
+                      placeholder={
+                        searchSettings?.hasApiKey
+                          ? '已保存，输入新值则覆盖'
+                          : '在 open.bochaai.com 获取'
+                      }
+                    />
+                    <Button
+                      label="保存"
+                      variant="primary"
+                      isLoading={isSavingSearchKey}
+                      isDisabled={!searchApiKey.trim()}
+                      onClick={() => void saveSearchKey()}
+                    />
+                  </Stack>
+                </Stack>
+              </Card>
 
               <Divider />
               <Stack direction="vertical" gap={1}>

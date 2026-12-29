@@ -37,6 +37,7 @@ import type {
   CodexMetrics,
   CodexOptions,
   CodexOptionsInput,
+  SearchSettings,
   CodexPreview,
   CodexProposal,
   CodexProposalDecision,
@@ -213,6 +214,9 @@ const tauriApi = {
   saveProvider: (input: ProviderInput) =>
     call<Provider>('save_provider', { input }),
   deleteProvider: (id: string) => call<void>('delete_provider', { id }),
+  getSearchSettings: () => call<SearchSettings>('get_search_settings'),
+  saveSearchApiKey: (apiKey: string | null) =>
+    call<SearchSettings>('save_search_api_key', { apiKey }),
   saveModel: (input: ModelInput) => call<Model>('save_model', { input }),
   deleteModel: (id: string) => call<void>('delete_model', { id }),
   getModelPreferences: () => call<ModelPreferences>('get_model_preferences'),
@@ -833,6 +837,8 @@ const mockApi: typeof tauriApi = {
   // 浏览器预览没有后端，登记表恒为空。
   listBackgroundTasks: async () => [],
   listProviders: async () => loadMock().providers,
+  getSearchSettings: async () => ({ hasApiKey: false }),
+  saveSearchApiKey: async (apiKey) => ({ hasApiKey: Boolean(apiKey) }),
   saveProvider: async (input) => {
     const db = loadMock();
     const existing = input.id

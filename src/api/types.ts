@@ -18,6 +18,10 @@ export interface ProviderInput {
   apiKey?: string | null;
 }
 
+export interface SearchSettings {
+  hasApiKey: boolean;
+}
+
 export interface Model {
   id: string;
   providerId: string;

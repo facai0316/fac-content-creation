@@ -27,5 +27,7 @@ base64 = "0.22"
 rand = "0.8"
 # 可观测：结构化打点 + 按天滚动文件日志（Agent 全过程 trace）
 tracing = "0.1"
+# 博查联网搜索工具的 HTTP 客户端（轻量同步栈，与工具的同步 call() 签名匹配）
+ureq = { version = "2", features = ["json"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tracing-appender = "0.2"

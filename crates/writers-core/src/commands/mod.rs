@@ -20,6 +20,7 @@ use crate::shared::now_iso;
 use crate::store::{book, chapter, draft, model, provider, settings, usage, Store};
 
 pub mod codex;
+pub mod web_search;
 
 /// 讨论模式的 react 指导：只读查证设定与正文；作者引用正文要求改写时提交改写卡。
 const CHAT_SYSTEM: &str = "你是中文小说写作助手，与作者共同讨论创作。\
@@ -245,6 +246,24 @@ impl AppContext {
         // Key 已在库外，删除失败不影响主流程，避免脏配置。
         let _ = self.secrets.delete(id);
         Ok(())
+    }
+
+    /// 联网搜索（博查）配置状态。
+    pub fn search_settings(&self) -> AppResult<SearchSettingsDto> {
+        Ok(SearchSettingsDto {
+            has_api_key: web_search::has_api_key(self.secrets.as_ref()),
+        })
+    }
+
+    /// 保存博查 API Key（与 provider key 同套加密存储）。传空表示不动已有 Key。
+    pub fn save_search_api_key(&self, api_key: Option<String>) -> AppResult<SearchSettingsDto> {
+        if let Some(key) = api_key
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+        {
+            self.secrets.set(web_search::BOCHA_SECRET_ACCOUNT, &key)?;
+        }
+        self.search_settings()
     }
 
     pub fn save_model(&self, input: ModelInput) -> AppResult<ModelDto> {
@@ -924,7 +943,7 @@ impl AppContext {
 
         let writing = is_writing_action(request.action.as_deref());
         let action = request.action.as_deref();
-        let (guidance, tools) = if action == Some("daily") {
+        let (guidance, mut tools) = if action == Some("daily") {
             (
                 DAILY_SYSTEM,
                 assemble_daily_tools(
@@ -967,6 +986,10 @@ impl AppContext {
                 ),
             )
         };
+        // 博查联网搜索：设置页配置了 API Key 才装配；未配置时不装配，agent 感知不到该工具。
+        if let Some(search_tool) = web_search::bocha_search_tool(self.secrets.as_ref()) {
+            tools.push(Box::new(search_tool));
+        }
         // 全能与日常带待确认提案清单一并下发，避免模型重复提交
         //（日常虽无提案工具，行为保持不变）；偷懒没有提案工具，不下发。
         let system = if action == Some("auto") || action == Some("daily") {

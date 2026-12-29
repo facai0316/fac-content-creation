@@ -30,6 +30,13 @@ pub struct ProviderDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SearchSettingsDto {
+    /// 博查 API Key 是否已配置（决定 web_search 工具是否装配）。
+    pub has_api_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderInput {
     /// 为空表示新建。
     #[serde(default)]
