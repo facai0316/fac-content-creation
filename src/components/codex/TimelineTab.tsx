@@ -114,7 +114,6 @@ function TimelineRow({ row }: { row: CodexTimeline }) {
 export function TimelineTab() {
   // 维护耗时埋点：核时间线分项。
   useMaintenanceTimer('timeline');
-  const chapters = useWorkspaceStore((state) => state.chapters);
   const timeline = useChapterPlanStore((state) => state.timeline);
 
   // 按章号排列：后端已把已有章节的行同步成当前章序，预埋行保留写作时的章号。

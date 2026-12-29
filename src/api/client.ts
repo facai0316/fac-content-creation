@@ -1656,8 +1656,11 @@ const mockApi: typeof tauriApi = {
     const list = db.codexTimeline[bookId] ?? [];
     const existing = list.find((item) => item.chapterId === input.chapterId);
     const record: CodexTimeline = {
-      chapterId: input.chapterId,
+      chapterId: input.chapterId ?? null,
       bookId,
+      chapterNo: input.chapterId
+        ? (existing?.chapterNo ?? 1)
+        : (input.chapterNo ?? 1),
       storyTime: input.storyTime ?? existing?.storyTime ?? '',
       events: input.events ?? existing?.events ?? '[]',
       outcome: input.outcome ?? existing?.outcome ?? '',
