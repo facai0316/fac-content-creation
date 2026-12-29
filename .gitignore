@@ -14,6 +14,8 @@ dist-ssr
 
 # 编辑器本地缓存（附件、MCP schema 快照等）
 .trae
+# HTML 分享包本地缓存
+.trae-html-share-packages
 
 # Rust
 /target
