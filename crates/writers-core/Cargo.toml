@@ -3,7 +3,7 @@ name = "writers-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "写作台的核心数据与业务逻辑：commands / agent / llm / store / shared"
+description = "FCC（发客码文）的核心数据与业务逻辑：commands / agent / llm / store / shared"
 
 [dependencies]
 serde.workspace = true
