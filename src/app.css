@@ -1627,6 +1627,28 @@ dialog.astryx-drawer:has(.task-drawer) {
   }
 }
 
+/* 生成卡入稿高亮（正文编辑器 .cm-gen-flash）：淡青底呼吸闪动 3 个周期，
+   随后由 gen-flash-fade 在 3s 时接棒渐隐。呼吸止于底色档，
+   淡出从同一档起跑，衔接处无跳变。 */
+@keyframes gen-flash-breath {
+  0%,
+  100% {
+    background-color: var(--color-background-cyan);
+  }
+  50% {
+    background-color: var(--color-border-cyan);
+  }
+}
+
+@keyframes gen-flash-fade {
+  from {
+    background-color: var(--color-background-cyan);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
 /* 已否决卡：灰显去色，保留在对话里作为「作者不采纳」的可见记录。 */
 .gen-card--discarded {
   background: var(--color-neutral);

@@ -6,15 +6,18 @@ import { IconButton } from '@astryxdesign/core/IconButton';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import {chatMarkdownPlugins, normalizeMarkdown} from '../lib/markdownText';
 import { Stack } from '@astryxdesign/core/Layout';
-import { CheckIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { CheckIcon, ClockIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import type {
   GenerationCard,
   SegmentPlanItem,
   SegmentSegmentState,
 } from '../api/types';
 
+/** 段卡状态：segment 已有状态用原值，计划已排但正文未到的段排队等待。 */
+type SegmentCardStatus = SegmentSegmentState['status'] | 'queued';
+
 /** 段状态 → 清单行与段卡上的标记文案。 */
-function segmentMark(status: SegmentSegmentState['status']): string {
+function segmentMark(status: SegmentCardStatus): string {
   switch (status) {
     case 'inserted':
       return '已插入';
@@ -24,11 +27,13 @@ function segmentMark(status: SegmentSegmentState['status']): string {
       return '生成中';
     case 'discarded':
       return '已作废';
+    case 'queued':
+      return '排队等待';
   }
 }
 
-/** 段头右侧的状态图标：生成中转圈，完成绿勾，作废灰叉。 */
-function SegmentStatusIcon({ status }: { status: SegmentSegmentState['status'] }) {
+/** 段头右侧的三态图标：完成绿勾 / 生成中转圈 / 排队等待时钟（作废灰叉）。 */
+function SegmentStatusIcon({ status }: { status: SegmentCardStatus }) {
   if (status === 'generating') {
     return <Spinner size="sm" aria-label={segmentMark(status)} />;
   }
@@ -36,6 +41,16 @@ function SegmentStatusIcon({ status }: { status: SegmentSegmentState['status'] }
     return (
       <Icon
         icon={XMarkIcon}
+        size="sm"
+        color="secondary"
+        label={segmentMark(status)}
+      />
+    );
+  }
+  if (status === 'queued') {
+    return (
+      <Icon
+        icon={ClockIcon}
         size="sm"
         color="secondary"
         label={segmentMark(status)}
@@ -104,6 +119,18 @@ export function SegmentCardView({
   const planOf = (index: number): SegmentPlanItem | undefined =>
     plan.find((item) => item.index === index);
 
+  // 计划一到就渲染全部段卡：正文未到的段排队等待；计划外的段（兜底）排在其后。
+  const plannedIndexes = new Set(plan.map((item) => item.index));
+  const rows: { index: number; segment?: SegmentSegmentState }[] = [
+    ...plan.map((item) => ({
+      index: item.index,
+      segment: segments.find((segment) => segment.index === item.index),
+    })),
+    ...segments
+      .filter((segment) => !plannedIndexes.has(segment.index))
+      .map((segment) => ({ index: segment.index, segment })),
+  ];
+
   return (
     <div className={`gen-card gen-card--segment${card.streaming ? ' gen-card--streaming' : ''}`}>
       <Stack direction="vertical" gap={1.5}>
@@ -114,23 +141,15 @@ export function SegmentCardView({
           </Text>
         </Stack>
 
-        {/* 排段轮：还没有任何正文时，先亮出整章计划清单。 */}
-        {plan.length > 0 && segments.length === 0 ? (
-          <Stack direction="vertical" gap={0.5}>
-            {plan.map((item) => (
-              <Text key={item.index} type="supporting" color="secondary">
-                {item.isClosing ? '（收尾）' : `第 ${item.index} 段`} {item.goal}
-              </Text>
-            ))}
-          </Stack>
-        ) : null}
-
+        {/* 计划里的每一项都是一张段卡：排队段只显示计划，正文到达后填充并更新状态。 */}
         <Stack direction="vertical" gap={1}>
-          {segments
-            .filter((segment) => segment.text.trim() || segment.status === 'generating')
-            .map((segment, order) => (
+          {rows.map((row, order) => {
+            const segment = row.segment;
+            const status: SegmentCardStatus = segment ? segment.status : 'queued';
+            const hasText = Boolean(segment?.text.trim());
+            return (
               <div
-                key={segment.index}
+                key={row.index}
                 className={`gen-card-seg${order % 2 === 1 ? ' gen-card-seg--alt' : ''}`}
               >
                 <Stack direction="vertical" gap={1}>
@@ -142,50 +161,58 @@ export function SegmentCardView({
                     className="gen-card-seg-head"
                   >
                     <Stack direction="horizontal" gap={1.5} vAlign="center">
-                      <Text type="label">第 {segment.index} 段</Text>
-                      {segment.isTruncated ? (
+                      <Text type="label">第 {row.index} 段</Text>
+                      {segment?.isTruncated ? (
                         <Text type="supporting" color="secondary">
                           （超 500 字已截断）
                         </Text>
                       ) : null}
                     </Stack>
-                    <SegmentStatusIcon status={segment.status} />
+                    <SegmentStatusIcon status={status} />
                   </Stack>
 
-                  {planOf(segment.index) ? (
+                  {planOf(row.index) ? (
                     <Stack direction="horizontal" gap={1.5} vAlign="start">
                       <SegTag>计划</SegTag>
                       <Text weight="semibold">
-                        {planOf(segment.index)!.isClosing ? '（收尾）' : ''}
-                        {planOf(segment.index)!.goal}
+                        {planOf(row.index)!.isClosing ? '（收尾）' : ''}
+                        {planOf(row.index)!.goal}
                       </Text>
                     </Stack>
                   ) : null}
 
-                  <Stack
-                    direction="horizontal"
-                    gap={1.5}
-                    vAlign="start"
-                    className="gen-card-seg-text-row"
-                  >
-                    <SegTag>正文</SegTag>
-                    <Stack direction="vertical" className="gen-card-seg-body">
-                      <Markdown density="compact" plugins={chatMarkdownPlugins}>
-                        {normalizeMarkdown(segment.text)}
-                      </Markdown>
+                  {segment && (hasText || status === 'generating') ? (
+                    <Stack
+                      direction="horizontal"
+                      gap={1.5}
+                      vAlign="start"
+                      className="gen-card-seg-text-row"
+                    >
+                      <SegTag>正文</SegTag>
+                      <Stack direction="vertical" className="gen-card-seg-body">
+                        {hasText ? (
+                          <Markdown density="compact" plugins={chatMarkdownPlugins}>
+                            {normalizeMarkdown(segment!.text)}
+                          </Markdown>
+                        ) : (
+                          <Text type="supporting" color="secondary">
+                            正文生成中…
+                          </Text>
+                        )}
+                      </Stack>
                     </Stack>
-                  </Stack>
+                  ) : null}
 
-                  {segment.status === 'ready' ? (
+                  {status === 'ready' ? (
                     <Stack direction="horizontal" gap={1} hAlign="end">
                       <IconButton
                         label="插入正文"
                         tooltip="插入正文"
                         size="sm"
                         variant="ghost"
-                        isDisabled={!isInsertable(segment.index)}
+                        isDisabled={!isInsertable(row.index)}
                         icon={<Icon icon={CheckIcon} size="xsm" color="inherit" />}
-                        onClick={() => onInsert(segment.index)}
+                        onClick={() => onInsert(row.index)}
                       />
                       <IconButton
                         label="放弃本段"
@@ -193,43 +220,50 @@ export function SegmentCardView({
                         size="sm"
                         variant="ghost"
                         icon={<Icon icon={XMarkIcon} size="xsm" color="error" />}
-                        onClick={() => onDiscard(segment.index)}
+                        onClick={() => onDiscard(row.index)}
                       />
                     </Stack>
                   ) : null}
                 </Stack>
               </div>
-            ))}
+            );
+          })}
         </Stack>
 
-        {/* 底栏：按比例铺满一行——有「继续」时三键 4/3/3，否则两键 7/3。 */}
+        {/* 底栏：无可用动作（全部段落已处理完）时整行隐藏；
+            按比例铺满一行——有「继续」时三键 4/3/3，否则两键 7/3。 */}
         {(() => {
           const showContinue = !messageStreaming && nextIndex != null;
           const minReadyIndex = segments.find(
             (segment) => segment.status === 'ready',
           )?.index;
+          if (!hasInsertable && minReadyIndex == null && !showContinue) {
+            return null;
+          }
           return (
             <Stack
               direction="horizontal"
               gap={1.5}
               className={`gen-card-footer${showContinue ? '' : ' gen-card-footer--two'}`}
             >
-              <Button
-                label="全部插入"
-                size="sm"
-                variant="primary"
-                className="gen-card-btn-main"
-                isDisabled={!hasInsertable}
-                onClick={() => onInsert(null)}
-              />
-              <Button
-                label="全部放弃"
-                size="sm"
-                variant="destructive"
-                className="gen-card-btn-rest"
-                isDisabled={minReadyIndex == null}
-                onClick={() => onDiscard(minReadyIndex!)}
-              />
+              {hasInsertable ? (
+                <Button
+                  label="全部插入"
+                  size="sm"
+                  variant="primary"
+                  className="gen-card-btn-main"
+                  onClick={() => onInsert(null)}
+                />
+              ) : null}
+              {minReadyIndex != null ? (
+                <Button
+                  label="全部放弃"
+                  size="sm"
+                  variant="destructive"
+                  className="gen-card-btn-rest"
+                  onClick={() => onDiscard(minReadyIndex!)}
+                />
+              ) : null}
               {showContinue ? (
                 <Button
                   label="继续"

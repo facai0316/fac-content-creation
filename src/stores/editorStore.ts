@@ -55,6 +55,9 @@ type EditorState = {
   quote: ChapterQuote | null;
   /** 待随下一条消息发送的草稿引用（可多条）；与正文引用互斥共存均可，发送后清除。 */
   draftQuotes: DraftQuote[];
+  /** 卡片入稿的变更区间（新正文中的字符偏移）：编辑器消费后置空，
+      用于滚动定位与短暂淡绿高亮。 */
+  pendingFlash: { from: number; to: number } | null;
   timer: number | null;
   /**
    * 跟随选中的章节加载正文；切章前先把旧章 flush，避免丢字。
@@ -75,6 +78,8 @@ type EditorState = {
   replaceLines: (startLine: number, endLine: number, text: string) => void;
   /** 整章替换：以新正文覆盖当前草稿。 */
   replaceContent: (text: string) => void;
+  /** 编辑器消费完 pendingFlash 后置空。 */
+  clearFlash: () => void;
   flush: () => Promise<void>;
   applyMeta: (input: ChapterUpdate) => Promise<void>;
 };
@@ -120,6 +125,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     selectionEnd: 0,
     quote: null,
     draftQuotes: [],
+    pendingFlash: null,
     timer: null,
 
     open: async (chapter) => {
@@ -138,6 +144,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
           selectionEnd: 0,
           quote: null,
           draftQuotes: [],
+          pendingFlash: null,
         });
         return;
       }
@@ -155,6 +162,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         selectionEnd: 0,
         quote: null,
         draftQuotes: [],
+        pendingFlash: null,
       });
     },
 
@@ -211,13 +219,16 @@ export const useEditorStore = create<EditorState>()((set, get) => {
           : [],
       }),
 
-    /** 把生成结果接到正文末尾；是否采纳由用户点「插入正文」决定。 */
+    /** 把生成结果接到正文末尾；是否采纳由用户点「插入正文」决定。
+        同时登记变更区间，供编辑器滚动定位与短暂高亮。 */
     insertText: (text) => {
       const addition = text.trim();
       if (!addition) return;
       const current = get().content;
       const separator =
         current.trim().length === 0 ? '' : current.endsWith('\n') ? '\n' : '\n\n';
+      const from = (current + separator).length;
+      set({ pendingFlash: { from, to: from + addition.length } });
       get().update(`${current}${separator}${addition}`);
     },
 
@@ -232,6 +243,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         get().insertText(replacement);
         return;
       }
+      set({ pendingFlash: { from: start, to: start + replacement.length } });
       get().update(
         current.slice(0, start) + replacement + current.slice(start + target.length),
       );
@@ -245,17 +257,24 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const lines = get().content.split('\n');
       const start = Math.max(0, Math.min(startLine, lines.length) - 1);
       const end = Math.max(start, Math.min(endLine, lines.length) - 1);
+      // 变更区间起点 = 前置行拼回正文的长度（首行前没有换行符）。
+      const from =
+        start === 0 ? 0 : lines.slice(0, start).join('\n').length + 1;
+      set({ pendingFlash: { from, to: from + replacement.length } });
       get().update(
         [...lines.slice(0, start), replacement, ...lines.slice(end + 1)].join('\n'),
       );
     },
 
-    /** 整章替换：直接以新正文覆盖草稿。 */
+    /** 整章替换：直接以新正文覆盖草稿，整篇短暂高亮。 */
     replaceContent: (text) => {
       const next = text.trim();
       if (!next) return;
+      set({ pendingFlash: { from: 0, to: next.length } });
       get().update(next);
     },
+
+    clearFlash: () => set({ pendingFlash: null }),
 
     flush,
 

@@ -28,7 +28,7 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { ListPane } from '../layout/ListPane';
 import type { EditorView } from '@codemirror/view';
 import { StatusBadge } from '../components/StatusBadge';
-import { ProseEditor } from '../components/ProseEditor';
+import { ProseEditor, flashGenCard } from '../components/ProseEditor';
 import type { ProseSelection } from '../components/ProseEditor';
 
 function formatSavedAt(iso: string | null): string {
@@ -178,6 +178,15 @@ export function WorkbenchPage() {
   const runInProgress = (chapterRuns ?? []).some((run) =>
     RUNNING_STATES.includes(run.state),
   );
+
+  /* 生成卡入稿：滚动定位到变更段落并短暂淡绿高亮（区间由 editorStore 卡片方法登记）。
+     子组件 ProseEditor 的同步 effect 先把新正文写进 CodeMirror，此处再下发装饰。 */
+  const pendingFlash = useEditorStore((state) => state.pendingFlash);
+  useEffect(() => {
+    if (!pendingFlash) return;
+    useEditorStore.getState().clearFlash();
+    flashGenCard(cmViewRef.current, pendingFlash.from, pendingFlash.to);
+  }, [pendingFlash]);
 
   const listLabel = isListCollapsed ? '展开列表' : '收起列表';
 
