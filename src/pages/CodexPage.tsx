@@ -12,6 +12,7 @@ import { BookOpenIcon, PlusIcon } from '@heroicons/react/24/outline';
 import { selectSelectedBook, useWorkspaceStore } from '../stores/workspaceStore';
 import { useUiStore } from '../stores/uiStore';
 import { useCodexStore } from '../stores/codexStore';
+import { useChapterPlanStore } from '../stores/chapterPlanStore';
 import { HeaderDivider } from '../components/HeaderDivider';
 import { EntityTab } from '../components/codex/EntityTab';
 import { ThreadsTab } from '../components/codex/ThreadsTab';
@@ -28,13 +29,16 @@ export function CodexPage() {
   const isLoading = useCodexStore((state) => state.isLoading);
   const error = useCodexStore((state) => state.error);
   const loadBook = useCodexStore((state) => state.loadBook);
+  const loadPlanBook = useChapterPlanStore((state) => state.loadBook);
   const requestCodexAdd = useUiStore((state) => state.requestCodexAdd);
   const [tab, setTab] = useState<CodexTab>('entities');
 
   const currentBookId = book?.id ?? null;
   useEffect(() => {
     void loadBook(currentBookId);
-  }, [currentBookId, loadBook]);
+    // 时间线/前情页签的数据在 chapterPlanStore，本页加载时不依赖工作台右栏。
+    void loadPlanBook(currentBookId);
+  }, [currentBookId, loadBook, loadPlanBook]);
 
   if (!book) {
     return (
