@@ -1176,7 +1176,7 @@ dialog.astryx-drawer:has(.task-drawer) {
    卡片底色复用 .codex-card 的 Semi 色卡方案（-0 亮盘 / -8 深盘 30% 透明）。 */
 .codex-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: var(--spacing-2);
   width: 100%;
 }
@@ -1206,6 +1206,12 @@ dialog.astryx-drawer:has(.task-drawer) {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
   overflow: hidden;
+}
+
+/* 详情弹窗正文：保留原文换行，便于浏览。 */
+.pre-wrap-text {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* 卡片底栏：删除按钮钉在右下角（grid 等高时对齐）；开关标签不换行，

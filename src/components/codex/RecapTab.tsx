@@ -15,13 +15,15 @@ import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { PencilSquareIcon, PlusIcon, TrashIcon } from '@heroicons/react/24/outline';
 import { useToast } from '@astryxdesign/core/Toast';
 import { errorMessage } from '../../api/client';
-import type { CodexVolumePlan } from '../../api/types';
+import type { CodexChapterSummary, CodexVolumePlan } from '../../api/types';
 import {
   selectSelectedBook,
   useWorkspaceStore,
 } from '../../stores/workspaceStore';
 import { useChapterPlanStore } from '../../stores/chapterPlanStore';
+import { useCodexStore } from '../../stores/codexStore';
 import { chapterNoOf, intervalLabel } from './shared';
+import { ToneBadge } from '../ToneBadge';
 
 type VolumeDraft = {
   id: string | null;
@@ -52,8 +54,12 @@ export function RecapTab() {
   const deleteVolumePlan = useChapterPlanStore((state) => state.deleteVolumePlan);
   const showToast = useToast();
   const [draft, setDraft] = useState<VolumeDraft | null>(null);
-  // 分页 chips：卷计划 / 章摘要。
-  const [section, setSection] = useState<'plans' | 'summaries'>('plans');
+  // 分页 chips：章摘要 / 卷计划，默认章摘要。
+  const [section, setSection] = useState<'plans' | 'summaries'>('summaries');
+  // 章摘要详情弹窗：只读，点击卡片打开。
+  const [viewing, setViewing] = useState<CodexChapterSummary | null>(null);
+  // 剧情线标题来源：把摘要里的剧情线 id 解析成标题展示。
+  const codexThreads = useCodexStore((state) => state.threads);
 
   const report = (err: unknown) =>
     showToast({ body: errorMessage(err), type: 'error', uniqueID: 'codex-recap' });
@@ -107,8 +113,8 @@ export function RecapTab() {
           value={section}
           onChange={(value) => setSection(value as typeof section)}
           label="前情分页">
-          <SegmentedControlItem value="plans" label={`卷计划 · ${volumePlans.length}`} />
           <SegmentedControlItem value="summaries" label={`章摘要 · ${summaries.length}`} />
+          <SegmentedControlItem value="plans" label={`卷计划 · ${volumePlans.length}`} />
         </SegmentedControl>
         {section === 'plans' ? (
           <Button
@@ -186,13 +192,20 @@ export function RecapTab() {
       ) : (
         <Stack className="codex-grid" direction="horizontal" gap={2}>
           {summaries.map((summary) => (
-            <Stack key={summary.chapterId} className="codex-card" direction="vertical" gap={1}>
-              <Stack direction="horizontal" gap={1.5} vAlign="center" hAlign="between">
-                <Text type="body" weight="medium" className="codex-card-title">
-                  第 {chapterNoOf(chapters, summary.chapterId) ?? '?'} 章
-                </Text>
+            <Stack
+              key={summary.chapterId}
+              className="codex-card codex-grid-card"
+              direction="vertical"
+              gap={1}
+              onClick={() => setViewing(summary)}>
+              {/* 章号用徽标固定宽度，长文本放独立行，避免标题被挤没。 */}
+              <Stack direction="horizontal" gap={1} vAlign="center">
+                <ToneBadge
+                  color="violet"
+                  label={`第 ${chapterNoOf(chapters, summary.chapterId) ?? '?'} 章`}
+                />
                 {summary.endingMood ? (
-                  <Text type="supporting" color="secondary">
+                  <Text type="supporting" color="secondary" className="codex-card-title">
                     情绪落点：{summary.endingMood}
                   </Text>
                 ) : null}
@@ -202,13 +215,48 @@ export function RecapTab() {
               </Text>
               {summary.threadsTouched.length > 0 ? (
                 <Text type="supporting" color="secondary" className="codex-card-preview">
-                  推进的剧情线：{summary.threadsTouched.join('、')}
+                  推进的剧情线：
+                  {summary.threadsTouched
+                    .map((id) => codexThreads.find((thread) => thread.id === id)?.title ?? id)
+                    .join('、')}
                 </Text>
               ) : null}
             </Stack>
           ))}
         </Stack>
       )}
+
+      {/* 章摘要详情弹窗：只读全文，卡片里是三行截断预览。 */}
+      <Dialog
+        isOpen={viewing !== null}
+        onOpenChange={(open) => !open && setViewing(null)}
+        width={520}
+        padding={4}
+        purpose="info">
+        {viewing ? (
+          <Stack direction="vertical" gap={3}>
+            <DialogHeader
+              title={`章摘要 · 第 ${chapterNoOf(chapters, viewing.chapterId) ?? '?'} 章`}
+              onOpenChange={(open) => !open && setViewing(null)}
+              hasDivider
+            />
+            {viewing.endingMood ? (
+              <Text type="body">情绪落点：{viewing.endingMood}</Text>
+            ) : null}
+            <Text type="body" className="pre-wrap-text">
+              {viewing.summary}
+            </Text>
+            {viewing.threadsTouched.length > 0 ? (
+              <Text type="supporting" color="secondary">
+                推进的剧情线：
+                {viewing.threadsTouched
+                  .map((id) => codexThreads.find((thread) => thread.id === id)?.title ?? id)
+                  .join('、')}
+              </Text>
+            ) : null}
+          </Stack>
+        ) : null}
+      </Dialog>
 
       <Dialog
         isOpen={draft !== null}

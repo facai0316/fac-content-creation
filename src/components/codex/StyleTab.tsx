@@ -9,13 +9,13 @@ import { TextArea } from '@astryxdesign/core/TextArea';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Divider } from '@astryxdesign/core/Divider';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
-import { Switch } from '@astryxdesign/core/Switch';
 import { Token } from '@astryxdesign/core/Token';
 import {
   SegmentedControl,
   SegmentedControlItem,
 } from '@astryxdesign/core/SegmentedControl';
-import { PlusIcon, TrashIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { PlusIcon, TrashIcon, XMarkIcon, CheckIcon } from '@heroicons/react/24/outline';
+import { LedgerToggle } from '../LedgerToggle';
 import { useToast } from '@astryxdesign/core/Toast';
 import { errorMessage } from '../../api/client';
 import { useMaintenanceTimer } from '../../hooks/useMaintenanceTimer';
@@ -27,7 +27,7 @@ import {
 import { useEditorStore, countWords } from '../../stores/editorStore';
 import { useCodexStore } from '../../stores/codexStore';
 import { useStyleStore } from '../../stores/styleStore';
-import type { CodexCharacterVoice } from '../../api/types';
+import type { CodexCharacterVoice, CodexStyleSample } from '../../api/types';
 
 /** 样章上限与后端校验一致。 */
 const MAX_SAMPLE_CHARS = 800;
@@ -82,7 +82,9 @@ export function StyleTab() {
   const [isAddingBanned, setIsAddingBanned] = useState(false);
   const [isAddingMustKeep, setIsAddingMustKeep] = useState(false);
   // 分页 chips：人物口吻 / 样章。
-  const [section, setSection] = useState<'voices' | 'samples'>('voices');
+  const [section, setSection] = useState<'voices' | 'samples'>('samples');
+  // 样章详情弹窗：只读，点击卡片非控件区域打开。
+  const [viewingSample, setViewingSample] = useState<CodexStyleSample | null>(null);
   // 粘贴样章弹窗。
   const [isSampleDraft, setIsSampleDraft] = useState(false);
   // 人物口吻编辑弹窗：禁止内联表单，新增与编辑都在弹窗完成。
@@ -377,8 +379,8 @@ export function StyleTab() {
           value={section}
           onChange={(value) => setSection(value as typeof section)}
           label="文风分页">
-          <SegmentedControlItem value="voices" label={`人物口吻 · ${voices.length}`} />
           <SegmentedControlItem value="samples" label={`样章 · ${samples.length}`} />
+          <SegmentedControlItem value="voices" label={`人物口吻 · ${voices.length}`} />
         </SegmentedControl>
         <Button
           label="新增"
@@ -458,37 +460,73 @@ export function StyleTab() {
       ) : (
         <Stack className="codex-grid" direction="horizontal" gap={2}>
           {samples.map((sample) => (
-            <Stack key={sample.id} className="codex-card" direction="vertical" gap={1}>
-              <Stack direction="horizontal" gap={1.5} vAlign="center" hAlign="between">
-                <Text type="supporting" color="secondary">
-                  {sampleChars(sample.text)} 字
-                  {sample.sourceChapterId ? ' · 来自编辑器' : ' · 粘贴'}
-                </Text>
-                <Stack direction="horizontal" gap={1} vAlign="center">
-                  <Switch
-                    label="启用"
-                    size="sm"
-                    value={sample.active}
-                    onChange={(checked) => void toggleSample(sample.id, sample.text, checked)}
-                  />
-                  <Button
-                    label="删除样章"
-                    isIconOnly
-                    size="sm"
-                    variant="ghost"
-                    tooltip="删除样章"
-                    icon={<Icon icon={TrashIcon} size="xsm" color="error" />}
-                    onClick={() => void deleteSample(sample.id)}
-                  />
-                </Stack>
-              </Stack>
+            <Stack
+              key={sample.id}
+              className="codex-card codex-grid-card"
+              direction="vertical"
+              gap={1}
+              onClick={() => setViewingSample(sample)}>
+              <Text type="supporting" color="secondary">
+                {sampleChars(sample.text)} 字
+                {sample.sourceChapterId ? ' · 来自编辑器' : ' · 粘贴'}
+              </Text>
               <Text type="body" className="codex-card-preview">
                 {sample.text}
               </Text>
+              {/* 底栏拦截点击冒泡：开关与删除不触发卡片的详情弹窗。 */}
+              <Stack
+                className="codex-card-foot"
+                direction="horizontal"
+                gap={1}
+                vAlign="center"
+                hAlign="between"
+                onClick={(event) => event.stopPropagation()}>
+                <LedgerToggle
+                  isOn={sample.active}
+                  onLabel="已启用"
+                  offLabel="启用"
+                  icon={<Icon icon={CheckIcon} size="xsm" color="inherit" />}
+                  onToggle={() => void toggleSample(sample.id, sample.text, !sample.active)}
+                />
+                <Button
+                  label="删除样章"
+                  isIconOnly
+                  size="sm"
+                  variant="ghost"
+                  tooltip="删除样章"
+                  icon={<Icon icon={TrashIcon} size="xsm" color="error" />}
+                  onClick={() => void deleteSample(sample.id)}
+                />
+              </Stack>
             </Stack>
           ))}
         </Stack>
       )}
+
+      {/* 样章详情弹窗：只读全文，卡片里是三行截断预览。 */}
+      <Dialog
+        isOpen={viewingSample !== null}
+        onOpenChange={(open) => !open && setViewingSample(null)}
+        width={520}
+        padding={4}
+        purpose="info">
+        {viewingSample ? (
+          <Stack direction="vertical" gap={3}>
+            <DialogHeader
+              title={`样章 · ${sampleChars(viewingSample.text)} 字`}
+              subtitle={viewingSample.sourceChapterId ? '来自编辑器' : '粘贴'}
+              onOpenChange={(open) => !open && setViewingSample(null)}
+              hasDivider
+            />
+            <Text type="supporting" color="secondary">
+              {viewingSample.active ? '已启用：本段样章注入续写提示的「文风」段' : '未启用'}
+            </Text>
+            <Text type="body" className="pre-wrap-text">
+              {viewingSample.text}
+            </Text>
+          </Stack>
+        ) : null}
+      </Dialog>
 
       {/* 人物口吻弹窗：新增与编辑共用。 */}
       <Dialog

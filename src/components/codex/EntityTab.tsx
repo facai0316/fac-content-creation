@@ -41,6 +41,7 @@ import {
 import { useCodexStore } from '../../stores/codexStore';
 import { CATEGORY_LABEL } from '../codexLabels';
 import { ToneBadge, type BadgeColor } from '../ToneBadge';
+import { LedgerToggle } from '../LedgerToggle';
 import { CodexGraph } from '../CodexGraph';
 import { CodexTimeline } from '../CodexTimeline';
 import { HeaderDivider } from '../HeaderDivider';
@@ -168,32 +169,6 @@ const emptyRelationDraft = (fromId: string): RelationDraft => ({
   toChapterId: null,
   locked: false,
 });
-
-/** 钉住 / 锁定的轻量开关按钮：统一幽灵态，true 时加图标 + 「已钉 / 已锁」标识（即时保存）。 */
-function LedgerToggle({
-  isOn,
-  onLabel,
-  offLabel,
-  icon,
-  onToggle,
-}: {
-  isOn: boolean;
-  onLabel: string;
-  offLabel: string;
-  icon: ReactNode;
-  onToggle: () => void;
-}) {
-  return (
-    <Button
-      label={isOn ? onLabel : offLabel}
-      size="sm"
-      variant="ghost"
-      tooltip={isOn ? `取消${offLabel}` : offLabel}
-      icon={isOn ? icon : undefined}
-      onClick={onToggle}
-    />
-  );
-}
 
 /** 详情 grid 卡片：底色随子类型 tone（--card-tone/-deep 同提案卡的 Semi 方案）。
     结构：徽标 + 生效区间一行，正文最多三行截断，底部开关与编辑/删除；点卡片进编辑弹窗。 */
