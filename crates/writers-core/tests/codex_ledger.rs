@@ -507,6 +507,7 @@ fn write_validations_reject_oversized_or_duplicate_records() {
                     entity_id: "e1".to_string(),
                     alias: "  ".to_string(),
                     created_at: now(),
+                    updated_at: now(),
                 },
             )
             .expect_err("空别名应被拒绝");
@@ -519,6 +520,7 @@ fn write_validations_reject_oversized_or_duplicate_records() {
                     entity_id: "e1".to_string(),
                     alias: "沈先生".to_string(),
                     created_at: now(),
+                    updated_at: now(),
                 },
             )
             .expect("首个别名登记成功");
@@ -530,6 +532,7 @@ fn write_validations_reject_oversized_or_duplicate_records() {
                     entity_id: "e3".to_string(),
                     alias: "沈先生".to_string(),
                     created_at: now(),
+                    updated_at: now(),
                 },
             )
             .expect_err("同一本书重复别名应报唯一约束错误");
@@ -608,6 +611,7 @@ fn delete_entity_cascades_and_cleans_references() {
                     entity_id: "e1".to_string(),
                     alias: "沈先生".to_string(),
                     created_at: now(),
+                    updated_at: now(),
                 },
             )?;
             codex::upsert_chapter_plan(

@@ -3,6 +3,7 @@
 //! 命名约定：Rust 用 snake_case，序列化统一 camelCase，前端直接消费。
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 fn default_kind() -> String {
     "openai-compatible".to_string()
@@ -157,6 +158,43 @@ pub struct DraftUpdate {
     pub title: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
+}
+
+/// AI 对话会话：每本书每章一份现用会话（archived_at 为 NULL），新会话时旧会话整体归档。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSessionDto {
+    pub id: String,
+    pub book_id: String,
+    pub chapter_id: String,
+    pub archived_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 落库的对话消息：cards/steps/draftQuotes 等扩展字段整体进 payload JSON，不拆字段。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageDto {
+    pub id: String,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub payload: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 对话消息保存入参：payload 携带除 id/role/content 外的全部消息字段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageInput {
+    pub id: String,
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub payload: Value,
 }
 
 /// 供应商 `/models` 接口返回的一行。
@@ -1291,3 +1329,68 @@ pub struct BackgroundTaskDto {
     pub finished_at: Option<String>,
 }
 
+
+// ---------- 数据同步 ----------
+
+/// 同步状态：synced = 整轮完成（含上传）；conflict = 本地已合并、正文冲突待裁决（未上传）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    Synced,
+    Conflict,
+}
+
+/// 冲突清单里的一条：正文表同一行双侧都改，等待作者裁决。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictDto {
+    pub table: String,
+    pub row_id: String,
+    /// 人类可读名（chapter / draft 取 title）。
+    pub label: String,
+    /// 合并时抓取的远端整行（列名 → 值），「用服务上的」裁决时就地覆盖本地。
+    pub remote_row: Value,
+}
+
+/// sync_run / sync_resolve 的返回。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatusDto {
+    pub state: SyncState,
+    pub conflicts: Vec<SyncConflictDto>,
+    pub last_synced_at: Option<String>,
+}
+
+/// 同步页静态状态查询。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatusInfoDto {
+    pub remote_url_configured: bool,
+    pub last_synced_at: Option<String>,
+    pub pending_conflicts: Vec<SyncConflictDto>,
+}
+
+/// 裁决动作：use_remote 就地覆盖本地 / use_local 保留本地（上传覆盖远端）/ skip 留在待决清单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDecisionAction {
+    UseRemote,
+    UseLocal,
+    Skip,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDecisionInput {
+    pub table: String,
+    pub row_id: String,
+    pub action: SyncDecisionAction,
+}
+
+/// 服务器启动脚本与启动命令文本（同步页一键复制用）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncServerScriptDto {
+    pub script: String,
+    pub command: String,
+}

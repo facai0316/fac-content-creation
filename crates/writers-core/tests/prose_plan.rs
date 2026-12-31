@@ -91,7 +91,7 @@ fn migration_12_adds_beats_constraints_and_prose_runs() {
     .expect("建旧作战卡");
 
     let version = migrations::migrate(&mut conn).expect("迁移到最新版本");
-    assert_eq!(version, 15, "0015_timeline_planted 是当前最新迁移");
+    assert_eq!(version, 16, "0016_sync_foundation 是当前最新迁移");
     // prose_runs 表已建立。
     conn.execute_batch("SELECT COUNT(*) FROM prose_runs")
         .expect("prose_runs 存在");

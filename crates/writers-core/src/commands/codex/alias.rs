@@ -65,6 +65,7 @@ impl AppContext {
             entity_id: input.entity_id,
             alias,
             created_at: now.clone(),
+            updated_at: now,
         };
         // store 层没有别名更新：更新 = 删旧行再写同 id 新行。
         if input.id.is_some() {

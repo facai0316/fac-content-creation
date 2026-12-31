@@ -18,7 +18,9 @@ use crate::shared::error::{AppError, AppResult};
 use crate::shared::events::{AgentStep, GenerationCard};
 use crate::shared::now_iso;
 use crate::store::{book, chapter, draft, model, provider, settings, usage, Store};
+use crate::sync;
 
+pub mod chat;
 pub mod codex;
 pub mod web_search;
 
@@ -124,6 +126,39 @@ impl AppContext {
 
     pub fn store(&self) -> Arc<Store> {
         Arc::clone(&self.store)
+    }
+
+    // ---------- app_settings 通用键值 ----------
+
+    pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
+        self.store.with_conn(|conn| settings::get(conn, key))
+    }
+
+    /// `value` 为 None 时删除该键。
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> AppResult<()> {
+        self.store.with_conn(|conn| settings::set(conn, key, value))
+    }
+
+    // ---------- 数据同步 ----------
+
+    pub fn sync_run(&self) -> AppResult<SyncStatusDto> {
+        sync::run(&self.store)
+    }
+
+    pub fn sync_resolve(&self, decisions: Vec<SyncDecisionInput>) -> AppResult<SyncStatusDto> {
+        sync::resolve(&self.store, &decisions)
+    }
+
+    pub fn sync_status(&self) -> AppResult<SyncStatusInfoDto> {
+        sync::status(&self.store)
+    }
+
+    pub fn get_sync_server_script(&self) -> AppResult<SyncServerScriptDto> {
+        Ok(SyncServerScriptDto {
+            script: include_str!("../../assets/sync_server.py").to_string(),
+            command: "SYNC_PORT=8787 SYNC_TOKEN=<令牌> SYNC_DB=/path/writers.db python3 sync_server.py"
+                .to_string(),
+        })
     }
 
     // ---------- provider / model ----------

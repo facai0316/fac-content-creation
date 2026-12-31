@@ -64,7 +64,7 @@ import { useToast } from '@astryxdesign/core/Toast';
 
 /* composer 模式：讨论走 Agent（改写卡在讨论里提交）；日常/偷懒/全能三个
    写作模式直接启动对应档位的流水线，不经过 Agent（ADR 0007）。
-   模式选择持久化到 localStorage，重进工作台保持上次的档位。 */
+   模式选择持久化到 app_settings，重进工作台保持上次的档位。 */
 type ComposerMode = 'discuss' | 'daily' | 'lazy' | 'auto';
 
 const COMPOSER_MODES: { value: ComposerMode; label: string }[] = [
@@ -78,7 +78,7 @@ const COMPOSER_MODES: { value: ComposerMode; label: string }[] = [
 const COMPOSER_MODE_KEY = 'writers-studio.composerMode';
 
 /* 思考档位：off=关闭思考，low/medium/high 映射 reasoning_effort + GLM thinking 开关；
-   null = 跟随模型默认（不下发参数）。localStorage 持久化，随每次发送传递。 */
+   null = 跟随模型默认（不下发参数）。app_settings 持久化，随每次发送传递。 */
 type ThinkingEffort = 'off' | 'low' | 'medium' | 'high';
 const THINKING_EFFORT_KEY = 'writers-studio.thinkingEffort';
 const THINKING_EFFORTS: { value: ThinkingEffort; label: string }[] = [
@@ -465,23 +465,22 @@ export function ChatPanel({
   const chapterRuns = useProseRunStore((state) =>
     chapter ? state.runsByChapter[chapter.id] : undefined,
   );
-  const [mode, setMode] = useState<ComposerMode>(() => {
-    try {
-      const raw = localStorage.getItem(COMPOSER_MODE_KEY);
-      return COMPOSER_MODES.some((item) => item.value === raw)
-        ? (raw as ComposerMode)
-        : 'discuss';
-    } catch {
-      return 'discuss';
-    }
-  });
+  // composer 档位偏好存 app_settings，挂载时异步恢复；默认讨论模式。
+  const [mode, setMode] = useState<ComposerMode>('discuss');
+  useEffect(() => {
+    let alive = true;
+    void api.getSetting(COMPOSER_MODE_KEY).then((raw) => {
+      if (alive && raw && COMPOSER_MODES.some((item) => item.value === raw)) {
+        setMode(raw as ComposerMode);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
   const changeMode = (value: ComposerMode) => {
     setMode(value);
-    try {
-      localStorage.setItem(COMPOSER_MODE_KEY, value);
-    } catch {
-      // 存储失败不阻断交互
-    }
+    void api.setSetting(COMPOSER_MODE_KEY, value);
   };
   // 提案「去查看」：跳回工作台，右侧副栏自动展开并切到「提案」。
   const navigate = useNavigate();
@@ -515,26 +514,24 @@ export function ChatPanel({
     [providerGroups],
   );
   const [modelId, setModelId] = useState<string | null>(null);
-  const [thinkingEffort, setThinkingEffort] = useState<ThinkingEffort | null>(() => {
-    try {
-      const raw = localStorage.getItem(THINKING_EFFORT_KEY);
-      return THINKING_EFFORTS.some((item) => item.value === raw)
-        ? (raw as ThinkingEffort)
-        : null;
-    } catch {
-      return null;
-    }
-  });
+  // thinking 档位偏好存 app_settings，挂载时异步恢复；默认 null（跟随模型默认）。
+  const [thinkingEffort, setThinkingEffort] = useState<ThinkingEffort | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void api.getSetting(THINKING_EFFORT_KEY).then((raw) => {
+      if (alive && raw && THINKING_EFFORTS.some((item) => item.value === raw)) {
+        setThinkingEffort(raw as ThinkingEffort);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
   const thinkingLabel =
     THINKING_EFFORTS.find((item) => item.value === thinkingEffort)?.label ?? '默认';
   const changeThinkingEffort = (value: ThinkingEffort | null) => {
     setThinkingEffort(value);
-    try {
-      if (value) localStorage.setItem(THINKING_EFFORT_KEY, value);
-      else localStorage.removeItem(THINKING_EFFORT_KEY);
-    } catch {
-      // 存储失败不阻断交互
-    }
+    void api.setSetting(THINKING_EFFORT_KEY, value);
   };
   // 供应商与模型列表来自设置页的配置；面板常驻挂载，但可能在任意路由下重挂载
   // （热更新、删书重建等），因此挂载即拉取，路由切换时重拉以跟上配置变化。

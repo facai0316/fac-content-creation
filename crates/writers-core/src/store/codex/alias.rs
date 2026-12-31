@@ -12,9 +12,11 @@ pub struct AliasRecord {
     pub entity_id: String,
     pub alias: String,
     pub created_at: String,
+    /// 供同步 LWW 合并；别名更新走「删旧行 + 写同 id 新行」，写新行时取当前时刻。
+    pub updated_at: String,
 }
 
-const ALIAS_COLS: &str = "id, book_id, entity_id, alias, created_at";
+const ALIAS_COLS: &str = "id, book_id, entity_id, alias, created_at, updated_at";
 
 fn map_alias(row: &rusqlite::Row<'_>) -> rusqlite::Result<AliasRecord> {
     Ok(AliasRecord {
@@ -23,6 +25,7 @@ fn map_alias(row: &rusqlite::Row<'_>) -> rusqlite::Result<AliasRecord> {
         entity_id: row.get(2)?,
         alias: row.get(3)?,
         created_at: row.get(4)?,
+        updated_at: row.get(5)?,
     })
 }
 
@@ -56,14 +59,15 @@ pub fn insert_alias(conn: &Connection, record: &AliasRecord) -> AppResult<()> {
     validate::validate_alias(&record.alias)?;
     conn.execute(
         &format!(
-            "INSERT INTO codex_alias ({ALIAS_COLS}) VALUES (?1, ?2, ?3, ?4, ?5)"
+            "INSERT INTO codex_alias ({ALIAS_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
         ),
         params![
             record.id,
             record.book_id,
             record.entity_id,
             record.alias,
-            record.created_at
+            record.created_at,
+            record.updated_at
         ],
     )?;
     Ok(())
@@ -85,9 +89,9 @@ pub fn upsert_name_alias(
     let id = format!("alias_{entity_id}");
     conn.execute("DELETE FROM codex_alias WHERE id = ?1", params![id])?;
     conn.execute(
-        "INSERT OR IGNORE INTO codex_alias (id, book_id, entity_id, alias, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, book_id, entity_id, name, created_at],
+        "INSERT OR IGNORE INTO codex_alias (id, book_id, entity_id, alias, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, book_id, entity_id, name, created_at, created_at],
     )?;
     Ok(())
 }

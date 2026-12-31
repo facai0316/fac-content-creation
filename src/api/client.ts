@@ -16,6 +16,9 @@ import type {
   BookInput,
   Chapter,
   ChapterUpdate,
+  ChatMessageInput,
+  ChatMessageRecord,
+  ChatSession,
   CodexAlias,
   CodexAliasInput,
   CodexChapterPlan,
@@ -70,6 +73,10 @@ import type {
   ProviderInput,
   ProviderWithModels,
   RemoteModel,
+  SyncDecisionInput,
+  SyncServerScript,
+  SyncStatus,
+  SyncStatusInfo,
   UsageRecord,
 } from './types';
 
@@ -415,10 +422,65 @@ const tauriApi = {
   /** 回滚：全托档撤掉 toBeat 起的入稿文本，从该拍重新推进。 */
   rollbackProseRun: (runId: string, toBeat: number) =>
     call<ProseCommandOutcome>('rollback_prose_run', { runId, toBeat }),
+  // ---------- app_settings 通用键值（UI 偏好承载） ----------
+  getSetting: (key: string) => call<string | null>('get_setting', { key }),
+  /** value 传 null 删除该键。 */
+  setSetting: (key: string, value: string | null) =>
+    call<void>('set_setting', { key, value: value ?? null }),
+  // ---------- 数据同步 ----------
+  syncRun: () => call<SyncStatus>('sync_run'),
+  syncResolve: (decisions: SyncDecisionInput[]) =>
+    call<SyncStatus>('sync_resolve', { decisions }),
+  syncStatus: () => call<SyncStatusInfo>('sync_status'),
+  getSyncServerScript: () => call<SyncServerScript>('get_sync_server_script'),
+  // ---------- AI 对话记录（原 localStorage 承载） ----------
+  listChatSessions: (bookId: string, chapterId: string) =>
+    call<ChatSession[]>('list_chat_sessions', { bookId, chapterId }),
+  listChatMessages: (sessionId: string) =>
+    call<ChatMessageRecord[]>('list_chat_messages', { sessionId }),
+  saveChatMessages: (
+    bookId: string,
+    chapterId: string,
+    sessionId: string,
+    messages: ChatMessageInput[],
+  ) => call<void>('save_chat_messages', { bookId, chapterId, sessionId, messages }),
+  archiveChatConversation: (
+    bookId: string,
+    chapterId: string,
+    messages: ChatMessageInput[],
+    archivedAt?: string | null,
+  ) =>
+    call<void>('archive_chat_conversation', {
+      bookId,
+      chapterId,
+      archivedAt: archivedAt ?? null,
+      messages,
+    }),
 };
 
-const mockStreams = new Map<string, { cancelled: boolean }>();const USAGE_KEY = 'writers-studio.usage.v1';
+const mockStreams = new Map<string, { cancelled: boolean }>();
+const USAGE_KEY = 'writers-studio.usage.v1';
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** mock 环境的对话会话登记表：sessionId -> 归属（浏览器预览不落 SQLite）。 */
+const MOCK_CHAT_SESSIONS_KEY = 'writers-studio.mock.chatSessions';
+
+function mockChatSessions(): Record<string, { bookId: string; chapterId: string }> {
+  try {
+    const raw = localStorage.getItem(MOCK_CHAT_SESSIONS_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, { bookId: string; chapterId: string }>;
+    }
+  } catch {
+    // 损坏数据直接重置
+  }
+  return {};
+}
+
+function saveMockChatSessions(sessions: Record<string, { bookId: string; chapterId: string }>) {
+  localStorage.setItem(MOCK_CHAT_SESSIONS_KEY, JSON.stringify(sessions));
+}
 
 function pickMockModel(db: MockDb, modelId?: string | null) {
   const pairs = db.providers.flatMap((group) =>
@@ -2121,6 +2183,90 @@ const mockApi: typeof tauriApi = {
     ];
     mockUpsertRun(run);
     return { run };
+  },
+  // ---------- app_settings 通用键值：浏览器预览直接落到同名 localStorage 键 ----------
+  getSetting: async (key) => localStorage.getItem(key),
+  setSetting: async (key, value) => {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  },
+  // ---------- 数据同步：浏览器预览无真实同步，返回空态 ----------
+  syncRun: async () => ({ state: 'synced', conflicts: [], lastSyncedAt: now() }),
+  syncResolve: async () => ({ state: 'synced', conflicts: [], lastSyncedAt: now() }),
+  syncStatus: async () => ({
+    remoteUrlConfigured: false,
+    lastSyncedAt: null,
+    pendingConflicts: [],
+  }),
+  getSyncServerScript: async () => ({
+    script: '# 浏览器预览环境不提供同步脚本，请在桌面端查看。',
+    command: '',
+  }),
+  // ---------- AI 对话记录：mock 仍存 localStorage，不参与迁移 ----------
+  listChatSessions: async (bookId, chapterId) => {
+    const sessions = mockChatSessions();
+    const hit = Object.entries(sessions).find(
+      ([, session]) => session.bookId === bookId && session.chapterId === chapterId,
+    );
+    if (hit) {
+      return [{ id: hit[0], bookId, chapterId, archivedAt: null, createdAt: now(), updatedAt: now() }];
+    }
+    // 兼容旧 mock 数据：历史上直接存在 chat:{book}:{chapter} 键下。
+    const legacyKey = `chat:${bookId}:${chapterId}`;
+    if (localStorage.getItem(legacyKey) !== null) {
+      return [{ id: legacyKey, bookId, chapterId, archivedAt: null, createdAt: now(), updatedAt: now() }];
+    }
+    return [];
+  },
+  listChatMessages: async (sessionId) => {
+    const raw = localStorage.getItem(sessionId);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((item) => {
+      const { id, role, content, ...payload } = item as Record<string, unknown>;
+      return {
+        id: String(id),
+        sessionId,
+        role: String(role),
+        content: String(content ?? ''),
+        payload,
+        createdAt: now(),
+        updatedAt: now(),
+      };
+    });
+  },
+  saveChatMessages: async (bookId, chapterId, sessionId, messages) => {
+    const sessions = mockChatSessions();
+    sessions[sessionId] = { bookId, chapterId };
+    saveMockChatSessions(sessions);
+    localStorage.setItem(
+      sessionId,
+      JSON.stringify(
+        messages.map((item) => ({
+          ...(item.payload ?? {}),
+          id: item.id,
+          role: item.role,
+          content: item.content,
+        })),
+      ),
+    );
+  },
+  archiveChatConversation: async (bookId, chapterId, messages) => {
+    const key = `chat-archive:${bookId}:${chapterId}`;
+    const raw = localStorage.getItem(key);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    const list: unknown[] = Array.isArray(parsed) ? parsed : [];
+    list.unshift({
+      id: newId(),
+      archivedAt: Date.now(),
+      messages: messages.map((item) => ({
+        ...(item.payload ?? {}),
+        id: item.id,
+        role: item.role,
+        content: item.content,
+      })),
+    });
+    localStorage.setItem(key, JSON.stringify(list.slice(0, 20)));
   },
 };
 

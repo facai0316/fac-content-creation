@@ -37,7 +37,7 @@ export const selectSelectedChapter = (state: WorkspaceState): Chapter | null =>
  */
 export const useWorkspaceStore = create<WorkspaceState>()((set, get) => {
   /** 恢复/落定当前章节；找不到可用的就清空。 */
-  const ensureDefaultChapter = (bookId: string, rows: Chapter[]) => {
+  const ensureDefaultChapter = async (bookId: string, rows: Chapter[]) => {
     if (get().chaptersBookId !== bookId) return;
     if (rows.length === 0) {
       set({ selectedChapterId: null });
@@ -45,20 +45,20 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => {
     }
     const current = get().selectedChapterId;
     if (current && rows.some((chapter) => chapter.id === current)) return;
-    const stored = localStorage.getItem(chapterKey(bookId));
+    const stored = await api.getSetting(chapterKey(bookId));
     const next =
       rows.find((chapter) => chapter.id === stored) ??
       rows.find((chapter) => chapter.status !== 'final') ??
       rows[0];
     set({ selectedChapterId: next.id });
-    localStorage.setItem(chapterKey(bookId), next.id);
+    void api.setSetting(chapterKey(bookId), next.id);
   };
 
   const loadChapters = async (bookId: string) => {
     try {
       const rows = await api.listChapters(bookId);
       set({ chapters: rows, chaptersBookId: bookId, error: null });
-      ensureDefaultChapter(bookId, rows);
+      await ensureDefaultChapter(bookId, rows);
       return rows;
     } catch (err) {
       set({ error: errorMessage(err) });
@@ -76,7 +76,7 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => {
     error: null,
 
     bootstrap: async () => {
-      const storedId = localStorage.getItem(SELECTED_KEY);
+      const storedId = await api.getSetting(SELECTED_KEY);
       try {
         const books = await api.listBooks();
         set({
@@ -102,18 +102,14 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => {
         chapters: [],
         chaptersBookId: null,
       });
-      if (id) {
-        localStorage.setItem(SELECTED_KEY, id);
-        void loadChapters(id);
-      } else {
-        localStorage.removeItem(SELECTED_KEY);
-      }
+      void api.setSetting(SELECTED_KEY, id);
+      if (id) void loadChapters(id);
     },
 
     selectChapter: (id) => {
       const bookId = get().chaptersBookId;
       set({ selectedChapterId: id });
-      if (bookId) localStorage.setItem(chapterKey(bookId), id);
+      if (bookId) void api.setSetting(chapterKey(bookId), id);
     },
 
     createBook: async (input) => {
@@ -136,7 +132,7 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => {
       await loadChapters(bookId);
       await get().refreshBooks();
       set({ selectedChapterId: chapter.id });
-      localStorage.setItem(chapterKey(bookId), chapter.id);
+      void api.setSetting(chapterKey(bookId), chapter.id);
       return chapter;
     },
 
@@ -164,12 +160,8 @@ export const useWorkspaceStore = create<WorkspaceState>()((set, get) => {
 
     deleteBook: async (id) => {
       await api.deleteBook(id);
-      /* 该书在本地的章节聊天记录与章节选中偏好已成孤儿，一并清掉。 */
-      for (let i = localStorage.length - 1; i >= 0; i -= 1) {
-        const key = localStorage.key(i);
-        if (key?.startsWith(`chat:${id}:`)) localStorage.removeItem(key);
-      }
-      localStorage.removeItem(chapterKey(id));
+      /* 该书的章节聊天记录已随外键级联删除，章节选中偏好一并清掉。 */
+      void api.setSetting(chapterKey(id), null);
       if (get().selectedBookId === id) get().selectBook(null);
       await get().refreshBooks();
     },

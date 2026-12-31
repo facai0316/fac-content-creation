@@ -143,6 +143,35 @@ export interface ChatTurn {
   content: string;
 }
 
+/** AI 对话会话：每本书每章一份现用会话（archivedAt 为 null），新会话时旧会话整体归档。 */
+export interface ChatSession {
+  id: string;
+  bookId: string;
+  chapterId: string;
+  archivedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 落库的对话消息：cards/steps/draftQuotes 等扩展字段整体进 payload，不拆字段。 */
+export interface ChatMessageRecord {
+  id: string;
+  sessionId: string;
+  role: string;
+  content: string;
+  payload: Record<string, unknown> | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 对话消息保存入参：payload 携带除 id/role/content 外的全部消息字段。 */
+export interface ChatMessageInput {
+  id: string;
+  role: string;
+  content: string;
+  payload?: Record<string, unknown> | null;
+}
+
 /** 分段清单项：偷懒模式 plan_segments 的每段目标（index 从 1 连续编号）。 */
 export interface SegmentPlanItem {
   index: number;
@@ -1049,4 +1078,48 @@ export interface ProseRunStartInput {
 export interface ProseCommandOutcome {
   run: ProseRun;
   chapterContent?: string;
+}
+
+// ---------- 数据同步 ----------
+
+/** synced = 整轮完成（含上传）；conflict = 本地已合并、正文冲突待裁决（未上传）。 */
+export type SyncState = 'synced' | 'conflict';
+
+/** 冲突清单里的一条：正文表同一行双侧都改，等待作者裁决。 */
+export interface SyncConflict {
+  table: string;
+  rowId: string;
+  /** 人类可读名（章节 / 草稿取 title）。 */
+  label: string;
+  /** 合并时抓取的远端整行，「用服务上的」裁决时就地覆盖本地。 */
+  remoteRow: Record<string, unknown>;
+}
+
+/** syncRun / syncResolve 的返回。 */
+export interface SyncStatus {
+  state: SyncState;
+  conflicts: SyncConflict[];
+  lastSyncedAt: string | null;
+}
+
+/** 同步页静态状态查询。 */
+export interface SyncStatusInfo {
+  remoteUrlConfigured: boolean;
+  lastSyncedAt: string | null;
+  pendingConflicts: SyncConflict[];
+}
+
+/** 裁决动作：use_remote 覆盖本地 / use_local 保留本地（上传覆盖远端）/ skip 留在待决清单。 */
+export type SyncDecisionAction = 'use_remote' | 'use_local' | 'skip';
+
+export interface SyncDecisionInput {
+  table: string;
+  rowId: string;
+  action: SyncDecisionAction;
+}
+
+/** 服务器启动脚本与启动命令文本（同步页一键复制用）。 */
+export interface SyncServerScript {
+  script: string;
+  command: string;
 }

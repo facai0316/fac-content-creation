@@ -910,6 +910,90 @@ fn frontend_log(level: String, message: String) {
     }
 }
 
+// ---------- app_settings 通用键值 ----------
+
+#[tauri::command]
+fn get_setting(state: State<'_, AppState>, key: String) -> Result<Option<String>, AppError> {
+    state.ctx.get_setting(&key)
+}
+
+#[tauri::command]
+fn set_setting(
+    state: State<'_, AppState>,
+    key: String,
+    value: Option<String>,
+) -> Result<(), AppError> {
+    state.ctx.set_setting(&key, value.as_deref())
+}
+
+// ---------- 数据同步 ----------
+
+#[tauri::command]
+fn sync_run(state: State<'_, AppState>) -> Result<SyncStatusDto, AppError> {
+    state.ctx.sync_run()
+}
+
+#[tauri::command]
+fn sync_resolve(
+    state: State<'_, AppState>,
+    decisions: Vec<SyncDecisionInput>,
+) -> Result<SyncStatusDto, AppError> {
+    state.ctx.sync_resolve(decisions)
+}
+
+#[tauri::command]
+fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusInfoDto, AppError> {
+    state.ctx.sync_status()
+}
+
+#[tauri::command]
+fn get_sync_server_script(state: State<'_, AppState>) -> Result<SyncServerScriptDto, AppError> {
+    state.ctx.get_sync_server_script()
+}
+
+// ---------- AI 对话记录（原 localStorage 承载） ----------
+
+#[tauri::command]
+fn list_chat_sessions(
+    state: State<'_, AppState>,
+    book_id: String,
+    chapter_id: String,
+) -> Result<Vec<ChatSessionDto>, AppError> {
+    state.ctx.list_chat_sessions(&book_id, &chapter_id)
+}
+
+#[tauri::command]
+fn list_chat_messages(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<ChatMessageDto>, AppError> {
+    state.ctx.list_chat_messages(&session_id)
+}
+
+#[tauri::command]
+fn save_chat_messages(
+    state: State<'_, AppState>,
+    book_id: String,
+    chapter_id: String,
+    session_id: String,
+    messages: Vec<ChatMessageInput>,
+) -> Result<(), AppError> {
+    state
+        .ctx
+        .save_chat_messages(&book_id, &chapter_id, &session_id, &messages)
+}
+
+#[tauri::command]
+fn archive_chat_conversation(
+    state: State<'_, AppState>,
+    book_id: String,
+    chapter_id: String,
+    archived_at: Option<String>,
+    messages: Vec<ChatMessageInput>,
+) -> Result<(), AppError> {
+    state.ctx.archive_chat_conversation(&book_id, &chapter_id, archived_at, &messages)
+}
+
 /// 后台任务登记表：全部任务，新的在前。前端挂载时拉一次补齐订阅前发生的变化。
 #[tauri::command]
 fn list_background_tasks(state: State<'_, AppState>) -> Vec<BackgroundTaskDto> {
@@ -1055,6 +1139,16 @@ pub fn run() {
             cancel_generation,
             list_background_tasks,
             frontend_log,
+            get_setting,
+            set_setting,
+            list_chat_sessions,
+            list_chat_messages,
+            save_chat_messages,
+            archive_chat_conversation,
+            sync_run,
+            sync_resolve,
+            sync_status,
+            get_sync_server_script,
             list_usage
         ])
         .run(tauri::generate_context!())

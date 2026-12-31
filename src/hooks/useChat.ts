@@ -7,6 +7,8 @@ import type {
   AgentStep,
   Book,
   Chapter,
+  ChatMessageInput,
+  ChatMessageRecord,
   ChatTurn,
   CodexExtractResult,
   GenerationCard,
@@ -113,69 +115,44 @@ const newId = () =>
     ? crypto.randomUUID()
     : `msg-${Math.random().toString(16).slice(2)}`;
 
-/** 每本书的每一章各自一份对话记录，互不串上下文。 */
-const chatStorageKey = (bookId: string | null, chapterId: string | null) =>
-  bookId && chapterId ? `chat:${bookId}:${chapterId}` : null;
+/** 每本书的每一章各自一份对话记录，互不串上下文（存 chat_session，按 book:chapter 定位）。 */
+const chatKeyOf = (bookId: string | null, chapterId: string | null) =>
+  bookId && chapterId ? `${bookId}:${chapterId}` : null;
 
-/** 归档库：每本书每章一份，新会话时把当前对话整体挪进来。
-    暂无翻阅入口，数据先落着，以后做历史会话浏览直接读这个键。 */
-const ARCHIVE_LIMIT = 20;
-const chatArchiveKey = (bookId: string, chapterId: string) =>
-  `chat-archive:${bookId}:${chapterId}`;
-
-interface ArchivedConversation {
-  id: string;
-  archivedAt: number;
-  messages: ChatMessage[];
+/** 旧坏数据清洗：字面 \n、旧版 steps 字符串、流式中断的卡、单条 draftQuote 归一。 */
+function normalizeMessage(raw: ChatMessage): ChatMessage {
+  const { draftQuote, ...rest } = raw as ChatMessage & { draftQuote?: DraftQuote };
+  const normalized: ChatMessage = { ...rest } as ChatMessage;
+  if (draftQuote && !normalized.draftQuotes) {
+    normalized.draftQuotes = [draftQuote];
+  }
+  return {
+    ...normalized,
+    content: normalized.content?.replace(/\\n/g, '\n'),
+    steps: Array.isArray(normalized.steps)
+      ? normalized.steps.map((step) =>
+          typeof step === 'string' ? { kind: 'tool' as const, label: step } : step,
+        )
+      : undefined,
+    cards: normalized.cards?.map((card) =>
+      card.streaming ? { ...card, streaming: false } : card,
+    ),
+  };
 }
 
-function archiveConversation(key: string, messages: ChatMessage[]) {
-  if (!messages.length) return;
-  try {
-    const raw = localStorage.getItem(key);
-    const parsed: unknown = raw ? JSON.parse(raw) : null;
-    const list: ArchivedConversation[] = Array.isArray(parsed) ? parsed : [];
-    list.unshift({ id: newId(), archivedAt: Date.now(), messages });
-    localStorage.setItem(key, JSON.stringify(list.slice(0, ARCHIVE_LIMIT)));
-  } catch {
-    // 归档失败不阻断新会话
-  }
+/** 落库：id/role/content 进列，其余字段整体进 payload JSON。 */
+function messageToRecord(message: ChatMessage): ChatMessageInput {
+  const { id, role, content, ...payload } = message;
+  return { id, role, content, payload };
 }
 
-function loadStoredMessages(key: string | null): ChatMessage[] {
-  if (!key) return [];
-  try {
-    const raw = localStorage.getItem(key);
-    const parsed: unknown = raw ? JSON.parse(raw) : null;
-    if (!Array.isArray(parsed)) return [];
-    // 旧版 steps 是 string[]：归一成结构化 ChatStep；旧坏数据里字面 \n
-    // （模型不守协议时漏出的转义序列）清洗成真实换行，Markdown 才能分段。
-    // 流式中断留下的 streaming 卡：清掉标记恢复按钮（部分正文可确认/丢弃）。
-    return (parsed as ChatMessage[]).map((message) => {
-      // 旧版草稿引用是单条 draftQuote：归一成 draftQuotes 数组，历史消息照常显示。
-      const { draftQuote, ...rest } = message as ChatMessage & {
-        draftQuote?: DraftQuote;
-      };
-      const normalized: ChatMessage = { ...rest } as ChatMessage;
-      if (draftQuote && !normalized.draftQuotes) {
-        normalized.draftQuotes = [draftQuote];
-      }
-      return {
-        ...normalized,
-        content: normalized.content?.replace(/\\n/g, '\n'),
-        steps: Array.isArray(normalized.steps)
-          ? normalized.steps.map((step) =>
-              typeof step === 'string' ? { kind: 'tool' as const, label: step } : step,
-            )
-          : undefined,
-        cards: normalized.cards?.map((card) =>
-          card.streaming ? { ...card, streaming: false } : card,
-        ),
-      };
-    });
-  } catch {
-    return [];
-  }
+function recordToMessage(record: ChatMessageRecord): ChatMessage {
+  return normalizeMessage({
+    ...(record.payload ?? {}),
+    id: record.id,
+    role: record.role,
+    content: record.content,
+  } as ChatMessage);
 }
 
 /** 动作标签：生成动作已收缩到「讨论」一项；历史记录里的旧动作值统一显示「对话」。 */
@@ -403,13 +380,14 @@ export function useChat({
   replaceLines: (startLine: number, endLine: number, text: string) => void;
   replaceContent: (text: string) => void;
 }) {
-  const [messages, setMessages] = useState<ChatMessage[]>(() =>
-    loadStoredMessages(chatStorageKey(book?.id ?? null, chapter?.id ?? null)),
-  );
-  // 记录当前 messages 归属的存储键，避免换章瞬间把旧对话写进新章节的记录里。
-  const [messagesKey, setMessagesKey] = useState<string | null>(() =>
-    chatStorageKey(book?.id ?? null, chapter?.id ?? null),
-  );
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  // 当前 messages 归属的 book:chapter 键（null 表示无书/章或尚未定位），
+  // 换章瞬间避免把旧对话写进新章节的记录里。
+  const [messagesKey, setMessagesKey] = useState<string | null>(null);
+  // 现用会话 id：chat_session 现用行（无则建，落库时由后端创建）。
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  // 现用会话是否已有库中行：决定空消息是否落库（清空语义），新会话无内容不落库。
+  const hasPersistedSessionRef = useRef(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const generationRef = useRef<string | null>(null);
   const messagesRef = useRef(messages);
@@ -417,9 +395,6 @@ export function useChat({
   useEffect(() => {
     messagesRef.current = messages;
   });
-  const chatKeyRef = useRef<string | null>(
-    chatStorageKey(book?.id ?? null, chapter?.id ?? null),
-  );
 
   // 流式事件按帧合并：思考增量每条都带全量文本（单步最长 4000 字），逐条
   // setMessages 会让主线程被事件洪水压垮——结束时积压一次性渲染就是那次
@@ -477,30 +452,60 @@ export function useChat({
   }, []);
 
   // 换章就换一段对话（各自持久化），避免把上一章的上下文带进来。
+  // 异步加载：先定位现用会话（chat_session 现用行，无则待落库时建），
+  // 再拉取消息；失败按新会话处理，不阻断对话。
   useEffect(() => {
-    const key = chatStorageKey(book?.id ?? null, chapter?.id ?? null);
-    if (chatKeyRef.current === key) return;
-    chatKeyRef.current = key;
+    const key = chatKeyOf(book?.id ?? null, chapter?.id ?? null);
+    if (messagesKey === key) return;
     if (generationRef.current) {
       void api.cancelGeneration(generationRef.current);
       generationRef.current = null;
     }
     setIsStreaming(false);
-    setMessages(loadStoredMessages(key));
+    setMessages([]);
+    setSessionId(null);
+    hasPersistedSessionRef.current = false;
     setMessagesKey(key);
-  }, [book?.id, chapter?.id]);
+    if (!book?.id || !chapter?.id) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const sessions = await api.listChatSessions(book.id, chapter.id);
+        const current = sessions.find((session) => !session.archivedAt) ?? null;
+        const rows = current ? await api.listChatMessages(current.id) : [];
+        if (!alive) return;
+        hasPersistedSessionRef.current = current != null;
+        setSessionId(current?.id ?? newId());
+        setMessages(rows.map(recordToMessage));
+      } catch {
+        // 加载失败按新会话处理；下次进章重试。
+        if (alive) setSessionId(newId());
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [book?.id, chapter?.id, messagesKey]);
 
-  // 聊天记录持久化到 localStorage，刷新后恢复；流式生成中不落盘，结束后再写。
+  // 对话记录持久化到 chat_session/chat_message，刷新后恢复；流式生成中不落盘，
+  // 结束后再写。新会话且无内容不落库（浏览章节不建会话行）；已有会话写空 =
+  // 清空现用会话（新会话语义）。
   useEffect(() => {
-    const key = chatStorageKey(book?.id ?? null, chapter?.id ?? null);
-    if (!key || messagesKey !== key) return;
+    if (!book?.id || !chapter?.id || !sessionId) return;
+    if (messagesKey !== chatKeyOf(book.id, chapter.id)) return;
     if (messages.some((message) => message.streaming)) return;
-    try {
-      localStorage.setItem(key, JSON.stringify(messages));
-    } catch {
-      // 存储失败（如空间不足）不阻断对话
-    }
-  }, [messagesKey, messages, book?.id, chapter?.id]);
+    if (!messages.length && !hasPersistedSessionRef.current) return;
+    void api
+      .saveChatMessages(
+        book.id,
+        chapter.id,
+        sessionId,
+        messages.map(messageToRecord),
+      )
+      .catch(() => {
+        // 落库失败不阻断对话（与原 localStorage 行为一致）
+      });
+  }, [messagesKey, messages, sessionId, book?.id, chapter?.id]);
 
   /** 找到消息里的 segment 合并卡。 */
   const segmentCardOf = useCallback((messageId: string): GenerationCard | null => {
@@ -892,12 +897,17 @@ export function useChat({
     void api.cancelGeneration(generationId);
   }, []);
 
-  /** 新会话：当前对话整体归档后清空上下文，从头开始新一轮。 */
+  /** 新会话：当前对话整体归档后清空上下文，从头开始新一轮。
+      现用会话的消息由持久化效应写空清掉，归档副本留在 archived 会话里。 */
   const startNewConversation = useCallback(() => {
     if (isStreaming || !book || !chapter) return;
-    const key = chatStorageKey(book.id, chapter.id);
-    if (messagesKey === key) {
-      archiveConversation(chatArchiveKey(book.id, chapter.id), messagesRef.current);
+    const current = messagesRef.current;
+    if (current.length && messagesKey === chatKeyOf(book.id, chapter.id)) {
+      void api
+        .archiveChatConversation(book.id, chapter.id, current.map(messageToRecord))
+        .catch(() => {
+          // 归档失败不阻断新会话
+        });
     }
     setMessages([]);
   }, [book, chapter, isStreaming, messagesKey]);

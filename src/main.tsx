@@ -6,6 +6,7 @@ import { setTheme } from '@tauri-apps/api/app';
 import { Theme } from '@astryxdesign/core/theme';
 import { LayerProvider } from '@astryxdesign/core/Layer';
 import { themes } from './astryx-themes';
+import { migrateLegacyStorage } from './bootstrap/migrateLegacy';
 import { useUiStore } from './stores/uiStore';
 import App from './App';
 import './app.css';
@@ -35,8 +36,16 @@ function Root() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <Root />
-  </StrictMode>,
-);
+// 先跑一次性迁移（旧 localStorage 对话与偏好 → SQLite，幂等，失败不阻塞），
+// 再恢复主题偏好，最后渲染：保证各 store 挂载读偏好时数据已就位。
+void (async () => {
+  await migrateLegacyStorage().catch(() => {
+    // 迁移失败下次启动重试
+  });
+  await useUiStore.getState().initTheme().catch(() => {});
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <Root />
+    </StrictMode>,
+  );
+})();

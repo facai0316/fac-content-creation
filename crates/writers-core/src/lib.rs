@@ -10,5 +10,6 @@ pub mod commands;
 pub mod llm;
 pub mod shared;
 pub mod store;
+pub mod sync;
 
 pub use shared::error::{AppError, AppResult};

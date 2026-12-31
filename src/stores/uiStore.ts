@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { api } from '../api/client';
 
 /** 右侧副栏（章节/设定/提案）当前 tab：跨页面可切换（如对话里的「去查看」）。 */
 export type SideTab = 'outline' | 'codex' | 'proposals';
@@ -19,15 +20,6 @@ export interface CodexAddSignal {
 }
 
 const THEME_MODE_KEY = 'studio-theme-mode';
-
-/** 首次启动没有存档时跟随系统偏好；之后用户切换的值持久化在 localStorage。 */
-function initialThemeMode(): ThemeMode {
-  const saved = localStorage.getItem(THEME_MODE_KEY);
-  if (saved === 'light' || saved === 'dark') return saved;
-  return window.matchMedia('(prefers-color-scheme: dark)').matches
-    ? 'dark'
-    : 'light';
-}
 
 type UiState = {
   isBookDropOpen: boolean;
@@ -67,6 +59,8 @@ type UiState = {
   openList: () => void;
   toggleChat: () => void;
   setSideTab: (tab: SideTab) => void;
+  /** 启动后异步恢复持久化的主题偏好（app_settings）；无存档跟随系统偏好。 */
+  initTheme: () => Promise<void>;
   toggleThemeMode: () => void;
 };
 
@@ -80,7 +74,9 @@ export const useUiStore = create<UiState>()((set) => ({
   isListCollapsed: true,
   isChatOpen: true,
   sideTab: 'outline',
-  themeMode: initialThemeMode(),
+  themeMode: window.matchMedia('(prefers-color-scheme: dark)').matches
+    ? 'dark'
+    : 'light',
   draftDiscussRequest: null,
   requestDraftDiscuss: (request) => set({ draftDiscussRequest: request }),
   clearDraftDiscuss: () => set({ draftDiscussRequest: null }),
@@ -106,11 +102,15 @@ export const useUiStore = create<UiState>()((set) => ({
   openList: () => set({ isListCollapsed: false }),
   toggleChat: () => set((state) => ({ isChatOpen: !state.isChatOpen })),
   setSideTab: (tab) => set({ sideTab: tab }),
+  initTheme: async () => {
+    const saved = await api.getSetting(THEME_MODE_KEY);
+    if (saved === 'light' || saved === 'dark') set({ themeMode: saved });
+  },
   toggleThemeMode: () =>
     set((state) => {
       const themeMode: ThemeMode =
         state.themeMode === 'dark' ? 'light' : 'dark';
-      localStorage.setItem(THEME_MODE_KEY, themeMode);
+      void api.setSetting(THEME_MODE_KEY, themeMode);
       return { themeMode };
     }),
 }));

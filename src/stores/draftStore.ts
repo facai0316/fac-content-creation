@@ -115,7 +115,7 @@ export const useDraftStore = create<DraftState>()((set, get) => {
       }
       try {
         const rows = await api.listDrafts(bookId);
-        const stored = localStorage.getItem(draftSelectKey(bookId));
+        const stored = await api.getSetting(draftSelectKey(bookId));
         const active =
           rows.find((draft) => draft.id === stored) ?? rows[0] ?? null;
         set({
@@ -152,7 +152,7 @@ export const useDraftStore = create<DraftState>()((set, get) => {
         savedAt: null,
         error: null,
       }));
-      localStorage.setItem(draftSelectKey(bookId), draft.id);
+      void api.setSetting(draftSelectKey(bookId), draft.id);
     },
 
     selectDraft: (id) => {
@@ -171,7 +171,7 @@ export const useDraftStore = create<DraftState>()((set, get) => {
         error: null,
       });
       if (loadedBookId) {
-        localStorage.setItem(draftSelectKey(loadedBookId), id);
+        void api.setSetting(draftSelectKey(loadedBookId), id);
       }
     },
 
@@ -222,11 +222,7 @@ export const useDraftStore = create<DraftState>()((set, get) => {
           error: null,
         });
         if (loadedBookId) {
-          if (next) {
-            localStorage.setItem(draftSelectKey(loadedBookId), next.id);
-          } else {
-            localStorage.removeItem(draftSelectKey(loadedBookId));
-          }
+          void api.setSetting(draftSelectKey(loadedBookId), next?.id ?? null);
         }
       } else {
         set({ drafts: rest });
