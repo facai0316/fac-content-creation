@@ -126,9 +126,6 @@ export function TimelineTab() {
           const chapter = row.chapterId
             ? chapters.find((item) => item.id === row.chapterId)
             : undefined;
-          const rowLabel = chapter
-            ? `第 ${chapter.orderIndex + 1} 章 · ${chapter.title}`
-            : `第 ${row.chapterNo} 章 · 预埋`;
           const events = (() => {
             try {
               return JSON.parse(row.events) as string[];
@@ -184,7 +181,7 @@ export function TimelineTab() {
             rowLabel={
               editing.chapterId
                 ? `第 ${
-                    chapters.find((item) => item.id === editing.chapterId)?.orderIndex + 1
+                    (chapters.find((item) => item.id === editing.chapterId)?.orderIndex ?? -1) + 1
                   } 章`
                 : `第 ${editing.chapterNo} 章 · 预埋`
             }
