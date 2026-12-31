@@ -138,9 +138,13 @@ const genFlashField = StateField.define<DecorationSet>({
 /* 卡片连续入稿时重置上一轮的淡出定时器，避免旧 flash 提前摘除新 flash。 */
 let genFlashTimers: number[] = [];
 
+/** EditorView.destroyed 在新版 @codemirror/view 里是内部字段，运行时仍存在，类型上做一次收口。 */
+const isViewDestroyed = (view: EditorView) =>
+  (view as unknown as { destroyed?: boolean }).destroyed === true;
+
 /** 生成卡入稿后调用：滚动定位到变更段落起始处，淡青底呼吸 3s 后淡出。 */
 export function flashGenCard(view: EditorView | null, from: number, to: number) {
-  if (!view || view.destroyed) return;
+  if (!view || isViewDestroyed(view)) return;
   const end = Math.min(to, view.state.doc.length);
   const start = Math.min(from, end);
   for (const timer of genFlashTimers) window.clearTimeout(timer);
@@ -152,7 +156,7 @@ export function flashGenCard(view: EditorView | null, from: number, to: number) 
   });
   genFlashTimers = [
     window.setTimeout(() => {
-      if (!view.destroyed) {
+      if (!isViewDestroyed(view)) {
         view.dispatch({ effects: setGenFlash.of(null) });
       }
     }, GEN_FLASH_HOLD_MS + GEN_FLASH_FADE_MS),
