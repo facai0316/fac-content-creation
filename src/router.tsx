@@ -4,6 +4,7 @@ import { WorkbenchPage } from './pages/WorkbenchPage';
 import { DraftsPage } from './pages/DraftsPage';
 import { CodexPage } from './pages/CodexPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SyncPage } from './pages/SyncPage';
 import { PlaceholderPage } from './pages/PlaceholderPage';
 
 /**
@@ -19,6 +20,7 @@ export const router = createHashRouter([
       { path: 'drafts', handle: { label: '草稿' }, element: <DraftsPage /> },
       { path: 'codex', handle: { label: '设定集' }, element: <CodexPage /> },
       { path: 'ops', handle: { label: '运营 & 数据' }, element: <PlaceholderPage /> },
+      { path: 'sync', handle: { label: '数据同步' }, element: <SyncPage /> },
       { path: 'settings', handle: { label: '设置' }, element: <SettingsPage /> },
       { path: '*', element: <Navigate to="/workbench" replace /> },
     ],

@@ -2,6 +2,7 @@ import { NavLink } from 'react-router';
 import { Icon } from '@astryxdesign/core/Icon';
 import { Bot } from 'lucide-react';
 import {
+  ArrowPathIcon,
   ChartBarIcon,
   Cog6ToothIcon,
   InboxIcon,
@@ -19,6 +20,7 @@ const TOP_ITEMS: { to: string; label: string; icon: typeof Squares2X2Icon }[] = 
   { to: '/drafts', label: '草稿', icon: LightBulbIcon },
   { to: '/codex', label: '设定集', icon: SwatchIcon },
   { to: '/ops', label: '运营&数据', icon: ChartBarIcon },
+  { to: '/sync', label: '数据同步', icon: ArrowPathIcon },
 ];
 
 function RailLink({
